@@ -74,7 +74,7 @@ public struct WorkbenchView: View {
     // MARK: - Top Control Bar
 
     private var topControlBar: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 4.5) {
             Circle()
                 .fill(
                     coordinator.isRecording
@@ -96,17 +96,18 @@ public struct WorkbenchView: View {
                         .font(.system(size: 10))
                     Text("历史")
                         .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
                     if !coordinator.recentSessions.isEmpty {
                         Text("\(coordinator.recentSessions.count)")
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.9))
-                            .padding(.horizontal, 4)
+                            .padding(.horizontal, 3.5)
                             .padding(.vertical, 0.5)
                             .background(Color.white.opacity(0.16), in: Capsule())
                     }
                 }
                 .foregroundStyle(coordinator.showHistoryDrawer ? .cyan : .white.opacity(0.84))
-                .padding(.horizontal, 6.5)
+                .padding(.horizontal, 5.5)
                 .padding(.vertical, 3)
                 .background(
                     coordinator.showHistoryDrawer ? Color.cyan.opacity(0.2) : Color.white.opacity(0.08),
@@ -114,13 +115,14 @@ public struct WorkbenchView: View {
                 )
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .help(coordinator.showHistoryDrawer ? "收起历史会议抽屉" : "展开历史会议与演练回放抽屉")
 
             TextField("输入会议标题…", text: $coordinator.sessionTitleDraft)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(minWidth: 72, maxWidth: 190)
+                .frame(minWidth: 48, maxWidth: 130)
                 .onSubmit {
                     Task { await coordinator.commitSessionTitle() }
                 }
@@ -128,9 +130,10 @@ public struct WorkbenchView: View {
 
             ElapsedTimerBadgeView(
                 clock: coordinator.clockState,
-                font: .system(size: 11, weight: .medium, design: .monospaced),
+                font: .system(size: 10.5, weight: .medium, design: .monospaced),
                 color: .white.opacity(0.72)
             )
+            .fixedSize()
 
             // Scenario picker
             Menu {
@@ -147,13 +150,82 @@ public struct WorkbenchView: View {
             } label: {
                 Text(coordinator.activeScenario.displayName)
                     .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
                     .foregroundStyle(.white.opacity(0.88))
-                    .padding(.horizontal, 7)
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 3)
                     .background(Color.white.opacity(0.1), in: Capsule())
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+
+            // Live Advisor Stance switcher pill (v1.6)
+            Menu {
+                ForEach(AdvisorStance.allCases) { stance in
+                    Button {
+                        coordinator.setLiveAdvisorStance(stance)
+                    } label: {
+                        Label(
+                            stance.displayName,
+                            systemImage: coordinator.activeAdvisorStance == stance ? "checkmark" : stance.iconSystemName
+                        )
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: coordinator.activeAdvisorStance.iconSystemName)
+                        .font(.system(size: 9))
+                    Text("\(coordinator.activeAdvisorStance.shortLabel) ▾")
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.cyan)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Color.cyan.opacity(0.14), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.cyan.opacity(0.4), lineWidth: 0.7)
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("会中随时切换 AI 参谋立场，实时生效（当前：\(coordinator.activeAdvisorStance.displayName)）")
+
+            // 3-Level Advisor Intervention Dial pill (v1.6)
+            Menu {
+                ForEach(AdvisorInterventionLevel.allCases) { level in
+                    Button {
+                        coordinator.setLiveInterventionLevel(level)
+                    } label: {
+                        Label(
+                            "\(level.displayName) — \(level.summary)",
+                            systemImage: coordinator.activeInterventionLevel == level ? "checkmark" : interventionIcon(level)
+                        )
+                    }
+                }
+            } label: {
+                let level = coordinator.activeInterventionLevel
+                let tint = interventionTint(level)
+                HStack(spacing: 3) {
+                    Image(systemName: interventionIcon(level))
+                        .font(.system(size: 9))
+                    Text(interventionPillLabel(level))
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(tint)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(tint.opacity(0.15), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(tint.opacity(0.42), lineWidth: 0.7)
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("控制参谋主动介入频率（当前：\(coordinator.activeInterventionLevel.displayName)）")
 
             // Dual / Mic-Only toggle
             Button {
@@ -161,12 +233,14 @@ public struct WorkbenchView: View {
             } label: {
                 Text(coordinator.activeRecordingMode.displayName)
                     .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
                     .foregroundStyle(coordinator.activeRecordingMode == .dual ? .cyan : .green)
-                    .padding(.horizontal, 6.5)
+                    .padding(.horizontal, 5.5)
                     .padding(.vertical, 3)
                     .background(Color.white.opacity(0.09), in: Capsule())
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .help("切换双轨（系统音+麦克风）或纯麦克风单轨")
 
             // Dual-track live micro audio meters (Blue = Remote, Green = Me)
@@ -224,7 +298,7 @@ public struct WorkbenchView: View {
                     Label("打开设置测麦…", systemImage: "waveform")
                 }
             } label: {
-                HStack(spacing: 3) {
+                HStack(spacing: 2.5) {
                     Text("🎙")
                         .font(.system(size: 10))
                     Text(coordinator.activeMicrophoneDisplayName)
@@ -232,9 +306,9 @@ public struct WorkbenchView: View {
                         .foregroundStyle(.white.opacity(0.84))
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(maxWidth: 86, alignment: .leading)
+                        .frame(maxWidth: 48, alignment: .leading)
                 }
-                .padding(.horizontal, 6.5)
+                .padding(.horizontal, 5.5)
                 .padding(.vertical, 3)
                 .background(Color.white.opacity(0.08), in: Capsule())
             }
@@ -242,7 +316,7 @@ public struct WorkbenchView: View {
             .fixedSize()
             .help("一键切换麦克风输入设备：\(coordinator.activeMicrophoneDisplayName)")
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
 
             // Recording & Replay Controls
             recordingControls
@@ -255,14 +329,15 @@ public struct WorkbenchView: View {
             Button {
                 coordinator.toggleBookmarkBar()
             } label: {
-                HStack(spacing: 3) {
+                HStack(spacing: 2.5) {
                     Image(systemName: "bookmark.fill")
                         .font(.system(size: 10))
                     Text("⌥B")
                         .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(.yellow)
-                .padding(.horizontal, 6.5)
+                .padding(.horizontal, 5.5)
                 .padding(.vertical, 3.5)
                 .background(
                     coordinator.showBookmarkBar ? Color.yellow.opacity(0.28) : Color.yellow.opacity(0.13),
@@ -270,20 +345,22 @@ public struct WorkbenchView: View {
                 )
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .help("添加人工微书签 (⌥B)")
 
             // Sidebar Pause / Resume toggle
             Button {
                 coordinator.toggleSidebarPaused()
             } label: {
-                HStack(spacing: 3) {
+                HStack(spacing: 2.5) {
                     Image(systemName: coordinator.isSidebarEffectivelyRunning ? "sparkles" : "pause.circle")
                         .font(.system(size: 10))
                     Text(coordinator.isSidebarPaused ? "侧栏停" : "侧栏开")
                         .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(coordinator.isSidebarEffectivelyRunning ? .mint : .white.opacity(0.65))
-                .padding(.horizontal, 6.5)
+                .padding(.horizontal, 5.5)
                 .padding(.vertical, 3.5)
                 .background(
                     coordinator.isSidebarEffectivelyRunning ? Color.mint.opacity(0.16) : Color.white.opacity(0.07),
@@ -291,20 +368,22 @@ public struct WorkbenchView: View {
                 )
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .help(coordinator.isSidebarPaused ? "右侧实时卡片已暂停（点击恢复）" : "点击暂停右侧实时 AI 卡片流")
 
             // 「本场关闭 AI 外发」Privacy Toggle (highlighted prominently in red/amber when active)
             Button {
                 coordinator.toggleAIEgressDisabled()
             } label: {
-                HStack(spacing: 3) {
+                HStack(spacing: 2.5) {
                     Image(systemName: coordinator.aiEgressDisabled ? "shield.slash.fill" : "shield")
                         .font(.system(size: 10))
                     Text(coordinator.aiEgressDisabled ? "已禁 AI 外发" : "关外发")
                         .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(coordinator.aiEgressDisabled ? .white : .white.opacity(0.7))
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 3.5)
                 .background(
                     coordinator.aiEgressDisabled ? Color.red.opacity(0.78) : Color.white.opacity(0.07),
@@ -319,6 +398,7 @@ public struct WorkbenchView: View {
                 )
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .help("本场关闭 AI 外发：暂停右侧栏与远端问答，仅保留录字与本地 Agent 交接")
 
             // Collapse / Expand Right Sidebar toggle
@@ -341,7 +421,7 @@ public struct WorkbenchView: View {
                 Image(systemName: "gearshape.fill")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.white.opacity(0.78))
-                    .frame(width: 22, height: 22)
+                    .frame(width: 20, height: 22)
             }
             .buttonStyle(.plain)
             .help("偏好设置 (⌘,)")
@@ -352,8 +432,9 @@ public struct WorkbenchView: View {
             } label: {
                 Text(coordinator.isWindowPinnedOnTop ? "🪟 普通窗口" : "📌 浮窗")
                     .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
                     .foregroundStyle(coordinator.isWindowPinnedOnTop ? Color.mint : Color.orange)
-                    .padding(.horizontal, 7)
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 3.5)
                     .background(
                         coordinator.isWindowPinnedOnTop ? Color.mint.opacity(0.14) : Color.orange.opacity(0.18),
@@ -368,6 +449,7 @@ public struct WorkbenchView: View {
                     )
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .help(
                 coordinator.isWindowPinnedOnTop
                     ? "切换为带红黄绿最小化/最大化栏的标准窗口模式 (⌘⇧P)"
@@ -420,7 +502,7 @@ public struct WorkbenchView: View {
             .buttonStyle(.plain)
             .help("收起到顶部刘海胶囊 (⌥Space)")
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background {
             Color.clear
@@ -428,6 +510,30 @@ public struct WorkbenchView: View {
                 .onTapGesture(count: 2) {
                     coordinator.toggleMaximized()
                 }
+        }
+    }
+
+    private func interventionPillLabel(_ level: AdvisorInterventionLevel) -> String {
+        switch level {
+        case .manualOnly: return "静默"
+        case .p0Only: return "仅P0"
+        case .activeAdvisor: return "积极参谋"
+        }
+    }
+
+    private func interventionIcon(_ level: AdvisorInterventionLevel) -> String {
+        switch level {
+        case .manualOnly: return "bell.slash.fill"
+        case .p0Only: return "exclamationmark.shield.fill"
+        case .activeAdvisor: return "sparkles"
+        }
+    }
+
+    private func interventionTint(_ level: AdvisorInterventionLevel) -> Color {
+        switch level {
+        case .manualOnly: return .white.opacity(0.68)
+        case .p0Only: return .orange
+        case .activeAdvisor: return .mint
         }
     }
 

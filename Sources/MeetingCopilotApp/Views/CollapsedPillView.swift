@@ -231,10 +231,20 @@ public struct CollapsedPillView: View {
                 )
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
+            } else if coordinator.pendingIncomingQuestion != nil {
+                Text("⚡ 提问")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.cyan)
+                    .lineLimit(1)
             } else if coordinator.unreadCautionCardsCount > 0 {
                 Text("风险提示")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.yellow.opacity(0.95))
+                    .lineLimit(1)
+            } else if activeTickerText != nil {
+                Text("参谋快讯")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.orange.opacity(0.95))
                     .lineLimit(1)
             }
 
@@ -246,68 +256,132 @@ public struct CollapsedPillView: View {
 
     private func rightEarContent(geometry: NotchGeometry) -> some View {
         let meterHeight = min(14, max(10, geometry.notchHeight - 16))
-        return HStack(spacing: 6) {
-            Spacer(minLength: 0)
-                .allowsHitTesting(false)
+        return Group {
+            if let ticker = activeTickerText {
+                let isQuestionTicker = coordinator.pendingIncomingQuestion != nil || ticker.hasPrefix("⚡")
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                        .allowsHitTesting(false)
 
-            if coordinator.unreadCautionCardsCount > 0 {
-                Button {
-                    coordinator.openLatestCautionCard()
-                } label: {
-                    HStack(spacing: 3) {
-                        Text("💡")
-                            .font(.system(size: 10))
-                        Text("\(coordinator.unreadCautionCardsCount)")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    Button {
+                        handleNotchTickerTap()
+                    } label: {
+                        Text(ticker)
+                            .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(.black)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                LinearGradient(
+                                    colors: isQuestionTicker
+                                        ? [Color.cyan, Color.mint.opacity(0.95)]
+                                        : [Color.orange, Color.yellow],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                ),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.5)
+                            )
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.yellow, in: Capsule())
+                    .buttonStyle(.plain)
+                    .help("\(ticker)\n点击展开工作台并立即查看")
+                    .accessibilityLabel("参谋快讯：\(ticker)")
+                    .accessibilityIdentifier("notch.ticker")
                 }
-                .buttonStyle(.plain)
-                .help("收到 \(coordinator.unreadCautionCardsCount) 条新的「注意」风险卡片，点击展开查看")
-                .accessibilityLabel("查看 \(coordinator.unreadCautionCardsCount) 条风险提示")
-                .accessibilityIdentifier("notch.caution")
-            } else if isRecordingOrTransitioning {
-                HStack(spacing: 3) {
-                    MicroLevelBar(
-                        level: coordinator.remoteLevel,
-                        color: .blue,
-                        active: coordinator.activeRecordingMode == .dual,
-                        height: meterHeight
-                    )
-                    MicroLevelBar(
-                        level: coordinator.meLevel,
-                        color: .green,
-                        active: true,
-                        height: meterHeight
-                    )
-                }
-                .allowsHitTesting(false)
-            } else if isPausedOrPausing {
-                Text("已暂停")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.orange.opacity(0.92))
-                    .lineLimit(1)
-                    .allowsHitTesting(false)
-            } else if coordinator.isReplaySimulating {
-                Text(coordinator.isReplayPaused ? "已暂停" : "回放中")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.purple.opacity(0.92))
-                    .lineLimit(1)
-                    .allowsHitTesting(false)
-            }
+                .padding(.leading, 4)
+                .padding(.trailing, NotchGeometry.topConcaveCornerRadius + 4)
+            } else {
+                HStack(spacing: 6) {
+                    Spacer(minLength: 0)
+                        .allowsHitTesting(false)
 
-            Image(systemName: "chevron.down")
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.76))
-                .frame(width: 18, height: 18)
-                .background(Color.white.opacity(0.10), in: Circle())
-                .allowsHitTesting(false)
+                    if coordinator.unreadCautionCardsCount > 0 {
+                        Button {
+                            coordinator.openLatestCautionCard()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("💡")
+                                    .font(.system(size: 10))
+                                Text("\(coordinator.unreadCautionCardsCount)")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.black)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.yellow, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("收到 \(coordinator.unreadCautionCardsCount) 条新的「注意」风险卡片，点击展开查看")
+                        .accessibilityLabel("查看 \(coordinator.unreadCautionCardsCount) 条风险提示")
+                        .accessibilityIdentifier("notch.caution")
+                    } else if isRecordingOrTransitioning {
+                        HStack(spacing: 3) {
+                            MicroLevelBar(
+                                level: coordinator.remoteLevel,
+                                color: .blue,
+                                active: coordinator.activeRecordingMode == .dual,
+                                height: meterHeight
+                            )
+                            MicroLevelBar(
+                                level: coordinator.meLevel,
+                                color: .green,
+                                active: true,
+                                height: meterHeight
+                            )
+                        }
+                        .allowsHitTesting(false)
+                    } else if isPausedOrPausing {
+                        Text("已暂停")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.orange.opacity(0.92))
+                            .lineLimit(1)
+                            .allowsHitTesting(false)
+                    } else if coordinator.isReplaySimulating {
+                        Text(coordinator.isReplayPaused ? "已暂停" : "回放中")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.purple.opacity(0.92))
+                            .lineLimit(1)
+                            .allowsHitTesting(false)
+                    }
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.76))
+                        .frame(width: 18, height: 18)
+                        .background(Color.white.opacity(0.10), in: Circle())
+                        .allowsHitTesting(false)
+                }
+                .padding(.leading, 8)
+                .padding(.trailing, NotchGeometry.topConcaveCornerRadius + 6)
+            }
         }
-        .padding(.leading, 8)
-        .padding(.trailing, NotchGeometry.topConcaveCornerRadius + 6)
+        .animation(.easeInOut(duration: 0.16), value: activeTickerText)
+    }
+
+    private var activeTickerText: String? {
+        guard let raw = coordinator.notchTacticalTickerText?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    private func handleNotchTickerTap() {
+        if coordinator.pendingIncomingQuestion != nil {
+            if !coordinator.isExpanded {
+                coordinator.toggleExpanded()
+            }
+            coordinator.answerPendingIncomingQuestion()
+        } else if coordinator.unreadCautionCardsCount > 0 {
+            coordinator.openLatestCautionCard()
+        } else {
+            coordinator.toggleExpanded()
+        }
     }
 
     @ViewBuilder
@@ -339,6 +413,15 @@ public struct CollapsedPillView: View {
     private var notchContextMenu: some View {
         Button("展开工作台 (⌥Space)") {
             coordinator.toggleExpanded()
+        }
+        Button("一键怎么回 (⌥↩)") {
+            if !coordinator.isExpanded {
+                coordinator.toggleExpanded()
+            }
+            coordinator.triggerTacticalChip(.whatToSay)
+        }
+        Button("聚焦参谋栏 (⌥/)") {
+            coordinator.focusTacticalInputBar()
         }
         Divider()
         if coordinator.isRecording {
@@ -383,7 +466,9 @@ public struct CollapsedPillView: View {
         if isRecordingOrTransitioning { return .red }
         if isPausedOrPausing { return .orange }
         if coordinator.isReplaySimulating { return .purple }
+        if coordinator.pendingIncomingQuestion != nil { return .cyan }
         if coordinator.unreadCautionCardsCount > 0 { return .yellow }
+        if activeTickerText != nil { return .orange }
         return .gray
     }
 }

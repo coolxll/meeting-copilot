@@ -585,7 +585,160 @@ public struct SettingsView: View {
             }
         }
 
-        // Section B: Fast & Slow Dual-Lane Sidebar Strategy
+        // Section B: Live In-Meeting AI Advisor Preferences (v1.6)
+        Section("实时会中 AI 参谋（立场 · 介入度 · 提问点名）") {
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("默认参谋立场", selection: $settingsDraft.draftConfig.defaultAdvisorStance) {
+                    ForEach(AdvisorStance.allCases) { stance in
+                        Label(stance.displayName, systemImage: stance.iconSystemName)
+                            .tag(stance)
+                    }
+                }
+                Text(coordinator.settingsDraft.draftConfig.defaultAdvisorStance.promptDirective)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("默认参谋介入度", selection: $settingsDraft.draftConfig.advisorInterventionLevel) {
+                    ForEach(AdvisorInterventionLevel.allCases) { level in
+                        Text(level.displayName).tag(level)
+                    }
+                }
+                Text(coordinator.settingsDraft.draftConfig.advisorInterventionLevel.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                TextField(
+                    "对方提问触发关键词",
+                    text: $settingsDraft.draftConfig.incomingQuestionKeywords,
+                    prompt: Text("可选：你的名字、负责的模块名（逗号分隔），被点名提问时高亮提醒")
+                )
+                .textFieldStyle(.roundedBorder)
+
+                Text("在「积极参谋」模式下，当对方发言包含以上关键词并伴随问句或点名语气时，立即在参谋栏与顶部刘海弹出高优「⚡ 怎么回」提醒并自动作答。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        // Section C: Built-in & Custom `/` Tactical Slash Recipes
+        Section("内建 & 自定义 / 参谋快令") {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("内建快令（在参谋输入框键入 `/` 即可联想触发）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                ForEach(TacticalRecipe.builtInRecipes) { recipe in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(recipe.slashCommand)
+                            .font(.system(.caption, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            .fixedSize()
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(recipe.title)
+                                    .font(.caption.weight(.semibold))
+                                Text("\(recipe.windowSeconds)s 窗口")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(recipe.promptTemplate)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.vertical, 2)
+                    .help(recipe.promptTemplate)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("自定义 / 指令")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Button("添加自定义 / 指令") {
+                        let nextIndex = settingsDraft.draftConfig.customTacticalRecipes.count + 1
+                        settingsDraft.draftConfig.customTacticalRecipes.append(
+                            TacticalRecipe(
+                                slashCommand: "/自定义\(nextIndex)",
+                                title: "自定义战术指令",
+                                promptTemplate: "",
+                                windowSeconds: 120
+                            )
+                        )
+                    }
+                    .controlSize(.small)
+                }
+
+                if settingsDraft.draftConfig.customTacticalRecipes.isEmpty {
+                    Text("暂无自定义指令。点击「添加自定义 / 指令」可配置团队专属评审、谈判或复盘模板。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach($settingsDraft.draftConfig.customTacticalRecipes) { $recipe in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                TextField("/指令名", text: $recipe.slashCommand, prompt: Text("/例如：/容灾评审"))
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .frame(width: 118)
+
+                                TextField("标题", text: $recipe.title, prompt: Text("简短标题"))
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption)
+
+                                Stepper("\(recipe.windowSeconds)s", value: $recipe.windowSeconds, in: 15...600, step: 15)
+                                    .controlSize(.small)
+                                    .fixedSize()
+
+                                Button {
+                                    let targetID = recipe.id
+                                    settingsDraft.draftConfig.customTacticalRecipes.removeAll { $0.id == targetID }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("删除此自定义指令")
+                            }
+
+                            TextField(
+                                "提示词模板",
+                                text: $recipe.promptTemplate,
+                                prompt: Text("输入该 / 指令要让 AI 参谋执行的战术提示词模板…"),
+                                axis: .vertical
+                            )
+                            .lineLimit(2...4)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                        }
+                        .padding(8)
+                        .background(
+                            Color.secondary.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Section D: Fast & Slow Dual-Lane Sidebar Strategy
         Section("快慢双通道侧边栏策略") {
             Toggle("快通道（概念解释 / 延伸扩展 · 20–40s 句末触发）", isOn: $settingsDraft.draftConfig.fastLaneConfig.enabled)
 
@@ -888,6 +1041,43 @@ public struct SettingsView: View {
                 .padding(8)
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
+        }
+
+        // Section G: Global Tactical Hotkey Reference
+        Section("全局战术热键一览") {
+            VStack(alignment: .leading, spacing: 6) {
+                hotkeyReferenceRow(keys: "⌥Space", description: "展开 / 收起工作台与顶部刘海胶囊")
+                hotkeyReferenceRow(keys: "⌥B", description: "快速打红旗微书签")
+                hotkeyReferenceRow(keys: "⌥↩", description: "一键「怎么回」（基于近 90 秒速出 3 条口播提纲）")
+                hotkeyReferenceRow(keys: "⌥/", description: "展开并聚焦参谋输入框（扩写想法或输入 / 快令）")
+                hotkeyReferenceRow(keys: "⌥⇧S", description: "按需抓取当前屏幕本地 OCR 上下文入参")
+                hotkeyReferenceRow(keys: "⌘⇧P", description: "置顶浮窗 ↔ 标准 macOS 窗口切换")
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func hotkeyReferenceRow(keys: String, description: String) -> some View {
+        HStack(spacing: 10) {
+            Text(keys)
+                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                .foregroundStyle(.primary)
+                .frame(width: 64, alignment: .center)
+                .padding(.vertical, 2.5)
+                .background(
+                    Color.secondary.opacity(0.14),
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(Color.secondary.opacity(0.28), lineWidth: 0.7)
+                )
+
+            Text(description)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Spacer(minLength: 4)
         }
     }
 

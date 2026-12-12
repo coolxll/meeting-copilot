@@ -1034,6 +1034,12 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var localCLIModel: String
     public var localCLITimeoutSeconds: TimeInterval
 
+    // v1.6 Tactical Advisor ("会中 AI 参谋")
+    public var defaultAdvisorStance: AdvisorStance
+    public var advisorInterventionLevel: AdvisorInterventionLevel
+    public var incomingQuestionKeywords: String
+    public var customTacticalRecipes: [TacticalRecipe]
+
     public static let localCLITimeoutRange: ClosedRange<TimeInterval> = 15...600
 
     public static let availableASRProviders: [String] = [
@@ -1093,6 +1099,10 @@ public struct AppConfig: Codable, Sendable, Equatable {
         case localCLIAgent
         case localCLIModel
         case localCLITimeoutSeconds
+        case defaultAdvisorStance
+        case advisorInterventionLevel
+        case incomingQuestionKeywords
+        case customTacticalRecipes
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -1162,6 +1172,10 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.localCLIModel = try container.decodeIfPresent(String.self, forKey: .localCLIModel) ?? defaults.localCLIModel
         let decodedLocalCLITimeout = try container.decodeIfPresent(TimeInterval.self, forKey: .localCLITimeoutSeconds) ?? defaults.localCLITimeoutSeconds
         self.localCLITimeoutSeconds = Self.clampLocalCLITimeout(decodedLocalCLITimeout)
+        self.defaultAdvisorStance = try container.decodeIfPresent(AdvisorStance.self, forKey: .defaultAdvisorStance) ?? defaults.defaultAdvisorStance
+        self.advisorInterventionLevel = try container.decodeIfPresent(AdvisorInterventionLevel.self, forKey: .advisorInterventionLevel) ?? defaults.advisorInterventionLevel
+        self.incomingQuestionKeywords = try container.decodeIfPresent(String.self, forKey: .incomingQuestionKeywords) ?? defaults.incomingQuestionKeywords
+        self.customTacticalRecipes = try container.decodeIfPresent([TacticalRecipe].self, forKey: .customTacticalRecipes) ?? defaults.customTacticalRecipes
     }
 
     public init(
@@ -1211,7 +1225,11 @@ public struct AppConfig: Codable, Sendable, Equatable {
         workbenchAlwaysOnTop: Bool = true,
         localCLIAgent: TerminalAgentKind = .codex,
         localCLIModel: String = "",
-        localCLITimeoutSeconds: TimeInterval = 120
+        localCLITimeoutSeconds: TimeInterval = 120,
+        defaultAdvisorStance: AdvisorStance = .architectReview,
+        advisorInterventionLevel: AdvisorInterventionLevel = .p0Only,
+        incomingQuestionKeywords: String = "",
+        customTacticalRecipes: [TacticalRecipe] = []
     ) {
         self.asrBaseURL = asrBaseURL
         self.asrProvider = asrProvider
@@ -1260,6 +1278,43 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.localCLIAgent = localCLIAgent
         self.localCLIModel = localCLIModel
         self.localCLITimeoutSeconds = Self.clampLocalCLITimeout(localCLITimeoutSeconds)
+        self.defaultAdvisorStance = defaultAdvisorStance
+        self.advisorInterventionLevel = advisorInterventionLevel
+        self.incomingQuestionKeywords = incomingQuestionKeywords
+        self.customTacticalRecipes = customTacticalRecipes
+    }
+
+    /// Merges built-in recipes with user custom recipes, deduplicated by normalized slash command
+    /// (custom recipes override built-in recipes with the same command).
+    public var allTacticalRecipes: [TacticalRecipe] {
+        var result: [TacticalRecipe] = []
+        var indexByCommand: [String: Int] = [:]
+
+        for recipe in TacticalRecipe.builtInRecipes {
+            let normalized = TacticalRecipe.normalizeSlashCommand(recipe.slashCommand)
+            guard !normalized.isEmpty else { continue }
+            let key = normalized.lowercased()
+            var canonical = recipe
+            canonical.slashCommand = normalized
+            indexByCommand[key] = result.count
+            result.append(canonical)
+        }
+
+        for recipe in customTacticalRecipes {
+            let normalized = TacticalRecipe.normalizeSlashCommand(recipe.slashCommand)
+            guard !normalized.isEmpty else { continue }
+            let key = normalized.lowercased()
+            var canonical = recipe
+            canonical.slashCommand = normalized
+            if let existingIndex = indexByCommand[key] {
+                result[existingIndex] = canonical
+            } else {
+                indexByCommand[key] = result.count
+                result.append(canonical)
+            }
+        }
+
+        return result
     }
 
     public var effectiveFastModel: String {

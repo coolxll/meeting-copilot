@@ -134,6 +134,8 @@ public final class MeetingCoordinator {
     var clipboard = SmartDeltaClipboard()
     var askSessionHistory = AskSessionHistory()
     let exporter = ObsidianExporter()
+    @ObservationIgnored public var screenCaptureService: any ScreenContextCapturing
+    @ObservationIgnored var incomingQuestionDetector = IncomingQuestionDetector()
 
     // Session & Recording state
     public let clockState = MeetingClockState()
@@ -154,6 +156,9 @@ public final class MeetingCoordinator {
         didSet {
             if oldValue != recordingState {
                 syncTimelineForSessionActivityChange()
+                if recordingState == .idle || recordingState == .starting {
+                    resetIncomingQuestionDetectorState()
+                }
                 notifyCollapsedNotchStateIfNeeded()
             }
         }
@@ -320,9 +325,36 @@ public final class MeetingCoordinator {
     var replayGeneration: UInt64 = 0
     var isReplayUsingLiveSidebar: Bool = false
 
+    // v1.6 Tactical Advisor ("会中 AI 参谋")
+    public var activeAdvisorStance: AdvisorStance = .architectReview
+    public var activeInterventionLevel: AdvisorInterventionLevel = .p0Only
+    public var tacticalInputText: String = ""
+    public var pendingScreenSnapshot: ScreenContextSnapshot? = nil
+    public var isCapturingScreenContext: Bool = false
+    public var includeScreenImageOnNextAsk: Bool = false
+    public var pendingIncomingQuestion: DetectedIncomingQuestion? = nil {
+        didSet {
+            if oldValue != pendingIncomingQuestion {
+                notifyCollapsedNotchStateIfNeeded()
+            }
+        }
+    }
+    public var notchTacticalTickerText: String? = nil {
+        didSet {
+            if oldValue != notchTacticalTickerText {
+                notifyCollapsedNotchStateIfNeeded()
+            }
+        }
+    }
+    public var tacticalInputFocusToken: Int = 0
+    public var pendingTacticalInputFocus: Bool = false
+    public var isRunningTacticalAsk: Bool = false
+    @ObservationIgnored var isActiveTacticalAskAutoTriggered: Bool = false
+
     // Callbacks for AppKit panel sync
     public var onLayoutStateChanged: (@MainActor () -> Void)?
     public var onSharingTypeChanged: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored public var onRequestKeyWindowFocus: (@MainActor (Bool) -> Void)?
 
     var activeTingwuSession: TingwuStreamingSession?
     var activeTingwuGeneration: UInt64 = 0
@@ -349,6 +381,11 @@ public final class MeetingCoordinator {
     }
     var activeQABackend: ActiveQABackendKind?
     var activeOpenAIRequestId: String?
+    var activeBridgeRequestId: String?
+    var notchTickerDismissTask: Task<Void, Never>?
+    var tacticalFocusRetryTask: Task<Void, Never>?
+    var activeScreenCaptureTask: Task<Void, Never>?
+    var activeScreenCaptureGeneration: UInt64 = 0
     var apiQASentChunkIdsBySession: [String: Set<String>] = [:]
     var apiQASentBookmarkIdsBySession: [String: Set<String>] = [:]
     var accumulatedActiveSeconds: TimeInterval = 0
@@ -360,10 +397,12 @@ public final class MeetingCoordinator {
 
     public init(
         store: SessionStore = SessionStore(),
-        keychain: KeychainStore = KeychainStore()
+        keychain: KeychainStore = KeychainStore(),
+        screenCaptureService: any ScreenContextCapturing = NativeScreenContextCaptureService()
     ) {
         self.store = store
         self.keychain = keychain
+        self.screenCaptureService = screenCaptureService
         self.secretsVault = KeychainSecretsVault(service: keychain.service)
         self.audioPipeline = AudioPipeline()
         self.mcpHandler = MCPProtocolHandler(store: store)
@@ -395,6 +434,8 @@ public final class MeetingCoordinator {
 
         isRightSidebarVisible = config.sidebarVisibleByDefault
         isWindowPinnedOnTop = config.workbenchAlwaysOnTop
+        activeAdvisorStance = config.defaultAdvisorStance
+        activeInterventionLevel = config.advisorInterventionLevel
 
         let legacyPlaintextJoinURL = config.tingwuOfficialJoinURL.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
@@ -527,6 +568,8 @@ public final class MeetingCoordinator {
                 self?.sidebarStatus = status
             }
         }
+        await sidebarEngine.setAdvisorStance(activeAdvisorStance)
+        await sidebarEngine.setInterventionLevel(activeInterventionLevel)
 
         isSlowLaneEnabled = config.proactiveRadarEnabled && config.defaultScenario.defaultSlowLaneEnabled
         isSidebarPaused = !config.effectiveFastLaneEnabled(for: config.defaultScenario)
@@ -582,6 +625,12 @@ public final class MeetingCoordinator {
         await stopMicrophoneTest()
         await stopReplaySimulationInternal(showToastMessage: false)
         cancelInFlightSessionTasks()
+        activeScreenCaptureGeneration &+= 1
+        activeScreenCaptureTask?.cancel()
+        activeScreenCaptureTask = nil
+        isCapturingScreenContext = false
+        clearNotchTacticalTicker()
+        resetIncomingQuestionDetectorState()
         highlightClearTask?.cancel()
         highlightClearTask = nil
         await sidebarEngine.stop()
@@ -652,6 +701,28 @@ public final class MeetingCoordinator {
             || isReplaySimulating
             || unreadCautionCardsCount > 0
             || showBookmarkBar
+            || notchTacticalTickerText != nil
+            || pendingIncomingQuestion != nil
+    }
+
+    public var matchedSlashRecipes: [TacticalRecipe] {
+        let trimmed = tacticalInputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return [] }
+        guard !trimmed.contains(where: \.isWhitespace) else { return [] }
+        let recipes = config.allTacticalRecipes
+        if trimmed == "/" {
+            return recipes
+        }
+        let queryWithSlash = trimmed.lowercased()
+        let queryWithoutSlash = String(trimmed.dropFirst()).lowercased()
+        return recipes.filter { recipe in
+            let cmd = TacticalRecipe.normalizeSlashCommand(recipe.slashCommand).lowercased()
+            let cmdBody = cmd.hasPrefix("/") ? String(cmd.dropFirst()) : cmd
+            let titleLower = recipe.title.lowercased()
+            return cmd.hasPrefix(queryWithSlash)
+                || cmdBody.hasPrefix(queryWithoutSlash)
+                || titleLower.hasPrefix(queryWithoutSlash)
+        }
     }
 
     private func notifyCollapsedNotchStateIfNeeded() {
@@ -694,6 +765,7 @@ public final class MeetingCoordinator {
     public func toggleExpanded() {
         if isExpanded && !isWindowPinnedOnTop && isStandardWindowHidden {
             isStandardWindowHidden = false
+            clearNotchTacticalTicker()
             if unreadCautionCardsCount > 0 {
                 unreadCautionCardsCount = 0
             }
@@ -705,6 +777,7 @@ public final class MeetingCoordinator {
         } else {
             isExpanded = true
             isStandardWindowHidden = false
+            clearNotchTacticalTicker()
             if unreadCautionCardsCount > 0 {
                 unreadCautionCardsCount = 0
             }
@@ -733,6 +806,7 @@ public final class MeetingCoordinator {
             isMaximized = false
             isStandardWindowHidden = false
             isWindowPinnedOnTop.toggle()
+            clearNotchTacticalTicker()
             if unreadCautionCardsCount > 0 {
                 unreadCautionCardsCount = 0
             }
@@ -759,6 +833,7 @@ public final class MeetingCoordinator {
             isExpanded = true
             isMaximized = false
             isStandardWindowHidden = false
+            clearNotchTacticalTicker()
             if unreadCautionCardsCount > 0 {
                 unreadCautionCardsCount = 0
             }
@@ -772,6 +847,7 @@ public final class MeetingCoordinator {
         if !isExpanded {
             isExpanded = true
             isMaximized = true
+            clearNotchTacticalTicker()
             if unreadCautionCardsCount > 0 {
                 unreadCautionCardsCount = 0
             }

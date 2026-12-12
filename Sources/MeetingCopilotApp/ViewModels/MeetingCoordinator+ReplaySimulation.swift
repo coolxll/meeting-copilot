@@ -48,6 +48,8 @@ extension MeetingCoordinator {
         liveDraftCaptions = [:]
         meLevel = 0
         remoteLevel = 0
+        resetIncomingQuestionDetectorState()
+        clearNotchTacticalTicker()
 
         if wasUsingSidebar {
             await sidebarEngine.stop()
@@ -116,7 +118,7 @@ extension MeetingCoordinator {
             ),
             ReplaySegmentStep(
                 sequence: 2,
-                speaker: .me,
+                speaker: .remote,
                 speakerLabel: "发言人2",
                 startOffsetSec: 26,
                 endOffsetSec: 52,
@@ -124,7 +126,7 @@ extension MeetingCoordinator {
             ),
             ReplaySegmentStep(
                 sequence: 3,
-                speaker: .me,
+                speaker: .remote,
                 speakerLabel: "发言人3",
                 startOffsetSec: 55,
                 endOffsetSec: 82,
@@ -140,7 +142,7 @@ extension MeetingCoordinator {
             ),
             ReplaySegmentStep(
                 sequence: 5,
-                speaker: .me,
+                speaker: .remote,
                 speakerLabel: "发言人2",
                 startOffsetSec: 120,
                 endOffsetSec: 148,
@@ -148,7 +150,7 @@ extension MeetingCoordinator {
             ),
             ReplaySegmentStep(
                 sequence: 6,
-                speaker: .me,
+                speaker: .remote,
                 speakerLabel: "发言人3",
                 startOffsetSec: 150,
                 endOffsetSec: 178,
@@ -164,7 +166,7 @@ extension MeetingCoordinator {
             ),
             ReplaySegmentStep(
                 sequence: 8,
-                speaker: .me,
+                speaker: .remote,
                 speakerLabel: "发言人2",
                 startOffsetSec: 212,
                 endOffsetSec: 238,
@@ -172,7 +174,7 @@ extension MeetingCoordinator {
             ),
             ReplaySegmentStep(
                 sequence: 9,
-                speaker: .me,
+                speaker: .remote,
                 speakerLabel: "发言人3",
                 startOffsetSec: 244,
                 endOffsetSec: 272,
@@ -188,7 +190,7 @@ extension MeetingCoordinator {
             ),
             ReplaySegmentStep(
                 sequence: 11,
-                speaker: .me,
+                speaker: .remote,
                 speakerLabel: "发言人2",
                 startOffsetSec: 305,
                 endOffsetSec: 330,
@@ -196,7 +198,7 @@ extension MeetingCoordinator {
             ),
             ReplaySegmentStep(
                 sequence: 12,
-                speaker: .me,
+                speaker: .remote,
                 speakerLabel: "发言人3",
                 startOffsetSec: 332,
                 endOffsetSec: 356,
@@ -425,6 +427,8 @@ extension MeetingCoordinator {
         currentSession = meta
         sessionTitleDraft = meta.title
         replaceTranscriptState(segments: [], bookmarks: [])
+        resetIncomingQuestionDetectorState()
+        clearNotchTacticalTicker()
         insightCards = []
         lastTingwuFinalEndOffsetByTrack = [:]
         enqueuedBackfillChunkIds = []
@@ -486,7 +490,11 @@ extension MeetingCoordinator {
                 let halfIndex = step.text.index(step.text.startIndex, offsetBy: splitOffset)
                 let partialText = splitOffset > 0 ? (String(step.text[..<halfIndex]) + "…") : step.text
 
-                self.meLevel = Float.random(in: 0.42...0.75)
+                if step.speaker == .remote {
+                    self.remoteLevel = Float.random(in: 0.42...0.75)
+                } else {
+                    self.meLevel = Float.random(in: 0.42...0.75)
+                }
                 self.liveDraftCaptions[step.speaker] = LiveDraftCaption(
                     id: "replay_draft_\(step.sequence)",
                     track: step.speaker,
@@ -496,7 +504,11 @@ extension MeetingCoordinator {
                 )
                 guard await self.waitReplay(seconds: draftTotalSec * 0.55, generation: generation) else { return }
 
-                self.meLevel = Float.random(in: 0.35...0.72)
+                if step.speaker == .remote {
+                    self.remoteLevel = Float.random(in: 0.35...0.72)
+                } else {
+                    self.meLevel = Float.random(in: 0.35...0.72)
+                }
                 self.liveDraftCaptions[step.speaker] = LiveDraftCaption(
                     id: "replay_draft_\(step.sequence)",
                     track: step.speaker,
@@ -506,7 +518,7 @@ extension MeetingCoordinator {
                 )
                 guard await self.waitReplay(seconds: draftTotalSec * 0.45, generation: generation) else { return }
 
-                // Commit finalized segment
+                // Commit finalized segment (upsertSegment also runs IncomingQuestionDetector for live `.remote` steps)
                 self.liveDraftCaptions.removeValue(forKey: step.speaker)
                 let seg = TranscriptSegment(
                     chunkId: String(format: "replay_%04d", step.sequence),
@@ -527,7 +539,11 @@ extension MeetingCoordinator {
                 self.elapsedSeconds = max(self.elapsedSeconds, step.endOffsetSec)
                 self.accumulatedActiveSeconds = self.elapsedSeconds
                 self.replayProgressText = "\(idx + 1)/\(steps.count)"
-                self.meLevel = Float.random(in: 0.16...0.36)
+                if step.speaker == .remote {
+                    self.remoteLevel = Float.random(in: 0.16...0.36)
+                } else {
+                    self.meLevel = Float.random(in: 0.16...0.36)
+                }
 
                 // Emit due scheduled sidebar cards
                 while nextCardIdx < sortedCards.count,
@@ -581,6 +597,7 @@ extension MeetingCoordinator {
             self.liveDraftCaptions = [:]
             self.meLevel = 0
             self.remoteLevel = 0
+            self.incomingQuestionDetector.reset()
             self.replayTask = nil
 
             await self.refreshSessionHistory()

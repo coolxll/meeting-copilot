@@ -41,6 +41,12 @@ extension MeetingCoordinator {
         loggedInSelectedWebProviders.first
     }
 
+    /// True only when Chrome Companion Bridge is `.connected` and at least one selected
+    /// web provider is logged in and ready to accept an attached PNG screenshot.
+    public var supportsTacticalImageAttachment: Bool {
+        bridgeStatus.isConnected && bridgeServer != nil && !loggedInSelectedWebProviders.isEmpty
+    }
+
     var activeLocalCLIBackend: LocalCLICopilotBackend? {
         guard isLocalCLIAvailable else { return nil }
         return localCLIBackend
@@ -214,6 +220,7 @@ extension MeetingCoordinator {
         isStandardWindowHidden = false
         isRightSidebarVisible = true
         cardFilterKind = .caution
+        clearNotchTacticalTicker()
         unreadCautionCardsCount = 0
         onLayoutStateChanged?()
         if let latestCaution = nonDownvotedInsightCards.last(where: { $0.kind == .caution }) {
@@ -417,11 +424,15 @@ extension MeetingCoordinator {
         activeQABackend = nil
         let oaiReqId = activeOpenAIRequestId
         activeOpenAIRequestId = nil
+        let bridgeReqId = activeBridgeRequestId
+        activeBridgeRequestId = nil
         let bridge = bridgeServer
         let oai = openAIBackend
         let cli = localCLIBackend
         let manager = copilotSessionManager
         isCopilotRequestInFlight = false
+        isRunningTacticalAsk = false
+        isActiveTacticalAskAutoTriggered = false
         liveQACard = nil
         lastQARetryContext = nil
         if bridge != nil || cli != nil || (oai != nil && oaiReqId != nil) {
@@ -432,6 +443,9 @@ extension MeetingCoordinator {
                     await manager.cancelActiveRequests(on: bridge)
                 } else if let cli {
                     await manager.cancelActiveRequests(on: cli)
+                }
+                if let bridge, let bridgeReqId {
+                    await bridge.cancelRequest(bridgeReqId)
                 }
                 if let oai, let oaiReqId {
                     await oai.cancelRequest(oaiReqId)
@@ -448,11 +462,15 @@ extension MeetingCoordinator {
         activeQABackend = nil
         let oaiReqId = activeOpenAIRequestId
         activeOpenAIRequestId = nil
+        let bridgeReqId = activeBridgeRequestId
+        activeBridgeRequestId = nil
         let bridge = bridgeServer
         let oai = openAIBackend
         let cli = localCLIBackend
         let manager = copilotSessionManager
         isCopilotRequestInFlight = false
+        isRunningTacticalAsk = false
+        isActiveTacticalAskAutoTriggered = false
         liveQACard = nil
         Task {
             if qaBackend == .localCLI, let cli {
@@ -461,6 +479,9 @@ extension MeetingCoordinator {
                 await manager.cancelActiveRequests(on: bridge)
             } else if let cli {
                 await manager.cancelActiveRequests(on: cli)
+            }
+            if let bridge, let bridgeReqId {
+                await bridge.cancelRequest(bridgeReqId)
             }
             if let oai, let oaiReqId {
                 await oai.cancelRequest(oaiReqId)
@@ -1913,6 +1934,11 @@ extension MeetingCoordinator {
         if !isExpanded && addedCautions > 0 {
             unreadCautionCardsCount += addedCautions
         }
+        if !isExpanded,
+           let p0Caution = toAppend.last(where: { $0.kind == .caution && $0.priority == .p0 }) {
+            let summary = Self.compactTickerLine(p0Caution.title, maxChars: 24)
+            flashNotchTacticalTicker("🔴 P0：\(summary)")
+        }
     }
 
     func rebuildInsightCardCaches() {
@@ -2019,7 +2045,9 @@ extension MeetingCoordinator {
             slowChannel: config.slowLaneChannel,
             fastModelOverride: config.effectiveFastModel,
             slowModelOverride: config.effectiveSlowModel,
-            sourcePrefix: "openai-compatible"
+            sourcePrefix: "openai-compatible",
+            advisorStance: activeAdvisorStance,
+            interventionLevel: activeInterventionLevel
         )
         await sidebarEngine.setChannelNoticeHandler(onChannelNotice)
 
@@ -2084,7 +2112,9 @@ extension MeetingCoordinator {
             slowChannel: config.slowLaneChannel,
             fastModelOverride: config.effectiveFastModel,
             slowModelOverride: config.effectiveSlowModel,
-            sourcePrefix: "openai-compatible"
+            sourcePrefix: "openai-compatible",
+            advisorStance: activeAdvisorStance,
+            interventionLevel: activeInterventionLevel
         )
         await sidebarEngine.setEgressDisabled(aiEgressDisabled)
         let feedActive = isRecording || (isReplaySimulating && !isReplayPaused && isReplayUsingLiveSidebar)
@@ -2159,6 +2189,1130 @@ extension MeetingCoordinator {
         case .findRisks: return .findRisks
         case .askAI, .handoffAgy, .handoffTerminalAgent, .copyWithContext: return .betterSolution
         }
+    }
+
+    // MARK: - v1.6 Tactical Advisor ("会中 AI 参谋")
+
+    public func setLiveAdvisorStance(_ stance: AdvisorStance) {
+        guard activeAdvisorStance != stance else { return }
+        activeAdvisorStance = stance
+        Task { [weak self] in
+            guard let self else { return }
+            await self.sidebarEngine.setAdvisorStance(stance)
+        }
+        showToast("已切换参谋立场：\(stance.displayName)")
+    }
+
+    public func setLiveInterventionLevel(_ level: AdvisorInterventionLevel) {
+        guard activeInterventionLevel != level else { return }
+        activeInterventionLevel = level
+        if level != .activeAdvisor {
+            cancelInFlightAutoTacticalAskIfNeeded()
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.sidebarEngine.setInterventionLevel(level)
+        }
+        showToast("已切换干预强度：\(level.displayName)")
+    }
+
+    func cancelInFlightAutoTacticalAskIfNeeded() {
+        pendingIncomingQuestion = nil
+        if notchTacticalTickerText?.hasPrefix("⚡ ") == true
+            || (isRunningTacticalAsk && isActiveTacticalAskAutoTriggered) {
+            clearNotchTacticalTicker()
+        }
+        if isRunningTacticalAsk && isActiveTacticalAskAutoTriggered {
+            cancelLiveQARequest()
+        }
+    }
+
+    public func triggerTacticalChip(
+        _ action: TacticalChipAction,
+        questionOverride: DetectedIncomingQuestion? = nil,
+        isAutoTriggered: Bool = false
+    ) {
+        if aiEgressDisabled {
+            if !isAutoTriggered {
+                showToast("本场已关闭 AI 外发，无法调用参谋引擎")
+            }
+            return
+        }
+        guard !isRunningTacticalAsk && !isCopilotRequestInFlight else {
+            if !isAutoTriggered {
+                showToast("当前已有 AI 请求在进行中，请稍候或先取消")
+            }
+            return
+        }
+        var roughThought: String? = nil
+        if action == .expandRoughThought && !isAutoTriggered {
+            let trimmed = tacticalInputText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                roughThought = trimmed
+                tacticalInputText = ""
+            }
+        }
+        runTacticalAsk(
+            action: action,
+            recipe: nil,
+            roughThought: roughThought,
+            questionOverride: questionOverride,
+            isAutoTriggered: isAutoTriggered
+        )
+    }
+
+    public func submitTacticalInput() {
+        let trimmed = tacticalInputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if aiEgressDisabled {
+            showToast("本场已关闭 AI 外发，无法调用参谋引擎")
+            return
+        }
+        guard !isRunningTacticalAsk && !isCopilotRequestInFlight else {
+            showToast("当前已有 AI 请求在进行中，请稍候或先取消")
+            return
+        }
+
+        if let matched = TacticalRecipe.match(input: trimmed, in: config.allTacticalRecipes) {
+            tacticalInputText = ""
+            runTacticalAsk(
+                action: .expandRoughThought,
+                recipe: matched.recipe,
+                roughThought: matched.remainder.isEmpty ? nil : matched.remainder,
+                questionOverride: nil,
+                isAutoTriggered: false
+            )
+            return
+        }
+
+        if trimmed == "/" {
+            showToast("请点选或继续输入 /战术配方指令")
+            return
+        }
+
+        if trimmed.hasPrefix("/") && !trimmed.contains(where: \.isWhitespace),
+           let topRecipe = matchedSlashRecipes.first {
+            tacticalInputText = ""
+            runTacticalAsk(
+                action: .expandRoughThought,
+                recipe: topRecipe,
+                roughThought: nil,
+                questionOverride: nil,
+                isAutoTriggered: false
+            )
+            return
+        }
+
+        tacticalInputText = ""
+        runTacticalAsk(
+            action: .expandRoughThought,
+            recipe: nil,
+            roughThought: trimmed,
+            questionOverride: nil,
+            isAutoTriggered: false
+        )
+    }
+
+    public func selectTacticalRecipe(_ recipe: TacticalRecipe) {
+        if aiEgressDisabled {
+            showToast("本场已关闭 AI 外发，无法调用参谋引擎")
+            return
+        }
+        guard !isRunningTacticalAsk && !isCopilotRequestInFlight else {
+            showToast("当前已有 AI 请求在进行中，请稍候或先取消")
+            return
+        }
+        var remainder: String? = nil
+        if let matched = TacticalRecipe.match(input: tacticalInputText, in: [recipe]),
+           !matched.remainder.isEmpty {
+            remainder = matched.remainder
+        }
+        tacticalInputText = ""
+        runTacticalAsk(
+            action: .expandRoughThought,
+            recipe: recipe,
+            roughThought: remainder,
+            questionOverride: nil,
+            isAutoTriggered: false
+        )
+    }
+
+    public func captureScreenContextOnDemand(includeImage: Bool = false) {
+        captureScreenContextOnDemandInternal(
+            includeImage: includeImage,
+            focusTacticalDockOnSuccess: false
+        )
+    }
+
+    func captureScreenContextOnDemandInternal(
+        includeImage: Bool,
+        focusTacticalDockOnSuccess: Bool
+    ) {
+        guard !isCapturingScreenContext else {
+            showToast("正在提取当前屏幕文字，请稍候…")
+            return
+        }
+
+        isCapturingScreenContext = true
+        activeScreenCaptureGeneration &+= 1
+        let generation = activeScreenCaptureGeneration
+        let service = screenCaptureService
+        let excludedBundleID = Bundle.main.bundleIdentifier ?? NativeScreenContextCaptureService.defaultExcludedBundleID
+        // Capture both OCR and downscaled PNG from the exact same CGImage frame whenever
+        // web image attachment is supported or explicitly requested (never silently re-capture later).
+        let shouldCaptureImage = includeImage || supportsTacticalImageAttachment
+
+        activeScreenCaptureTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeScreenCaptureGeneration == generation {
+                    self.isCapturingScreenContext = false
+                    self.activeScreenCaptureTask = nil
+                }
+            }
+            do {
+                let snapshot = try await service.captureActiveScreenContext(
+                    includeImageData: shouldCaptureImage,
+                    excludingBundleID: excludedBundleID
+                )
+                guard !Task.isCancelled, self.activeScreenCaptureGeneration == generation else { return }
+                self.pendingScreenSnapshot = snapshot
+                let chars = snapshot.ocrText.count
+                if chars > 0 {
+                    if snapshot.hasImageData && self.includeScreenImageOnNextAsk && self.supportsTacticalImageAttachment {
+                        self.showToast("📸 已提取屏幕文字（\(chars) 字，附同帧原图）")
+                    } else if snapshot.hasImageData {
+                        self.showToast("📸 已提取屏幕文字（\(chars) 字，已备同帧原图）")
+                    } else {
+                        self.showToast("📸 已提取屏幕文字（\(chars) 字）")
+                    }
+                } else if snapshot.hasImageData {
+                    self.showToast("📸 已捕获当前屏幕截图（未识别到文字）")
+                } else {
+                    self.showToast("📸 当前屏幕未识别到可读文字")
+                }
+                if focusTacticalDockOnSuccess {
+                    self.focusTacticalInputBar()
+                } else if !self.isExpanded {
+                    self.flashNotchTacticalTicker(
+                        chars > 0 ? "📸 已提取屏幕文字（\(chars) 字）" : "📸 已捕获屏幕上下文"
+                    )
+                }
+            } catch is CancellationError {
+                return
+            } catch let captureError as ScreenContextCaptureError {
+                guard self.activeScreenCaptureGeneration == generation else { return }
+                let message = captureError.localizedDescription
+                self.showToast(message)
+                if focusTacticalDockOnSuccess && captureError == .permissionDenied && (!self.isExpanded || self.isStandardWindowHidden) {
+                    self.isExpanded = true
+                    self.isStandardWindowHidden = false
+                    self.isRightSidebarVisible = true
+                    self.onLayoutStateChanged?()
+                } else if !self.isExpanded {
+                    switch captureError {
+                    case .permissionDenied:
+                        self.flashNotchTacticalTicker("⚠️ 需要授予屏幕录制权限")
+                    default:
+                        self.flashNotchTacticalTicker("⚠️ 屏幕提取失败")
+                    }
+                }
+            } catch {
+                guard self.activeScreenCaptureGeneration == generation else { return }
+                self.showToast("屏幕上下文捕获失败：\(error.localizedDescription)")
+                if !self.isExpanded {
+                    self.flashNotchTacticalTicker("⚠️ 屏幕提取失败")
+                }
+            }
+        }
+    }
+
+    public func clearPendingScreenSnapshot() {
+        pendingScreenSnapshot = nil
+    }
+
+    public func dismissIncomingQuestion() {
+        pendingIncomingQuestion = nil
+    }
+
+    public func answerPendingIncomingQuestion() {
+        triggerTacticalChip(.whatToSay, questionOverride: pendingIncomingQuestion)
+    }
+
+    public func focusTacticalInputBar() {
+        let wasCollapsedOrHidden = !isExpanded || isStandardWindowHidden
+        let needsMountDelay = wasCollapsedOrHidden || !isRightSidebarVisible
+        pendingTacticalInputFocus = true
+        isExpanded = true
+        isStandardWindowHidden = false
+        isRightSidebarVisible = true
+        clearNotchTacticalTicker()
+        if unreadCautionCardsCount > 0 {
+            unreadCautionCardsCount = 0
+        }
+        if wasCollapsedOrHidden {
+            onLayoutStateChanged?()
+            onRequestKeyWindowFocus?(true)
+        } else {
+            onRequestKeyWindowFocus?(false)
+        }
+        tacticalInputFocusToken &+= 1
+        tacticalFocusRetryTask?.cancel()
+        tacticalFocusRetryTask = nil
+        if needsMountDelay {
+            // Re-bump after window or newly expanded right sidebar mounts so `@FocusState` reliably attaches.
+            tacticalFocusRetryTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: 120_000_000)
+                } catch {
+                    return
+                }
+                guard let self,
+                      !Task.isCancelled,
+                      self.isExpanded,
+                      !self.isStandardWindowHidden,
+                      self.isRightSidebarVisible else { return }
+                self.pendingTacticalInputFocus = true
+                self.onRequestKeyWindowFocus?(false)
+                self.tacticalInputFocusToken &+= 1
+            }
+        }
+    }
+
+    public func flashNotchTacticalTicker(_ text: String) {
+        let cleaned = Self.compactTickerLine(text, maxChars: 36)
+        guard !cleaned.isEmpty else {
+            clearNotchTacticalTicker()
+            return
+        }
+        notchTacticalTickerText = cleaned
+        notchTickerDismissTask?.cancel()
+        notchTickerDismissTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 6_000_000_000)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            if self.notchTacticalTickerText == cleaned {
+                self.notchTacticalTickerText = nil
+            }
+        }
+    }
+
+    func clearNotchTacticalTicker() {
+        notchTickerDismissTask?.cancel()
+        notchTickerDismissTask = nil
+        if notchTacticalTickerText != nil {
+            notchTacticalTickerText = nil
+        }
+    }
+
+    func resetIncomingQuestionDetectorState() {
+        incomingQuestionDetector.reset()
+        if pendingIncomingQuestion != nil {
+            pendingIncomingQuestion = nil
+        }
+    }
+
+    func evaluateIncomingQuestionIfNeeded(_ segment: TranscriptSegment) {
+        // Strictly enforce intervention level first: .manualOnly and .p0Only emit ZERO incoming-question
+        // banners, ZERO notch flashes, and ZERO automatic tactical asks.
+        guard activeInterventionLevel == .activeAdvisor else {
+            return
+        }
+        // Never process incoming questions while draining final segments during .stopping or after stop.
+        guard recordingState == .recording || (isReplaySimulating && !isReplayPaused) else {
+            return
+        }
+        guard segment.speaker == .remote,
+              segment.status == .done,
+              !segment.echoSuppressed else {
+            return
+        }
+        let triggerKeywords = IncomingQuestionDetector.parseTriggerKeywords(config.incomingQuestionKeywords)
+        guard let detected = incomingQuestionDetector.evaluate(
+            segment: segment,
+            triggerKeywords: triggerKeywords
+        ) else {
+            return
+        }
+        pendingIncomingQuestion = detected
+        if !isExpanded {
+            flashNotchTacticalTicker("⚡ 提问：\(String(detected.questionText.prefix(24)))")
+        }
+        if !aiEgressDisabled
+            && isAnyAIEngineReady
+            && !isRunningTacticalAsk
+            && !isCopilotRequestInFlight {
+            runTacticalAsk(
+                action: .whatToSay,
+                recipe: nil,
+                roughThought: nil,
+                questionOverride: detected,
+                isAutoTriggered: true
+            )
+        }
+    }
+
+    // MARK: - Tactical Advisor Execution Engine
+
+    func recentSegmentsForTacticalAsk(windowSeconds: Int) -> [TranscriptSegment] {
+        let visible = visibleSegments
+        guard !visible.isEmpty else { return [] }
+        let effectiveWindow = max(15, windowSeconds)
+        let latestEnd = visible.map(\.endOffsetSec).max() ?? 0
+        let cutoff = max(0.0, latestEnd - Double(effectiveWindow))
+        let inWindow = visible.filter { $0.endOffsetSec >= cutoff }
+        if inWindow.count >= 4 || inWindow.count == visible.count {
+            return inWindow
+        }
+        return Array(visible.suffix(15))
+    }
+
+    private func runTacticalAsk(
+        action: TacticalChipAction,
+        recipe: TacticalRecipe?,
+        roughThought: String?,
+        questionOverride: DetectedIncomingQuestion?,
+        isAutoTriggered: Bool = false
+    ) {
+        if aiEgressDisabled {
+            if !isAutoTriggered {
+                showToast("本场已关闭 AI 外发，无法调用参谋引擎")
+            }
+            return
+        }
+        guard !isRunningTacticalAsk && !isCopilotRequestInFlight else {
+            if !isAutoTriggered {
+                showToast("当前已有 AI 请求在进行中，请稍候或先取消")
+            }
+            return
+        }
+
+        let effectiveWindowSeconds = recipe?.windowSeconds ?? action.windowSeconds
+        let recentSegs = recentSegmentsForTacticalAsk(windowSeconds: effectiveWindowSeconds)
+        // Scope pendingIncomingQuestion strictly to .whatToSay (without recipe) or explicit questionOverride.
+        let effectiveQuestion: DetectedIncomingQuestion?
+        if let questionOverride {
+            effectiveQuestion = questionOverride
+        } else if action == .whatToSay && recipe == nil {
+            effectiveQuestion = pendingIncomingQuestion
+        } else {
+            effectiveQuestion = nil
+        }
+        let questionToClearOnAnswer = effectiveQuestion
+        // Automatic tactical asks must never read, attach, or consume pendingScreenSnapshot.
+        let consumedSnapshot: ScreenContextSnapshot? = isAutoTriggered ? nil : pendingScreenSnapshot
+        let sendImage: Bool = !isAutoTriggered && consumedSnapshot != nil && includeScreenImageOnNextAsk
+        let targetSessionId = currentSession?.sessionId
+        let stance = activeAdvisorStance
+        let scenario = activeScenario
+
+        let promptInput = TacticalPromptInput(
+            action: action,
+            stance: stance,
+            scenario: scenario,
+            recentSegments: recentSegs,
+            sessionTitle: currentSession?.title ?? "",
+            domainGlossary: config.domainGlossary,
+            preMeetingContext: config.preMeetingContext,
+            roughThought: roughThought,
+            recipe: recipe,
+            screenOCRText: consumedSnapshot?.ocrText,
+            detectedQuestion: effectiveQuestion?.questionText
+        )
+        let built = TacticalPromptBuilder.build(input: promptInput)
+        let cardTitle = "[\(stance.shortLabel)] \(built.title)"
+
+        let anchor: InsightCard.Anchor
+        if let q = effectiveQuestion {
+            anchor = InsightCard.Anchor(
+                sequenceStart: q.segmentSequence,
+                sequenceEnd: q.segmentSequence,
+                startOffsetSec: q.startOffsetSec
+            )
+        } else if let first = recentSegs.first, let last = recentSegs.last {
+            anchor = InsightCard.Anchor(
+                sequenceStart: first.sequence,
+                sequenceEnd: last.sequence,
+                startOffsetSec: last.startOffsetSec
+            )
+        } else {
+            anchor = resolveAnchor(for: nil)
+        }
+
+        if !isAutoTriggered {
+            if !isRightSidebarVisible {
+                isRightSidebarVisible = true
+            }
+            if cardFilterKind != nil && cardFilterKind != .qa {
+                cardFilterKind = nil
+            }
+        }
+
+        let webProviders = loggedInSelectedWebProviders
+        let bridge = (!webProviders.isEmpty) ? bridgeServer : nil
+        let preferredCLI = shouldPreferLocalCLI ? activeLocalCLIBackend : nil
+        let openAI = openAIBackend
+        let fallbackCLI = activeLocalCLIBackend
+        let textOnlyImageDroppedToast = "当前通道仅支持纯文本，已发送本地 OCR 文字（未附带截图原图）"
+
+        guard bridge != nil || preferredCLI != nil || openAI != nil || fallbackCLI != nil else {
+            if !isAutoTriggered {
+                writeToPasteboard("\(built.systemPrompt)\n\n\(built.userPrompt)")
+                if sendImage {
+                    showToast(textOnlyImageDroppedToast)
+                } else {
+                    showToast("未配置可用 AI 引擎（API / 本地 CLI / 伴侣插件），已复制参谋提示词到剪贴板")
+                }
+            }
+            return
+        }
+
+        activeQAGeneration &+= 1
+        let generation = activeQAGeneration
+        isCopilotRequestInFlight = true
+        isRunningTacticalAsk = true
+        isActiveTacticalAskAutoTriggered = isAutoTriggered
+        lastQARetryContext = nil
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeQAGeneration == generation {
+                    self.isCopilotRequestInFlight = false
+                    self.isRunningTacticalAsk = false
+                    self.isActiveTacticalAskAutoTriggered = false
+                    self.activeLiveQATask = nil
+                    self.activeQABackend = nil
+                    self.activeOpenAIRequestId = nil
+                    self.activeBridgeRequestId = nil
+                }
+            }
+
+            // 1. Chrome Companion Bridge Web providers (supports optional PNG screenshot attachment)
+            if let bridge, !webProviders.isEmpty {
+                let webOutcome = await self.performWebBridgeTacticalInCurrentTask(
+                    generation: generation,
+                    sessionId: targetSessionId,
+                    providers: webProviders,
+                    bridge: bridge,
+                    systemPrompt: built.systemPrompt,
+                    userPrompt: built.userPrompt,
+                    rawTitle: built.title,
+                    cardTitle: cardTitle,
+                    anchor: anchor,
+                    consumedSnapshot: consumedSnapshot,
+                    sendImage: sendImage,
+                    answeredQuestion: questionToClearOnAnswer
+                )
+                if webOutcome.handled {
+                    return
+                }
+                guard !Task.isCancelled,
+                      self.activeQAGeneration == generation,
+                      !self.aiEgressDisabled,
+                      self.currentSession?.sessionId == targetSessionId else { return }
+
+                let reason = webOutcome.failureReason ?? "网页引擎无响应或已断连"
+                self.liveQACard = nil
+
+                if self.shouldPreferLocalCLI, let cli = self.activeLocalCLIBackend {
+                    self.showToast(
+                        sendImage
+                            ? textOnlyImageDroppedToast
+                            : "网页参谋失败（\(reason)），自动回落本地 CLI（\(self.config.localCLIAgent.displayName)）"
+                    )
+                    await self.performLocalCLITacticalInCurrentTask(
+                        generation: generation,
+                        sessionId: targetSessionId,
+                        backend: cli,
+                        systemPrompt: built.systemPrompt,
+                        userPrompt: built.userPrompt,
+                        rawTitle: built.title,
+                        cardTitle: cardTitle,
+                        anchor: anchor,
+                        consumedSnapshot: consumedSnapshot,
+                        answeredQuestion: questionToClearOnAnswer
+                    )
+                } else if let openAI = self.openAIBackend {
+                    self.showToast(
+                        sendImage
+                            ? textOnlyImageDroppedToast
+                            : "网页参谋失败（\(reason)），自动回落轻量 API（\(self.config.openAICompatModel)）"
+                    )
+                    await self.performOpenAITacticalInCurrentTask(
+                        generation: generation,
+                        sessionId: targetSessionId,
+                        backend: openAI,
+                        systemPrompt: built.systemPrompt,
+                        userPrompt: built.userPrompt,
+                        rawTitle: built.title,
+                        cardTitle: cardTitle,
+                        anchor: anchor,
+                        consumedSnapshot: consumedSnapshot,
+                        answeredQuestion: questionToClearOnAnswer
+                    )
+                } else if let cli = self.activeLocalCLIBackend {
+                    self.showToast(
+                        sendImage
+                            ? textOnlyImageDroppedToast
+                            : "网页参谋失败（\(reason)），自动回落本地 CLI（\(self.config.localCLIAgent.displayName)）"
+                    )
+                    await self.performLocalCLITacticalInCurrentTask(
+                        generation: generation,
+                        sessionId: targetSessionId,
+                        backend: cli,
+                        systemPrompt: built.systemPrompt,
+                        userPrompt: built.userPrompt,
+                        rawTitle: built.title,
+                        cardTitle: cardTitle,
+                        anchor: anchor,
+                        consumedSnapshot: consumedSnapshot,
+                        answeredQuestion: questionToClearOnAnswer
+                    )
+                } else {
+                    self.showToast("网页参谋失败：\(reason)")
+                }
+                return
+            }
+
+            // 2. Slow lane explicitly configured to Local CLI (text-only)
+            if let cli = preferredCLI {
+                if sendImage {
+                    self.showToast(textOnlyImageDroppedToast)
+                }
+                await self.performLocalCLITacticalInCurrentTask(
+                    generation: generation,
+                    sessionId: targetSessionId,
+                    backend: cli,
+                    systemPrompt: built.systemPrompt,
+                    userPrompt: built.userPrompt,
+                    rawTitle: built.title,
+                    cardTitle: cardTitle,
+                    anchor: anchor,
+                    consumedSnapshot: consumedSnapshot,
+                    answeredQuestion: questionToClearOnAnswer
+                )
+                return
+            }
+
+            // 3. OpenAI-Compatible API (text-only fast streaming teleprompter)
+            if let openAI {
+                if sendImage {
+                    self.showToast(textOnlyImageDroppedToast)
+                }
+                await self.performOpenAITacticalInCurrentTask(
+                    generation: generation,
+                    sessionId: targetSessionId,
+                    backend: openAI,
+                    systemPrompt: built.systemPrompt,
+                    userPrompt: built.userPrompt,
+                    rawTitle: built.title,
+                    cardTitle: cardTitle,
+                    anchor: anchor,
+                    consumedSnapshot: consumedSnapshot,
+                    answeredQuestion: questionToClearOnAnswer
+                )
+                return
+            }
+
+            // 4. Fallback Local CLI (text-only)
+            if let cli = fallbackCLI {
+                if sendImage {
+                    self.showToast(textOnlyImageDroppedToast)
+                }
+                await self.performLocalCLITacticalInCurrentTask(
+                    generation: generation,
+                    sessionId: targetSessionId,
+                    backend: cli,
+                    systemPrompt: built.systemPrompt,
+                    userPrompt: built.userPrompt,
+                    rawTitle: built.title,
+                    cardTitle: cardTitle,
+                    anchor: anchor,
+                    consumedSnapshot: consumedSnapshot,
+                    answeredQuestion: questionToClearOnAnswer
+                )
+            }
+        }
+        activeLiveQATask = task
+    }
+
+    private func performWebBridgeTacticalInCurrentTask(
+        generation: Int,
+        sessionId: String?,
+        providers: [CopilotProviderID],
+        bridge: LocalCopilotBridgeServer,
+        systemPrompt: String,
+        userPrompt: String,
+        rawTitle: String,
+        cardTitle: String,
+        anchor: InsightCard.Anchor,
+        consumedSnapshot: ScreenContextSnapshot?,
+        sendImage: Bool,
+        answeredQuestion: DetectedIncomingQuestion?
+    ) async -> (handled: Bool, failureReason: String?) {
+        guard !Task.isCancelled,
+              activeQAGeneration == generation,
+              !aiEgressDisabled,
+              currentSession?.sessionId == sessionId else {
+            return (true, nil)
+        }
+
+        let reqId = "tac_web_\(UUID().uuidString.prefix(8))"
+        activeQABackend = .webBridge
+        activeBridgeRequestId = reqId
+
+        var initialResponses: [CopilotProviderID: CopilotProviderResponse] = [:]
+        for p in providers {
+            initialResponses[p] = CopilotProviderResponse(provider: p, text: "", isStreaming: true)
+        }
+        var card = CopilotCard(
+            id: "live_\(reqId)",
+            timestamp: Date(),
+            title: cardTitle,
+            mode: .rollingWindow,
+            providers: providers,
+            responses: initialResponses
+        )
+        liveQACard = card
+
+        // Attach ONLY the already-captured same-frame PNG from consumedSnapshot (never silently re-capture).
+        let imageAttachment: CopilotAttachment?
+        if sendImage, let pngData = consumedSnapshot?.pngData, !pngData.isEmpty {
+            imageAttachment = CopilotAttachment(
+                name: "screen_context.png",
+                mimeType: "image/png",
+                contentBase64: pngData.base64EncodedString()
+            )
+        } else {
+            if sendImage, consumedSnapshot != nil {
+                showToast("当前屏幕快照不含原图，需重新截屏以附带原图（本次仅发送本地 OCR 文字）")
+            }
+            imageAttachment = nil
+        }
+
+        let combinedPrompt = "\(systemPrompt)\n\n\(userPrompt)"
+        let stream = bridge.sendRequest(
+            requestId: reqId,
+            providers: providers,
+            prompt: combinedPrompt,
+            cursors: [:],
+            attachment: imageAttachment
+        )
+
+        var streamFailure: String?
+        do {
+            for try await event in stream {
+                guard !Task.isCancelled,
+                      activeQAGeneration == generation,
+                      !aiEgressDisabled,
+                      currentSession?.sessionId == sessionId else {
+                    return (true, nil)
+                }
+                switch event {
+                case .started(let provider, let url):
+                    var resp = card.responses[provider] ?? CopilotProviderResponse(provider: provider, isStreaming: true)
+                    resp.isStreaming = true
+                    if let url, !url.isEmpty { resp.externalUrl = url }
+                    card.responses[provider] = resp
+                    liveQACard = card
+                case .delta(let provider, let delta):
+                    var resp = card.responses[provider] ?? CopilotProviderResponse(provider: provider, isStreaming: true)
+                    resp.text += delta
+                    resp.isStreaming = true
+                    card.responses[provider] = resp
+                    liveQACard = card
+                case .snapshot(let provider, let text):
+                    var resp = card.responses[provider] ?? CopilotProviderResponse(provider: provider, isStreaming: true)
+                    resp.text = text
+                    resp.isStreaming = true
+                    card.responses[provider] = resp
+                    liveQACard = card
+                case .completed(let provider, let fullText, _, let url):
+                    var resp = card.responses[provider] ?? CopilotProviderResponse(provider: provider)
+                    resp.text = fullText
+                    resp.isStreaming = false
+                    if let url, !url.isEmpty { resp.externalUrl = url }
+                    card.responses[provider] = resp
+                    liveQACard = card
+                case .failed(let provider, let message):
+                    var resp = card.responses[provider] ?? CopilotProviderResponse(provider: provider)
+                    resp.isStreaming = false
+                    resp.errorMessage = message
+                    card.responses[provider] = resp
+                    liveQACard = card
+                }
+            }
+        } catch is CancellationError {
+            return (true, nil)
+        } catch {
+            streamFailure = error.localizedDescription
+        }
+
+        guard !Task.isCancelled,
+              activeQAGeneration == generation,
+              !aiEgressDisabled,
+              currentSession?.sessionId == sessionId else {
+            return (true, nil)
+        }
+
+        for provider in providers {
+            if var resp = card.responses[provider], resp.isStreaming {
+                resp.isStreaming = false
+                if resp.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && resp.errorMessage == nil {
+                    resp.errorMessage = streamFailure ?? "网页引擎未返回内容"
+                }
+                card.responses[provider] = resp
+            }
+        }
+
+        let succeededProviders = providers.filter { provider in
+            guard let resp = card.responses[provider] else { return false }
+            let clean = resp.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return resp.errorMessage == nil && !clean.isEmpty
+        }
+
+        if !succeededProviders.isEmpty {
+            var firstBody = ""
+            for provider in succeededProviders {
+                guard let resp = card.responses[provider] else { continue }
+                let body = resp.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if firstBody.isEmpty { firstBody = body }
+                let savedCard = InsightCard(
+                    kind: .qa,
+                    title: succeededProviders.count > 1 ? "\(cardTitle) · \(provider.displayName)" : cardTitle,
+                    body: body,
+                    term: nil,
+                    anchor: anchor,
+                    source: "tactical:\(provider.rawValue)",
+                    externalUrl: resp.externalUrl
+                )
+                await persistOrAppendTacticalCard(savedCard, sessionId: sessionId)
+            }
+            finalizeConsumedTacticalContext(
+                consumedSnapshot: consumedSnapshot,
+                answeredQuestion: answeredQuestion,
+                rawTitle: rawTitle,
+                responseText: firstBody
+            )
+            let failedProviders = providers.filter { !succeededProviders.contains($0) }
+            if !failedProviders.isEmpty {
+                let names = failedProviders.map(\.displayName).joined(separator: "/")
+                showToast("部分网页模型失败（\(names)），其余结果已保存")
+            }
+            if activeQAGeneration == generation {
+                liveQACard = nil
+            }
+            return (true, nil)
+        }
+
+        let failureReason = providers
+            .compactMap { card.responses[$0]?.errorMessage }
+            .first ?? streamFailure ?? "网页引擎无响应或已断连"
+        return (false, failureReason)
+    }
+
+    private func performOpenAITacticalInCurrentTask(
+        generation: Int,
+        sessionId: String?,
+        backend: OpenAICompatibleCopilotBackend,
+        systemPrompt: String,
+        userPrompt: String,
+        rawTitle: String,
+        cardTitle: String,
+        anchor: InsightCard.Anchor,
+        consumedSnapshot: ScreenContextSnapshot?,
+        answeredQuestion: DetectedIncomingQuestion?
+    ) async {
+        guard !Task.isCancelled,
+              activeQAGeneration == generation,
+              !aiEgressDisabled,
+              currentSession?.sessionId == sessionId else { return }
+
+        let reqId = "oai_tac_\(UUID().uuidString.prefix(8))"
+        activeQABackend = .openAI
+        activeOpenAIRequestId = reqId
+
+        var card = CopilotCard(
+            id: "live_\(reqId)",
+            timestamp: Date(),
+            title: cardTitle,
+            mode: .rollingWindow,
+            providers: [.openaiCompatible],
+            responses: [
+                .openaiCompatible: CopilotProviderResponse(
+                    provider: .openaiCompatible,
+                    text: "",
+                    isStreaming: true
+                )
+            ]
+        )
+        liveQACard = card
+
+        let stream = backend.sendMessages(
+            requestId: reqId,
+            messages: [.system(systemPrompt), .user(userPrompt)],
+            lane: "tactical",
+            modelOverride: nil,
+            sessionId: sessionId,
+            provider: .openaiCompatible
+        )
+
+        var finalFullText = ""
+        var streamError: String?
+
+        do {
+            for try await event in stream {
+                guard !Task.isCancelled,
+                      activeQAGeneration == generation,
+                      !aiEgressDisabled,
+                      currentSession?.sessionId == sessionId else { return }
+                switch event {
+                case .started:
+                    break
+                case .delta(_, let delta):
+                    finalFullText += delta
+                    card.responses[.openaiCompatible] = CopilotProviderResponse(
+                        provider: .openaiCompatible,
+                        text: finalFullText,
+                        isStreaming: true
+                    )
+                    liveQACard = card
+                case .snapshot(_, let text):
+                    finalFullText = text
+                    card.responses[.openaiCompatible] = CopilotProviderResponse(
+                        provider: .openaiCompatible,
+                        text: finalFullText,
+                        isStreaming: true
+                    )
+                    liveQACard = card
+                case .completed(_, let fullText, _, _):
+                    finalFullText = fullText
+                case .failed(_, let message):
+                    streamError = message
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            streamError = error.localizedDescription
+        }
+
+        if sessionId != nil {
+            await refreshSessionUsageSummary()
+        }
+        guard !Task.isCancelled,
+              activeQAGeneration == generation,
+              !aiEgressDisabled,
+              currentSession?.sessionId == sessionId else { return }
+
+        let cleanText = finalFullText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let streamError {
+            card.responses[.openaiCompatible] = CopilotProviderResponse(
+                provider: .openaiCompatible,
+                text: cleanText,
+                isStreaming: false,
+                errorMessage: streamError
+            )
+            liveQACard = card
+            showToast("参谋响应失败：\(streamError)")
+            return
+        }
+
+        guard !cleanText.isEmpty else {
+            card.responses[.openaiCompatible] = CopilotProviderResponse(
+                provider: .openaiCompatible,
+                text: "",
+                isStreaming: false,
+                errorMessage: "模型返回空内容"
+            )
+            liveQACard = card
+            showToast("参谋响应失败：模型返回空内容")
+            return
+        }
+
+        let sourceTag = "tactical:openai-compatible:\(config.openAICompatModel)"
+        let savedCard = InsightCard(
+            kind: .qa,
+            title: cardTitle,
+            body: cleanText,
+            term: nil,
+            anchor: anchor,
+            source: sourceTag
+        )
+        await persistOrAppendTacticalCard(savedCard, sessionId: sessionId)
+        finalizeConsumedTacticalContext(
+            consumedSnapshot: consumedSnapshot,
+            answeredQuestion: answeredQuestion,
+            rawTitle: rawTitle,
+            responseText: cleanText
+        )
+        if activeQAGeneration == generation {
+            liveQACard = nil
+        }
+    }
+
+    private func performLocalCLITacticalInCurrentTask(
+        generation: Int,
+        sessionId: String?,
+        backend: LocalCLICopilotBackend,
+        systemPrompt: String,
+        userPrompt: String,
+        rawTitle: String,
+        cardTitle: String,
+        anchor: InsightCard.Anchor,
+        consumedSnapshot: ScreenContextSnapshot?,
+        answeredQuestion: DetectedIncomingQuestion?
+    ) async {
+        guard !Task.isCancelled,
+              activeQAGeneration == generation,
+              !aiEgressDisabled,
+              currentSession?.sessionId == sessionId else { return }
+
+        activeQABackend = .localCLI
+        let cardId = "live_cli_tac_\(UUID().uuidString.prefix(8))"
+        var card = CopilotCard(
+            id: cardId,
+            timestamp: Date(),
+            title: cardTitle,
+            mode: .rollingWindow,
+            providers: [.localCLI],
+            responses: [
+                .localCLI: CopilotProviderResponse(
+                    provider: .localCLI,
+                    text: "",
+                    isStreaming: true
+                )
+            ]
+        )
+        liveQACard = card
+
+        do {
+            let output = try await backend.executePrompt(
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                modelOverride: nil
+            )
+            guard !Task.isCancelled,
+                  activeQAGeneration == generation,
+                  !aiEgressDisabled,
+                  currentSession?.sessionId == sessionId else { return }
+
+            let cleanText = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanText.isEmpty else {
+                card.responses[.localCLI] = CopilotProviderResponse(
+                    provider: .localCLI,
+                    text: "",
+                    isStreaming: false,
+                    errorMessage: "本地 CLI 返回空内容"
+                )
+                liveQACard = card
+                showToast("本地 CLI 参谋响应失败：返回空内容")
+                return
+            }
+
+            let savedCard = InsightCard(
+                kind: .qa,
+                title: cardTitle,
+                body: cleanText,
+                term: nil,
+                anchor: anchor,
+                source: "tactical:\(localCLISourceTag)"
+            )
+            await persistOrAppendTacticalCard(savedCard, sessionId: sessionId)
+            finalizeConsumedTacticalContext(
+                consumedSnapshot: consumedSnapshot,
+                answeredQuestion: answeredQuestion,
+                rawTitle: rawTitle,
+                responseText: cleanText
+            )
+            if activeQAGeneration == generation {
+                liveQACard = nil
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled,
+                  activeQAGeneration == generation,
+                  !aiEgressDisabled,
+                  currentSession?.sessionId == sessionId else { return }
+            card.responses[.localCLI] = CopilotProviderResponse(
+                provider: .localCLI,
+                text: "",
+                isStreaming: false,
+                errorMessage: error.localizedDescription
+            )
+            liveQACard = card
+            showToast("本地 CLI 参谋失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func persistOrAppendTacticalCard(_ card: InsightCard, sessionId: String?) async {
+        if let sessionId {
+            await persistAndAppendInsightCard(card, sessionId: sessionId)
+        } else {
+            guard currentSession == nil else { return }
+            if !insightCards.contains(where: { $0.id == card.id }) {
+                insightCards.append(card)
+            }
+        }
+    }
+
+    private func finalizeConsumedTacticalContext(
+        consumedSnapshot: ScreenContextSnapshot?,
+        answeredQuestion: DetectedIncomingQuestion?,
+        rawTitle: String,
+        responseText: String
+    ) {
+        if isActiveTacticalAskAutoTriggered && activeInterventionLevel != .activeAdvisor {
+            return
+        }
+        if let consumedSnapshot, pendingScreenSnapshot == consumedSnapshot {
+            pendingScreenSnapshot = nil
+        }
+        if let answeredQuestion, pendingIncomingQuestion?.id == answeredQuestion.id {
+            pendingIncomingQuestion = nil
+        }
+        if !isExpanded {
+            flashNotchTacticalTicker(Self.makeTacticalTickerSummary(title: rawTitle, responseText: responseText))
+        }
+    }
+
+    static func makeTacticalTickerSummary(title: String, responseText: String) -> String {
+        let lines = responseText
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var first = lines.first ?? ""
+        first = first.replacingOccurrences(of: "**", with: "")
+        while first.hasPrefix("-") || first.hasPrefix("•") || first.hasPrefix("*") || first.hasPrefix("#") || first.hasPrefix(" ") {
+            first.removeFirst()
+        }
+        for prefix in ["直接结论/开场白：", "直接结论/开场白:", "直接结论：", "直接结论:", "开场白：", "开场白:"] {
+            if first.hasPrefix(prefix) {
+                first = String(first.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        let compact = compactTickerLine(first, maxChars: 28)
+        if !compact.isEmpty {
+            return "🎯 \(compact)"
+        }
+        return "🎯 \(compactTickerLine(title, maxChars: 24)) 已就绪"
+    }
+
+    static func compactTickerLine(_ raw: String, maxChars: Int) -> String {
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard collapsed.count > maxChars else { return collapsed }
+        return String(collapsed.prefix(max(1, maxChars - 1))) + "…"
     }
 
 }

@@ -9,11 +9,31 @@ private final class HotKeyCallbackBox: @unchecked Sendable {
     }
 }
 
+public typealias HotKeyAction = HotKeyManager.Action
+
 @MainActor
 public final class HotKeyManager {
-    public enum Action: UInt32, Sendable {
-        case toggleHUD = 1      // ⌥Space
-        case microBookmark = 2  // ⌥B
+    public enum Action: UInt32, Sendable, CaseIterable {
+        case toggleHUD = 1           // ⌥Space
+        case microBookmark = 2       // ⌥B
+        case tacticalWhatToSay = 3   // ⌥↩ (NEVER hijack ⌘Enter)
+        case focusTacticalDock = 4   // ⌥/
+        case captureScreenOCR = 5    // ⌥⇧S
+
+        public var keyDisplay: String {
+            switch self {
+            case .toggleHUD:
+                return "⌥Space"
+            case .microBookmark:
+                return "⌥B"
+            case .tacticalWhatToSay:
+                return "⌥↩"
+            case .focusTacticalDock:
+                return "⌥/"
+            case .captureScreenOCR:
+                return "⌥⇧S"
+            }
+        }
 
         public var displayDescription: String {
             switch self {
@@ -21,6 +41,12 @@ public final class HotKeyManager {
                 return "⌥Space（显隐浮窗）"
             case .microBookmark:
                 return "⌥B（微书签）"
+            case .tacticalWhatToSay:
+                return "⌥↩（一键怎么回）"
+            case .focusTacticalDock:
+                return "⌥/（聚焦战术输入）"
+            case .captureScreenOCR:
+                return "⌥⇧S（读取当前屏幕）"
             }
         }
     }
@@ -85,7 +111,10 @@ public final class HotKeyManager {
 
         let defaultHotKeys: [(keyCode: UInt32, modifiers: UInt32, action: Action)] = [
             (UInt32(kVK_Space), UInt32(optionKey), .toggleHUD),
-            (UInt32(kVK_ANSI_B), UInt32(optionKey), .microBookmark)
+            (UInt32(kVK_ANSI_B), UInt32(optionKey), .microBookmark),
+            (UInt32(kVK_Return), UInt32(optionKey), .tacticalWhatToSay),
+            (UInt32(kVK_ANSI_Slash), UInt32(optionKey), .focusTacticalDock),
+            (UInt32(kVK_ANSI_S), UInt32(optionKey | shiftKey), .captureScreenOCR)
         ]
 
         var eventType = EventTypeSpec(

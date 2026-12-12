@@ -77,6 +77,17 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
             self?.settingsWindow?.sharingType = hide ? .none : .readOnly
         }
 
+        coordinator.onRequestKeyWindowFocus = { [weak self] deferToNextRunLoop in
+            guard let self else { return }
+            if deferToNextRunLoop {
+                DispatchQueue.main.async { [weak self] in
+                    self?.activateActiveWorkbenchWindowForKeyInput()
+                }
+            } else {
+                self.activateActiveWorkbenchWindowForKeyInput()
+            }
+        }
+
         statusBarController = StatusBarController(
             coordinator: coordinator,
             onOpenSettings: { [weak self] in self?.openSettingsWindow() },
@@ -105,6 +116,16 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
                 } else {
                     self.coordinator.toggleBookmarkBar()
                 }
+            case .tacticalWhatToSay:
+                self.ensureWorkbenchVisibleForTacticalAction()
+                self.coordinator.triggerTacticalChip(.whatToSay)
+            case .focusTacticalDock:
+                self.coordinator.focusTacticalInputBar()
+            case .captureScreenOCR:
+                self.coordinator.captureScreenContextOnDemandInternal(
+                    includeImage: self.coordinator.includeScreenImageOnNextAsk,
+                    focusTacticalDockOnSuccess: true
+                )
             }
         }
         let failedHotKeys = hk.registerDefaultHotKeys()
@@ -380,6 +401,51 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         } else {
             coordinator.toggleExpanded()
         }
+    }
+
+    private func ensureWorkbenchVisibleForTacticalAction() {
+        let needsLayout = !coordinator.isExpanded
+            || coordinator.isStandardWindowHidden
+            || (!coordinator.isWindowPinnedOnTop && standardWindow?.isMiniaturized == true)
+        coordinator.isRightSidebarVisible = true
+        coordinator.clearNotchTacticalTicker()
+        if coordinator.unreadCautionCardsCount > 0 {
+            coordinator.unreadCautionCardsCount = 0
+        }
+        if !coordinator.isWindowPinnedOnTop {
+            if needsLayout || standardWindow?.isVisible != true {
+                bringWorkbenchToFront()
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+                standardWindow?.makeKeyAndOrderFront(nil)
+                syncSettingsWindowLevel(appIsActive: true)
+            }
+            return
+        }
+        if needsLayout {
+            coordinator.isExpanded = true
+            coordinator.isStandardWindowHidden = false
+            coordinator.onLayoutStateChanged?()
+        } else {
+            hudPanel?.orderFrontRegardless()
+        }
+    }
+
+    private func activateActiveWorkbenchWindowForKeyInput() {
+        guard coordinator.isExpanded, !coordinator.isStandardWindowHidden else { return }
+        if !coordinator.isWindowPinnedOnTop {
+            let window = ensureStandardWindow()
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        } else if let panel = hudPanel {
+            panel.allowsKeyInput = true
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+        }
+        syncSettingsWindowLevel(appIsActive: true)
     }
 
     private func desiredSettingsWindowLevel(appIsActive: Bool) -> NSWindow.Level {

@@ -331,6 +331,18 @@ extension MeetingCoordinator {
         candidate.attachedContextFiles = SessionMetadata.normalizePathList(candidate.attachedContextFiles)
         candidate.cloudAudioArchivePath = candidate.cloudAudioArchivePath.trimmingCharacters(in: .whitespacesAndNewlines)
         candidate.preferredMicrophoneUID = candidate.preferredMicrophoneUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        candidate.incomingQuestionKeywords = candidate.incomingQuestionKeywords.trimmingCharacters(in: .whitespacesAndNewlines)
+        candidate.customTacticalRecipes = candidate.customTacticalRecipes
+            .map { recipe in
+                TacticalRecipe(
+                    id: recipe.id,
+                    slashCommand: recipe.slashCommand,
+                    title: recipe.title,
+                    promptTemplate: recipe.promptTemplate,
+                    windowSeconds: recipe.windowSeconds
+                )
+            }
+            .filter { !$0.slashCommand.isEmpty }
 
         let previousConfig = config
 
@@ -476,6 +488,13 @@ extension MeetingCoordinator {
         do {
             try await store.saveConfig(candidate)
             config = candidate
+            activeAdvisorStance = config.defaultAdvisorStance
+            activeInterventionLevel = config.advisorInterventionLevel
+            if activeInterventionLevel != .activeAdvisor {
+                cancelInFlightAutoTacticalAskIfNeeded()
+            }
+            await sidebarEngine.setAdvisorStance(activeAdvisorStance)
+            await sidebarEngine.setInterventionLevel(activeInterventionLevel)
             let ticketSource = config.tingwuTicketSource
             tingwuTicketSourceLock.withLock { $0 = ticketSource }
             settingsDraft.syncCommittedConfig(config, resetDraft: true)

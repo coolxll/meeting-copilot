@@ -6,10 +6,12 @@ import MeetingCopilotCore
 /// - Compact controls row: Web Bridge status + selectable web provider chips, quick presets, Reset Thread, Obsidian Export, Post-Meeting Summary
 /// - Live streaming QA card (multi-model tabs + Cancel / Retry)
 /// - Persisted `InsightCard` stream with click-to-jump-back, `↗ 去网页续聊`, `👎 没用`, `不再解释`
+/// - Always-on v1.6 Tactical Advisor Dock: Incoming Question Banner, Pending Screen OCR Strip, `/` Recipe Autocomplete, 1-tap tactical chips & 5-word thought expansion bar
 /// - Footer status line with `SidebarEngineStatus` + cumulative session token telemetry
 public struct CardStreamView: View {
     @Bindable var coordinator: MeetingCoordinator
     let onOpenSettings: () -> Void
+    @FocusState private var isTacticalInputFocused: Bool
 
     public init(coordinator: MeetingCoordinator, onOpenSettings: @escaping () -> Void) {
         self.coordinator = coordinator
@@ -31,10 +33,49 @@ public struct CardStreamView: View {
 
             cardListScrollView
 
+            if let incomingQuestion = coordinator.pendingIncomingQuestion {
+                Divider().overlay(Color.orange.opacity(0.35))
+                incomingQuestionBanner(incomingQuestion)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if let screenSnapshot = coordinator.pendingScreenSnapshot {
+                Divider().overlay(Color.cyan.opacity(0.28))
+                pendingScreenContextStrip(screenSnapshot)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if shouldShowSlashRecipeAutocomplete {
+                Divider().overlay(Color.cyan.opacity(0.24))
+                slashRecipeAutocompleteStrip
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            Divider().overlay(Color.white.opacity(0.12))
+            tacticalAdvisorDock
+
             Divider().overlay(Color.white.opacity(0.1))
             footerStatusBar
         }
         .background(Color.white.opacity(0.015))
+        .animation(.easeInOut(duration: 0.16), value: coordinator.pendingIncomingQuestion?.id)
+        .animation(.easeInOut(duration: 0.16), value: coordinator.pendingScreenSnapshot?.capturedAt)
+        .animation(.easeInOut(duration: 0.14), value: shouldShowSlashRecipeAutocomplete)
+        .onAppear {
+            consumePendingTacticalInputFocusIfNeeded()
+        }
+        .onChange(of: coordinator.tacticalInputFocusToken) { _, newToken in
+            guard newToken > 0 else { return }
+            consumePendingTacticalInputFocusIfNeeded()
+        }
+    }
+
+    private func consumePendingTacticalInputFocusIfNeeded() {
+        guard coordinator.pendingTacticalInputFocus else { return }
+        coordinator.pendingTacticalInputFocus = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            isTacticalInputFocused = true
+        }
     }
 
     // MARK: - Filter Tabs
@@ -874,6 +915,373 @@ public struct CardStreamView: View {
             parts.append("伴侣插件在线（\(coordinator.bridgeStatus.loggedInProviders.count) 个网页登录）")
         }
         return parts.joined(separator: " · ")
+    }
+
+    // MARK: - v1.6 Tactical Advisor Dock & Live Banners
+
+    private var shouldShowSlashRecipeAutocomplete: Bool {
+        !coordinator.matchedSlashRecipes.isEmpty
+            && coordinator.tacticalInputText.trimmingCharacters(in: .whitespaces).hasPrefix("/")
+    }
+
+    private var canSubmitTacticalInput: Bool {
+        !coordinator.aiEgressDisabled
+            && !coordinator.isRunningTacticalAsk
+            && !coordinator.tacticalInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func incomingQuestionBanner(_ question: DetectedIncomingQuestion) -> some View {
+        HStack(alignment: .center, spacing: 6) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [.orange, .cyan],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .frame(width: 2.5, height: 22)
+
+            Text("⚡ 对方刚提问：「\(question.questionText)」")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.96))
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: true)
+                .help("\(question.speakerLabel) · \(question.matchedReason)\n\(question.questionText)")
+
+            Spacer(minLength: 4)
+
+            Button {
+                coordinator.answerPendingIncomingQuestion()
+            } label: {
+                Text("💬 怎么回")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        LinearGradient(
+                            colors: [.orange, .yellow.opacity(0.95)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
+                        in: Capsule()
+                    )
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .disabled(coordinator.aiEgressDisabled || coordinator.isRunningTacticalAsk)
+            .opacity(coordinator.aiEgressDisabled ? 0.45 : 1.0)
+            .help(coordinator.aiEgressDisabled ? "本场已关闭 AI 外发" : "针对此提问立刻生成 0.5 秒口播提纲 (⌥↩)")
+
+            Button {
+                coordinator.dismissIncomingQuestion()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+            .buttonStyle(.plain)
+            .help("忽略本次提问提醒")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            LinearGradient(
+                colors: [Color.orange.opacity(0.18), Color.cyan.opacity(0.14)],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        )
+    }
+
+    private func pendingScreenContextStrip(_ snapshot: ScreenContextSnapshot) -> some View {
+        let ocrPreview = snapshot.ocrText.prefix(240)
+        let titleSuffix = snapshot.windowTitle.isEmpty ? "" : " — \(snapshot.windowTitle)"
+        let hasImage = snapshot.hasImageData
+        let canAttachImage = coordinator.supportsTacticalImageAttachment && hasImage
+        let imageStatusCaption: String? = if !coordinator.supportsTacticalImageAttachment {
+            "当前通道仅传本地 OCR 文字"
+        } else if !hasImage {
+            "需重新截屏以附带原图"
+        } else {
+            nil
+        }
+        let toggleHelp: String = if !coordinator.supportsTacticalImageAttachment {
+            "当前通道仅支持纯文本，仅发送本地 OCR 文字；连接 Chrome 伴侣插件并登录网页 AI 后可附带同帧原图"
+        } else if !hasImage {
+            "当前快照不含原图，需重新截屏以附带原图"
+        } else {
+            "下次参谋提问时附带当前同帧压缩图（默认仅发送本地 OCR 文字，更省 Token）"
+        }
+
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text("📸 屏幕上下文 · \(snapshot.sourceAppName)（\(snapshot.ocrText.count) 字 OCR）")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.cyan.opacity(0.95))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help("\(snapshot.sourceAppName)\(titleSuffix)\n\(ocrPreview)")
+
+                Spacer(minLength: 4)
+
+                Toggle(isOn: $coordinator.includeScreenImageOnNextAsk) {
+                    Text("带图")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(canAttachImage ? .white.opacity(0.84) : .white.opacity(0.4))
+                }
+                .toggleStyle(.checkbox)
+                .controlSize(.mini)
+                .fixedSize()
+                .disabled(!canAttachImage)
+                .help(toggleHelp)
+
+                Button {
+                    coordinator.clearPendingScreenSnapshot()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                .buttonStyle(.plain)
+                .help("清除当前待注入的屏幕上下文")
+            }
+
+            if let imageStatusCaption {
+                Text(imageStatusCaption)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.cyan.opacity(0.10))
+    }
+
+    private var slashRecipeAutocompleteStrip: some View {
+        let recipes = coordinator.matchedSlashRecipes
+        return Group {
+            if recipes.count > 4 {
+                ScrollView(.vertical, showsIndicators: true) {
+                    slashRecipeAutocompleteList(recipes)
+                }
+                .frame(height: 124)
+            } else {
+                slashRecipeAutocompleteList(recipes)
+            }
+        }
+        .background(Color(nsColor: NSColor(calibratedWhite: 0.10, alpha: 0.96)))
+    }
+
+    private func slashRecipeAutocompleteList(_ recipes: [TacticalRecipe]) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(recipes) { recipe in
+                Button {
+                    coordinator.selectTacticalRecipe(recipe)
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(recipe.slashCommand)
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.cyan)
+                            .fixedSize()
+
+                        if !recipe.title.isEmpty {
+                            Text(recipe.title)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.78))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Text("\(recipe.windowSeconds)s")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.4))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.cyan.opacity(0.22), lineWidth: 0.6)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(recipe.promptTemplate.isEmpty ? recipe.title : recipe.promptTemplate)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+    }
+
+    private var tacticalAdvisorDock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            // Row 1: One-Tap Tactical Chips + On-Demand Screen OCR Capture
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    tacticalChipButton(
+                        title: "💬 怎么回",
+                        tint: .cyan,
+                        isPrimary: true,
+                        helpText: "基于最近 90 秒给出 3 条口播提纲 (⌥↩)"
+                    ) {
+                        coordinator.triggerTacticalChip(.whatToSay)
+                    }
+
+                    tacticalChipButton(
+                        title: "❓ 犀利追问",
+                        tint: .orange,
+                        isPrimary: false,
+                        helpText: "直击假设漏洞与边界隐患，生成可当场发问的犀利追问"
+                    ) {
+                        coordinator.triggerTacticalChip(.sharpFollowUp)
+                    }
+
+                    tacticalChipButton(
+                        title: "⏪ 近2分速览",
+                        tint: .purple,
+                        isPrimary: false,
+                        helpText: "极简速览最近 2 分钟的讨论主线、共识与待收敛分歧"
+                    ) {
+                        coordinator.triggerTacticalChip(.recapLast2Min)
+                    }
+
+                    tacticalChipButton(
+                        title: "💡 找更优解",
+                        tint: .mint,
+                        isPrimary: false,
+                        helpText: "判断是否存在更稳健、更低成本或更易回滚的替代方案"
+                    ) {
+                        coordinator.triggerTacticalChip(.betterSolution)
+                    }
+
+                    Button {
+                        coordinator.captureScreenContextOnDemand(includeImage: coordinator.includeScreenImageOnNextAsk)
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            if coordinator.isCapturingScreenContext {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.68)
+                                    .frame(width: 11, height: 11)
+                            } else {
+                                Text("📸")
+                                    .font(.system(size: 10))
+                            }
+                            Text("截屏")
+                                .font(.system(size: 10, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(coordinator.pendingScreenSnapshot != nil ? .cyan : .white.opacity(0.86))
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 4)
+                        .background(
+                            coordinator.pendingScreenSnapshot != nil ? Color.cyan.opacity(0.22) : Color.white.opacity(0.07),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    coordinator.pendingScreenSnapshot != nil ? Color.cyan.opacity(0.62) : Color.white.opacity(0.14),
+                                    lineWidth: 0.7
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .disabled(coordinator.isCapturingScreenContext)
+                    .help("按需抓取当前屏幕本地 OCR 文字入参 (⌥⇧S)")
+                }
+            }
+
+            // Row 2: Live 5-Word Thought Expansion / `/` Recipe Input
+            HStack(spacing: 6) {
+                TextField("敲 5 字想法回车扩口播，或输 / 调参谋指令…", text: $coordinator.tacticalInputText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white)
+                    .focused($isTacticalInputFocused)
+                    .disabled(coordinator.aiEgressDisabled)
+                    .onSubmit {
+                        guard canSubmitTacticalInput else { return }
+                        coordinator.submitTacticalInput()
+                    }
+
+                if coordinator.isRunningTacticalAsk {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                        .frame(width: 22, height: 22)
+                } else {
+                    let isSlashInput = coordinator.tacticalInputText.trimmingCharacters(in: .whitespaces).hasPrefix("/")
+                    Button {
+                        coordinator.submitTacticalInput()
+                    } label: {
+                        Image(systemName: isSlashInput ? "sparkles" : "arrow.up.circle.fill")
+                            .font(.system(size: isSlashInput ? 11.5 : 14, weight: .semibold))
+                            .foregroundStyle(canSubmitTacticalInput ? .cyan : .white.opacity(0.26))
+                            .frame(width: 22, height: 22)
+                            .background(
+                                isSlashInput && canSubmitTacticalInput ? Color.cyan.opacity(0.16) : Color.clear,
+                                in: Circle()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSubmitTacticalInput)
+                    .help(coordinator.aiEgressDisabled ? "本场已关闭 AI 外发" : "回车扩写为 0.5 秒口播提纲或执行 / 参谋指令 (⌥/)")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .strokeBorder(
+                        isTacticalInputFocused ? Color.cyan.opacity(0.58) : Color.white.opacity(0.14),
+                        lineWidth: isTacticalInputFocused ? 0.9 : 0.7
+                    )
+            )
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color(nsColor: NSColor(calibratedWhite: 0.10, alpha: 0.96)))
+    }
+
+    private func tacticalChipButton(
+        title: String,
+        tint: Color,
+        isPrimary: Bool,
+        helpText: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let disabled = coordinator.aiEgressDisabled || coordinator.isRunningTacticalAsk
+        return Button(action: action) {
+            Text(title)
+                .font(.system(size: 10, weight: isPrimary ? .bold : .semibold))
+                .lineLimit(1)
+                .foregroundStyle(isPrimary ? .white : .white.opacity(0.9))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    tint.opacity(isPrimary ? 0.30 : 0.16),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(tint.opacity(isPrimary ? 0.72 : 0.42), lineWidth: 0.75)
+                )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .disabled(disabled)
+        .opacity(disabled ? 0.48 : 1.0)
+        .help(coordinator.aiEgressDisabled ? "本场已关闭 AI 外发" : helpText)
     }
 
     // MARK: - Footer Status Bar

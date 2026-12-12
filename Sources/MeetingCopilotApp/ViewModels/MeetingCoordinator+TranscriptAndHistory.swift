@@ -379,6 +379,7 @@ extension MeetingCoordinator {
                 updateVisibleSegmentInPlace(previous: previous, updated: segment)
                 updateTimelineSegmentInPlace(previous: previous, updated: segment)
                 transcriptRevision &+= 1
+                evaluateIncomingQuestionIfNeeded(segment)
                 return
             }
 
@@ -389,6 +390,7 @@ extension MeetingCoordinator {
             rebuildSegmentIndexMap(from: min(existingIdx, insertIdx))
             rebuildTranscriptCaches()
             transcriptRevision &+= 1
+            evaluateIncomingQuestionIfNeeded(segment)
             return
         }
 
@@ -422,6 +424,7 @@ extension MeetingCoordinator {
             }
         }
         transcriptRevision &+= 1
+        evaluateIncomingQuestionIfNeeded(segment)
     }
 
     // MARK: - Indexed Transcript & Card Caches
@@ -748,6 +751,8 @@ extension MeetingCoordinator {
                 return
             }
             cancelInFlightSessionTasks()
+            resetIncomingQuestionDetectorState()
+            clearNotchTacticalTicker()
             highlightClearTask?.cancel()
             highlightClearTask = nil
             highlightedSequenceRange = nil
@@ -824,6 +829,8 @@ extension MeetingCoordinator {
                 await selectHistoricalSession(next.sessionId)
             } else {
                 cancelInFlightSessionTasks()
+                resetIncomingQuestionDetectorState()
+                clearNotchTacticalTicker()
                 highlightClearTask?.cancel()
                 highlightClearTask = nil
                 highlightedSequenceRange = nil

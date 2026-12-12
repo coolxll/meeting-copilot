@@ -106,20 +106,27 @@ public enum SidebarInsightParser {
         contextSummary: String?,
         existingCautionTitles: [String],
         glossary: String? = nil,
-        maxCardsPerRound: Int = 1
+        maxCardsPerRound: Int = 1,
+        advisorStance: AdvisorStance? = nil
     ) -> (system: String, user: String) {
         let meta = session.metadata
         let effectiveMax = max(1, min(3, maxCardsPerRound))
         var systemLines: [String] = [
             "你是会议右侧栏主动参谋（慢通道）。请基于近 3–5 分钟讨论与微书签，严格识别隐藏风险、遗漏边界条件、前提假设冲突、更优解或此刻值得立即插话追问的切入点。",
-            "- 场景角色：\(meta.scenario.roleInstruction)",
+            "- 场景角色：\(meta.scenario.roleInstruction)"
+        ]
+        if let stanceDirective = advisorStance?.promptDirective.trimmingCharacters(in: .whitespacesAndNewlines),
+           !stanceDirective.isEmpty {
+            systemLines.append("- \(stanceDirective)")
+        }
+        systemLines.append(contentsOf: [
             "- 语音转写（ASR）容错：请先结合上下文与专有词表纠正口语同音误识（如 gRPC/GRC、幂等/密等、灰度/会度、异步/义务及漏否定词等），避免基于误识字面意思误判风险。",
             "- 严格静默门控：若讨论仅为寒暄、例行同步、已达成一致且无明显隐患，必须只输出 `NO_INSIGHT` 或 `{\"cards\":[]}`。",
             "- 仅允许输出 `kind: \"caution\"` 卡片，最多 \(effectiveMax) 张（优先挑最致命、最值得此刻立即插话追问的问题，宁缺毋滥），每张 `body` 控制在 1–3 句精悍要点。",
             "- 每张卡片必须标注 `priority`：\"p0\"（资损/安全越权/数据污染/P0事故/架构阻断级）或 \"p1\"（边界遗漏/口径分歧/待对齐关注项）。",
             "- 输出必须是严格 JSON：",
             #"{"cards":[{"kind":"caution","priority":"p0","title":"不超过18字的风险或追问标题","body":"1-3句精悍要点或可直接发问的问题","anchorSequences":[41,42]}]}"#
-        ]
+        ])
         if let normalizedGlossary = ContextPackLoader.normalizedGlossary(glossary) {
             systemLines.append("")
             systemLines.append("【专有词表与常见 ASR 谐音纠偏（优先遵循）】\n\(normalizedGlossary)")
@@ -312,6 +319,8 @@ public actor SidebarInsightEngine {
     private var isRunning: Bool = false
     private var isPaused: Bool = false
     private var isEgressDisabled: Bool = false
+    private var advisorStance: AdvisorStance
+    private var interventionLevel: AdvisorInterventionLevel
     private var fastInFlight: Bool = false
     private var slowInFlight: Bool = false
     private var sessionGeneration: Int = 0
@@ -363,7 +372,9 @@ public actor SidebarInsightEngine {
         knownTermsStore: KnownTermsStore? = nil,
         cardStore: CardStore? = nil,
         maxConsecutiveErrors: Int = SidebarInsightEngine.defaultMaxConsecutiveErrors,
-        cooldownSeconds: TimeInterval = SidebarInsightEngine.defaultCooldownSeconds
+        cooldownSeconds: TimeInterval = SidebarInsightEngine.defaultCooldownSeconds,
+        advisorStance: AdvisorStance = .architectReview,
+        interventionLevel: AdvisorInterventionLevel = .activeAdvisor
     ) {
         self.fastConfig = fastConfig
         self.slowConfig = slowConfig
@@ -376,11 +387,15 @@ public actor SidebarInsightEngine {
         self.cardStore = cardStore
         self.maxConsecutiveErrors = max(1, maxConsecutiveErrors)
         self.cooldownSeconds = max(1, cooldownSeconds)
+        self.advisorStance = advisorStance
+        self.interventionLevel = interventionLevel
     }
 
     public var running: Bool { isRunning }
     public var paused: Bool { isPaused }
     public var egressDisabled: Bool { isEgressDisabled }
+    public var currentAdvisorStance: AdvisorStance { advisorStance }
+    public var currentInterventionLevel: AdvisorInterventionLevel { interventionLevel }
     public var status: SidebarEngineStatus { currentStatus }
     public var isFastInFlight: Bool { fastInFlight }
     public var isSlowInFlight: Bool { slowInFlight }
@@ -431,7 +446,9 @@ public actor SidebarInsightEngine {
         slowChannel: SidebarChannelOption? = nil,
         fastModelOverride: String? = nil,
         slowModelOverride: String? = nil,
-        sourcePrefix: String? = nil
+        sourcePrefix: String? = nil,
+        advisorStance: AdvisorStance? = nil,
+        interventionLevel: AdvisorInterventionLevel? = nil
     ) {
         if let fast { self.fastConfig = fast }
         if let slow { self.slowConfig = slow }
@@ -452,6 +469,16 @@ public actor SidebarInsightEngine {
         if let fastModelOverride { self.fastModelOverride = fastModelOverride }
         if let slowModelOverride { self.slowModelOverride = slowModelOverride }
         if let sourcePrefix { self.sourcePrefix = sourcePrefix }
+        if let advisorStance { self.advisorStance = advisorStance }
+        if let interventionLevel { self.interventionLevel = interventionLevel }
+    }
+
+    public func setAdvisorStance(_ stance: AdvisorStance) {
+        self.advisorStance = stance
+    }
+
+    public func setInterventionLevel(_ level: AdvisorInterventionLevel) {
+        self.interventionLevel = level
     }
 
     public func setPaused(_ paused: Bool) {
@@ -733,6 +760,7 @@ public actor SidebarInsightEngine {
             return []
         }
         guard fastConfig.enabled && !isPaused else { return [] }
+        guard interventionLevel == .activeAdvisor else { return [] }
         guard !isInCooldown(at: now) else { return [] }
         guard !fastInFlight else { return [] }
 
@@ -826,7 +854,10 @@ public actor SidebarInsightEngine {
             return []
         }
 
-        guard !isEgressDisabled && generation == sessionGeneration && !Task.isCancelled else { return [] }
+        guard !isEgressDisabled
+            && generation == sessionGeneration
+            && !Task.isCancelled
+            && interventionLevel == .activeAdvisor else { return [] }
 
         for seg in newSegments {
             fastEvaluatedChunkIds.insert(seg.chunkId)
@@ -890,6 +921,7 @@ public actor SidebarInsightEngine {
             return []
         }
         guard slowConfig.enabled && !isPaused else { return [] }
+        guard interventionLevel != .manualOnly else { return [] }
         guard !isInCooldown(at: now) else { return [] }
         guard !slowInFlight else { return [] }
 
@@ -945,7 +977,8 @@ public actor SidebarInsightEngine {
             contextSummary: contextSummary,
             existingCautionTitles: existingCautionTitles,
             glossary: glossary,
-            maxCardsPerRound: slowConfig.maxCardsPerRound
+            maxCardsPerRound: slowConfig.maxCardsPerRound,
+            advisorStance: advisorStance
         )
 
         let effectiveModel = modelOverride ?? slowModelOverride
@@ -965,7 +998,10 @@ public actor SidebarInsightEngine {
             return []
         }
 
-        guard !isEgressDisabled && generation == sessionGeneration && !Task.isCancelled else { return [] }
+        guard !isEgressDisabled
+            && generation == sessionGeneration
+            && !Task.isCancelled
+            && interventionLevel != .manualOnly else { return [] }
 
         for seg in newSegments {
             slowEvaluatedChunkIds.insert(seg.chunkId)
@@ -987,11 +1023,21 @@ public actor SidebarInsightEngine {
             }
             .map(\.element)
 
+        let filteredDrafts: [InsightCardDraft]
+        switch interventionLevel {
+        case .manualOnly:
+            filteredDrafts = []
+        case .p0Only:
+            filteredDrafts = prioritizedDrafts.filter { $0.priority == .p0 }
+        case .activeAdvisor:
+            filteredDrafts = prioritizedDrafts
+        }
+
         let maxCards = max(1, min(3, slowConfig.maxCardsPerRound))
         var emitted: [InsightCard] = []
         var acceptedTitlesThisRound: [String] = []
 
-        for draft in prioritizedDrafts {
+        for draft in filteredDrafts {
             if emitted.count >= maxCards {
                 break
             }
