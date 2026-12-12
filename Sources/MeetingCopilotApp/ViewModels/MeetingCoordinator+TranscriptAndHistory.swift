@@ -294,6 +294,175 @@ extension MeetingCoordinator {
         }
     }
 
+    public func jumpToTranscriptTimestamp(seconds: Double) {
+        let visible = visibleSegments
+        guard !visible.isEmpty else {
+            showToast("当前会议暂无逐字稿可跳转", severity: .info)
+            return
+        }
+
+        let targetSec = max(0, seconds)
+        let matched = visible.first(where: { $0.endOffsetSec >= targetSec - 0.5 })
+            ?? visible.min(by: {
+                abs($0.startOffsetSec - targetSec) < abs($1.startOffsetSec - targetSec)
+            })
+        guard let matched else { return }
+
+        isAutoScrollEnabled = false
+        scrollJumpRequest = ScrollJumpRequest(
+            sequenceStart: matched.sequence,
+            sequenceEnd: matched.sequence,
+            chunkId: matched.chunkId
+        )
+        highlightedSequenceRange = matched.sequence...matched.sequence
+
+        highlightClearTask?.cancel()
+        highlightClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            guard !Task.isCancelled else { return }
+            self?.highlightedSequenceRange = nil
+        }
+    }
+
+    public func jumpToTranscriptTimestampToken(_ rawToken: String) {
+        let durationSec = max(elapsedSeconds, visibleSegments.map(\.endOffsetSec).max() ?? 0)
+        guard let seconds = SummaryMarkdownHelper.resolveTimestampSeconds(
+            rawToken,
+            sessionStartedAt: currentSession?.startedAt,
+            sessionDurationSec: durationSec
+        ) else {
+            showToast("无法解析时间戳 \(rawToken)", severity: .warning)
+            return
+        }
+        jumpToTranscriptTimestamp(seconds: seconds)
+    }
+
+    public func toggleSummaryTaskItem(atLineIndex lineIndex: Int) {
+        guard let currentMarkdown = currentSummaryMarkdown,
+              let updated = SummaryMarkdownHelper.toggleTaskItem(in: currentMarkdown, atLineIndex: lineIndex) else {
+            return
+        }
+        currentSummaryMarkdown = updated
+        guard let sessionId = currentSession?.sessionId else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.store.saveSummary(updated, sessionId: sessionId)
+            } catch {
+                self.showToast("保存纪要待办状态失败：\(error.localizedDescription)", severity: .error)
+            }
+        }
+    }
+
+    public func copyCurrentSummaryMarkdown() {
+        guard let markdown = currentSummaryMarkdown,
+              !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showToast("暂无可复制的纪要内容", severity: .warning)
+            return
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(markdown, forType: .string)
+        showToast("已复制复盘纪要 Markdown", severity: .success)
+    }
+
+    public func revealCurrentSummaryInFinder() {
+        guard let sessionId = currentSession?.sessionId, SessionStore.isValidSessionId(sessionId) else {
+            showToast("当前没有可查看的会议会话", severity: .warning)
+            return
+        }
+        let dir = store.baseDirectory
+            .appendingPathComponent("sessions", isDirectory: true)
+            .appendingPathComponent(sessionId, isDirectory: true)
+        let summaryURL = dir.appendingPathComponent("summary.md")
+        if FileManager.default.fileExists(atPath: summaryURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([summaryURL])
+        } else if FileManager.default.fileExists(atPath: dir.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([dir])
+        } else {
+            showToast("会话目录不存在", severity: .warning)
+        }
+    }
+
+    public func scheduleHistoryFullTextSearch() {
+        historySearchDebounceTask?.cancel()
+        let trimmed = historySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            historyFullTextMatches = []
+            isSearchingHistoryFullText = false
+            return
+        }
+        isSearchingHistoryFullText = true
+        let storeRef = self.store
+        historySearchDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled, let self else { return }
+            guard self.historySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else {
+                return
+            }
+            let hits = (try? await Task.detached(priority: .userInitiated) {
+                try await storeRef.searchTranscripts(query: trimmed, limit: 30)
+            }.value) ?? []
+            guard !Task.isCancelled else { return }
+            guard self.historySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else {
+                return
+            }
+            self.historyFullTextMatches = hits
+            self.isSearchingHistoryFullText = false
+        }
+    }
+
+    public func openHistorySearchMatch(_ hit: TranscriptSearchHit, query: String) async {
+        if currentSession?.sessionId != hit.sessionId {
+            await selectHistoricalSession(hit.sessionId)
+        }
+        guard currentSession?.sessionId == hit.sessionId else { return }
+
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch hit.source {
+        case .summary:
+            rightPaneTab = .summary
+        case .transcript:
+            showTranscriptSearchBar = true
+            transcriptSearchQuery = trimmedQuery
+            let matchingIds = transcriptSearchMatchingChunkIds
+            if let chunkId = hit.chunkId, let idx = matchingIds.firstIndex(of: chunkId) {
+                transcriptSearchMatchIndex = idx
+            } else {
+                transcriptSearchMatchIndex = 0
+            }
+
+            let targetSegment: TranscriptSegment?
+            if let chunkId = hit.chunkId, let seg = visibleSegments.first(where: { $0.chunkId == chunkId }) {
+                targetSegment = seg
+            } else if let seq = hit.sequence, let seg = visibleSegments.first(where: { $0.sequence == seq }) {
+                targetSegment = seg
+            } else {
+                targetSegment = visibleSegments.min(by: {
+                    abs($0.startOffsetSec - hit.offsetSec) < abs($1.startOffsetSec - hit.offsetSec)
+                })
+            }
+
+            if let seg = targetSegment {
+                isAutoScrollEnabled = false
+                scrollJumpRequest = ScrollJumpRequest(
+                    sequenceStart: seg.sequence,
+                    sequenceEnd: seg.sequence,
+                    chunkId: seg.chunkId
+                )
+                highlightedSequenceRange = seg.sequence...seg.sequence
+                highlightClearTask?.cancel()
+                highlightClearTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 2_800_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.highlightedSequenceRange = nil
+                }
+            }
+        case .bookmark:
+            jumpToTranscriptTimestamp(seconds: hit.offsetSec)
+        }
+    }
+
     // MARK: - Multi-Directory Workspace Binding & Pre-Meeting Context Files
 
     public func pickBoundDirectories() {
@@ -1181,6 +1350,8 @@ extension MeetingCoordinator {
         unreadCautionCardsCount = 0
         lastSummaryResult = nil
         lastSummarySessionId = nil
+        currentSummaryMarkdown = nil
+        rightPaneTab = .cards
         currentSessionHasLocalAudioChunks = false
         sessionUsageSummary = .empty
         isChaptersExpanded = false
@@ -1305,6 +1476,15 @@ extension MeetingCoordinator {
 
             clipboard.resetCursor(for: loaded.metadata.sessionId)
             askSessionHistory.reset(sessionId: loaded.metadata.sessionId)
+            let loadedSummary = try? await store.loadSummary(sessionId: loaded.metadata.sessionId)
+            if let loadedSummary, !loadedSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                currentSummaryMarkdown = loadedSummary
+                rightPaneTab = .summary
+            } else {
+                currentSummaryMarkdown = nil
+                rightPaneTab = .cards
+            }
+
             await loadSessionCardsAndUsage(sessionId: loaded.metadata.sessionId)
             await refreshCurrentSessionLocalChunksFlag()
             reloadContextPack()

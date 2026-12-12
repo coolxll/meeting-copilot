@@ -7,15 +7,21 @@ public struct MarkdownContentView: View {
     public let markdown: String
     public let baseFontSize: CGFloat
     public let textOpacity: Double
+    public let onToggleTaskItem: ((Int) -> Void)?
+    public let onTapTimestamp: ((String) -> Void)?
 
     public init(
         markdown: String,
         baseFontSize: CGFloat = 11.5,
-        textOpacity: Double = 0.90
+        textOpacity: Double = 0.90,
+        onToggleTaskItem: ((Int) -> Void)? = nil,
+        onTapTimestamp: ((String) -> Void)? = nil
     ) {
         self.markdown = markdown
         self.baseFontSize = baseFontSize
         self.textOpacity = textOpacity
+        self.onToggleTaskItem = onToggleTaskItem
+        self.onTapTimestamp = onTapTimestamp
     }
 
     public var body: some View {
@@ -27,6 +33,16 @@ public struct MarkdownContentView: View {
             }
         }
         .textSelection(.enabled)
+        .environment(\.openURL, OpenURLAction { url in
+            if url.scheme == "mc-ts",
+               let onTapTimestamp,
+               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let token = components.queryItems?.first(where: { $0.name == "t" })?.value {
+                onTapTimestamp(token)
+                return .handled
+            }
+            return .systemAction
+        })
     }
 
     @ViewBuilder
@@ -45,21 +61,48 @@ public struct MarkdownContentView: View {
         case .unorderedList(let items):
             VStack(alignment: .leading, spacing: 3.5) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Text(item.indentLevel == 0 ? "•" : "◦")
-                            .font(.system(size: baseFontSize, weight: .semibold))
-                            .foregroundStyle(
-                                item.indentLevel == 0
-                                    ? Color.cyan.opacity(0.85)
-                                    : Color.white.opacity(0.58)
-                            )
-                        inlineMarkdownText(item.text, fontSize: baseFontSize)
-                            .font(.system(size: baseFontSize))
-                            .foregroundStyle(Color.white.opacity(textOpacity))
-                            .lineSpacing(2.5)
-                            .fixedSize(horizontal: false, vertical: true)
+                    if let isChecked = item.taskChecked {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            if let onToggleTaskItem, let lineIndex = item.sourceLineIndex {
+                                Button {
+                                    onToggleTaskItem(lineIndex)
+                                } label: {
+                                    Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                                        .font(.system(size: max(baseFontSize, 11), weight: .semibold))
+                                        .foregroundStyle(isChecked ? Color.mint : Color.white.opacity(0.58))
+                                }
+                                .buttonStyle(.plain)
+                                .help(isChecked ? "标记为未完成" : "标记为已完成")
+                            } else {
+                                Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                                    .font(.system(size: max(baseFontSize, 11), weight: .semibold))
+                                    .foregroundStyle(isChecked ? Color.mint : Color.white.opacity(0.58))
+                            }
+                            inlineMarkdownText(item.text, fontSize: baseFontSize)
+                                .font(.system(size: baseFontSize))
+                                .strikethrough(isChecked, color: Color.white.opacity(0.45))
+                                .foregroundStyle(Color.white.opacity(isChecked ? textOpacity * 0.62 : textOpacity))
+                                .lineSpacing(2.5)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.leading, CGFloat(min(item.indentLevel, 3)) * 12)
+                    } else {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Text(item.indentLevel == 0 ? "•" : "◦")
+                                .font(.system(size: baseFontSize, weight: .semibold))
+                                .foregroundStyle(
+                                    item.indentLevel == 0
+                                        ? Color.cyan.opacity(0.85)
+                                        : Color.white.opacity(0.58)
+                                )
+                            inlineMarkdownText(item.text, fontSize: baseFontSize)
+                                .font(.system(size: baseFontSize))
+                                .foregroundStyle(Color.white.opacity(textOpacity))
+                                .lineSpacing(2.5)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.leading, CGFloat(min(item.indentLevel, 3)) * 12)
                     }
-                    .padding(.leading, CGFloat(min(item.indentLevel, 3)) * 12)
                 }
             }
 
@@ -265,13 +308,16 @@ public struct MarkdownContentView: View {
     }
 
     private func inlineMarkdownText(_ raw: String, fontSize: CGFloat) -> Text {
-        guard var attributed = try? AttributedString(
+        var attributed: AttributedString
+        if let parsed = try? AttributedString(
             markdown: raw,
             options: AttributedString.MarkdownParsingOptions(
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
-        ) else {
-            return Text(raw)
+        ) {
+            attributed = parsed
+        } else {
+            attributed = AttributedString(raw)
         }
 
         let linkRanges = attributed.runs.compactMap { run -> Range<AttributedString.Index>? in
@@ -288,6 +334,40 @@ public struct MarkdownContentView: View {
             attributed[range].font = .system(size: max(fontSize - 0.5, 9.5), design: .monospaced)
             attributed[range].foregroundColor = Color.cyan.opacity(0.95)
             attributed[range].backgroundColor = Color.white.opacity(0.08)
+        }
+
+        if onTapTimestamp != nil {
+            let candidateRunRanges = attributed.runs.compactMap { run -> Range<AttributedString.Index>? in
+                guard run.link == nil,
+                      run.inlinePresentationIntent?.contains(.code) != true else {
+                    return nil
+                }
+                return run.range
+            }
+            var timestampTargets: [(Range<AttributedString.Index>, String)] = []
+            for runRange in candidateRunRanges {
+                let runText = String(attributed[runRange].characters)
+                let matches = SummaryMarkdownHelper.findTimestampMatches(in: runText)
+                for match in matches {
+                    let startOffset = runText.distance(from: runText.startIndex, to: match.range.lowerBound)
+                    let endOffset = runText.distance(from: runText.startIndex, to: match.range.upperBound)
+                    let attrStart = attributed.characters.index(runRange.lowerBound, offsetBy: startOffset)
+                    let attrEnd = attributed.characters.index(runRange.lowerBound, offsetBy: endOffset)
+                    timestampTargets.append((attrStart..<attrEnd, match.token))
+                }
+            }
+            for (attrRange, token) in timestampTargets {
+                var comps = URLComponents()
+                comps.scheme = "mc-ts"
+                comps.host = "jump"
+                comps.queryItems = [URLQueryItem(name: "t", value: token)]
+                if let url = comps.url {
+                    attributed[attrRange].link = url
+                    attributed[attrRange].font = .system(size: max(fontSize - 0.5, 9.5), weight: .semibold, design: .monospaced)
+                    attributed[attrRange].foregroundColor = Color.mint
+                    attributed[attrRange].backgroundColor = Color.mint.opacity(0.14)
+                }
+            }
         }
 
         return Text(attributed)

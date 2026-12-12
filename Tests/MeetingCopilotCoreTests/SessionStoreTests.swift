@@ -785,4 +785,63 @@ struct SessionStoreTests {
         #expect(finalResult.filteredEgressDisabledSessions == 1)
         #expect(finalResult.hits.count == 21)
     }
+
+    @Test("Phase 2.2: searchTranscripts indexes summary.md alongside transcripts with source tags and sequence")
+    func searchTranscriptsIncludesSummaryMarkdownAndSequence() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mc-summary-search-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = SessionStore(baseDirectory: tmpDir)
+        let session = try await store.createSession(
+            title: "季度容量复盘",
+            scenario: .techReview,
+            audioMode: .dual,
+            captureEngine: .screenCaptureKit,
+            asrProvider: "whisper"
+        )
+
+        try await store.appendSegment(
+            TranscriptSegment(
+                chunkId: "seg-1",
+                sequence: 7,
+                speaker: .remote,
+                startOffsetSec: 42,
+                endOffsetSec: 50,
+                audioFile: "audio/seg-1.wav",
+                status: .done,
+                text: "我们需要评估 RedisCluster 的热点分片问题"
+            ),
+            sessionId: session.sessionId
+        )
+
+        let summary = """
+        # 季度容量复盘纪要
+
+        ## 核心结论
+        - 确认采用 RedisCluster 热点 Key 隔离方案 [14:35]
+        - [ ] 周五前完成 SentinelFailover 演练报告
+        """
+        _ = try await store.saveSummary(summary, sessionId: session.sessionId)
+
+        // Query matching both transcript and summary.md
+        let bothHits = try await store.searchTranscripts(query: "RedisCluster", limit: 10)
+        #expect(bothHits.count == 2)
+
+        let transcriptHit = bothHits.first(where: { $0.source == .transcript })
+        #expect(transcriptHit?.chunkId == "seg-1")
+        #expect(transcriptHit?.sequence == 7)
+        #expect(transcriptHit?.offsetSec == 42)
+
+        let summaryHit = bothHits.first(where: { $0.source == .summary })
+        #expect(summaryHit?.sessionId == session.sessionId)
+        #expect(summaryHit?.sequence == nil)
+        #expect(summaryHit?.text.contains("RedisCluster") == true)
+
+        // Query matching only summary.md
+        let summaryOnlyHits = try await store.searchTranscripts(query: "SentinelFailover", limit: 10)
+        #expect(summaryOnlyHits.count == 1)
+        #expect(summaryOnlyHits.first?.source == .summary)
+        #expect(summaryOnlyHits.first?.text.contains("SentinelFailover") == true)
+    }
 }

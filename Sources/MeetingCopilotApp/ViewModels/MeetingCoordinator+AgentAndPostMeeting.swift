@@ -380,7 +380,6 @@ extension MeetingCoordinator {
             }
         }
 
-        var effectiveProvider = provider
         let result: PostMeetingSummaryResult
 
         do {
@@ -490,7 +489,6 @@ extension MeetingCoordinator {
                     showToast("网页终稿纪要失败（\(primaryError.localizedDescription)），已自动回落轻量 API 分段汇总")
                     fallbackStatusText = "网页终稿纪要失败，已自动回落轻量 API 分段汇总…"
                 }
-                effectiveProvider = fallbackProvider
                 if currentSession?.sessionId == targetSessionId, liveQACard?.id == summaryCardId {
                     liveQACard = CopilotCard(
                         id: summaryCardId,
@@ -617,19 +615,9 @@ extension MeetingCoordinator {
             }
         }
 
-        let sourceTag = summarySourceTag(for: effectiveProvider)
-        let summaryInsight = InsightCard(
-            kind: .qa,
-            title: summaryTitle,
-            body: result.summaryMarkdown,
-            term: nil,
-            anchor: summaryAnchor,
-            source: sourceTag,
-            externalUrl: result.externalUrl
-        )
-        await persistAndAppendInsightCard(summaryInsight, sessionId: targetSessionId)
-
         if currentSession?.sessionId == targetSessionId {
+            currentSummaryMarkdown = result.summaryMarkdown
+            rightPaneTab = .summary
             lastSummaryResult = result
             lastSummarySessionId = targetSessionId
             if liveQACard?.id == summaryCardId {
@@ -675,19 +663,9 @@ extension MeetingCoordinator {
             externalUrl: externalUrl
         )
 
-        let sourceTag = summarySourceTag(for: usedProvider)
-        let summaryInsight = InsightCard(
-            kind: .qa,
-            title: summaryTitle,
-            body: summaryMarkdown,
-            term: nil,
-            anchor: summaryAnchor,
-            source: sourceTag,
-            externalUrl: externalUrl
-        )
-        await persistAndAppendInsightCard(summaryInsight, sessionId: targetSessionId)
-
         if currentSession?.sessionId == targetSessionId {
+            currentSummaryMarkdown = summaryMarkdown
+            rightPaneTab = .summary
             lastSummaryResult = preservedResult
             lastSummarySessionId = targetSessionId
             if liveQACard?.id == summaryCardId {

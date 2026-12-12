@@ -2096,8 +2096,12 @@ public struct WorkbenchView: View {
 
             Divider().overlay(Color.white.opacity(0.08))
 
-            // Scrollable Session List
+            // Scrollable Session List + Full-Text Search Matches
             ScrollView {
+                let trimmedQuery = coordinator.historySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isSearching = !trimmedQuery.isEmpty
+                let fullTextHits = coordinator.historyFullTextMatches
+
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if coordinator.recentSessions.isEmpty {
                         Text("暂无历史会议记录")
@@ -2105,9 +2109,9 @@ public struct WorkbenchView: View {
                             .foregroundStyle(.white.opacity(0.45))
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.top, 36)
-                    } else if filtered.isEmpty {
+                    } else if isSearching && filtered.isEmpty && fullTextHits.isEmpty && !coordinator.isSearchingHistoryFullText {
                         VStack(spacing: 8) {
-                            Text("未找到匹配的会议")
+                            Text("未找到匹配的会议或逐字稿")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.white.opacity(0.48))
                             Button("清空搜索") {
@@ -2120,8 +2124,47 @@ public struct WorkbenchView: View {
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 32)
                     } else {
-                        ForEach(filtered) { session in
-                            historySessionRow(session)
+                        if !filtered.isEmpty {
+                            if isSearching && (!fullTextHits.isEmpty || coordinator.isSearchingHistoryFullText) {
+                                Text("会议标题 / 场景 (\(filtered.count))")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.48))
+                                    .padding(.horizontal, 4)
+                                    .padding(.top, 2)
+                            }
+                            ForEach(filtered) { session in
+                                historySessionRow(session)
+                            }
+                        }
+
+                        if isSearching {
+                            if coordinator.isSearchingHistoryFullText {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .scaleEffect(0.7)
+                                    Text("正在全文检索逐字稿与纪要…")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.white.opacity(0.55))
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 6)
+                            } else if !fullTextHits.isEmpty {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "doc.text.magnifyingglass")
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(.mint.opacity(0.85))
+                                    Text("全文命中 (\(fullTextHits.count))")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.65))
+                                }
+                                .padding(.horizontal, 4)
+                                .padding(.top, filtered.isEmpty ? 2 : 8)
+
+                                ForEach(Array(fullTextHits.enumerated()), id: \.offset) { _, hit in
+                                    historyFullTextHitRow(hit, query: trimmedQuery)
+                                }
+                            }
                         }
                     }
                 }
@@ -2133,6 +2176,77 @@ public struct WorkbenchView: View {
             historyReplayFooter
         }
         .background(Color.black.opacity(0.24))
+    }
+
+    private func historyFullTextHitRow(_ hit: TranscriptSearchHit, query: String) -> some View {
+        Button {
+            Task { await coordinator.openHistorySearchMatch(hit, query: query) }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Text(hit.sessionTitle)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    switch hit.source {
+                    case .summary:
+                        Text("纪要")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.indigo.opacity(0.95))
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(Color.indigo.opacity(0.22), in: Capsule())
+                    case .bookmark:
+                        Text("书签 \(MeetingCoding.formatOffset(hit.offsetSec))")
+                            .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.orange.opacity(0.95))
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.18), in: Capsule())
+                    case .transcript:
+                        Text("[\(MeetingCoding.formatOffset(hit.offsetSec))]")
+                            .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.cyan.opacity(0.92))
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(Color.cyan.opacity(0.14), in: Capsule())
+                    }
+                }
+
+                highlightedSearchSnippet(hit.text, query: query)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.6)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(hit.source == .summary ? "点击打开该会议并切换到复盘纪要" : "点击打开该会议并定位到命中原话")
+    }
+
+    private func highlightedSearchSnippet(_ text: String, query: String) -> Text {
+        var attributed = AttributedString(text)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            var searchStart = attributed.startIndex
+            while searchStart < attributed.endIndex,
+                  let range = attributed[searchStart...].range(of: trimmed, options: .caseInsensitive) {
+                attributed[range].foregroundColor = Color.mint
+                attributed[range].backgroundColor = Color.mint.opacity(0.18)
+                searchStart = range.upperBound
+            }
+        }
+        return Text(attributed)
     }
 
     private func historySessionRow(_ session: SessionMetadata) -> some View {

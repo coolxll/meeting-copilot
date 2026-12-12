@@ -162,6 +162,8 @@ extension MeetingCoordinator {
             sessionUsageSummary = .empty
             lastSummaryResult = nil
             lastSummarySessionId = nil
+            currentSummaryMarkdown = nil
+            rightPaneTab = .cards
             isSlowLaneEnabled = defaultSlowEnabled
             isSidebarPaused = defaultPaused
             aiEgressDisabled = meta.aiEgressDisabled

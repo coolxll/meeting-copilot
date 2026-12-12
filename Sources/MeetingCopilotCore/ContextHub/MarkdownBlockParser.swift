@@ -5,11 +5,21 @@ public struct MarkdownListItem: Equatable, Sendable {
     public let indentLevel: Int
     public let marker: String
     public let text: String
+    public let taskChecked: Bool?
+    public let sourceLineIndex: Int?
 
-    public init(indentLevel: Int, marker: String, text: String) {
+    public init(
+        indentLevel: Int,
+        marker: String,
+        text: String,
+        taskChecked: Bool? = nil,
+        sourceLineIndex: Int? = nil
+    ) {
         self.indentLevel = indentLevel
         self.marker = marker
         self.text = text
+        self.taskChecked = taskChecked
+        self.sourceLineIndex = sourceLineIndex
     }
 }
 
@@ -96,13 +106,13 @@ public enum MarkdownBlockParser {
                 continue
             }
 
-            // 6. Unordered list (- , * , + ).
-            if let firstItem = parseUnorderedListItem(line) {
+            // 6. Unordered list (- , * , + ), including GFM task items (- [ ] / - [x]).
+            if let firstItem = parseUnorderedListItem(line, lineIndex: index) {
                 var items = [firstItem]
                 index += 1
                 while index < lines.count,
                       !isHorizontalRule(lines[index]),
-                      let nextItem = parseUnorderedListItem(lines[index]) {
+                      let nextItem = parseUnorderedListItem(lines[index], lineIndex: index) {
                     items.append(nextItem)
                     index += 1
                 }
@@ -416,7 +426,7 @@ public enum MarkdownBlockParser {
 
     // MARK: - Lists
 
-    private static func parseUnorderedListItem(_ line: String) -> MarkdownListItem? {
+    private static func parseUnorderedListItem(_ line: String, lineIndex: Int? = nil) -> MarkdownListItem? {
         let (indentSpaces, remainder) = splitLeadingIndent(line)
         guard let markerChar = remainder.first,
               markerChar == "-" || markerChar == "*" || markerChar == "+" else {
@@ -429,12 +439,37 @@ public enum MarkdownBlockParser {
         }
 
         let textStart = remainder.index(after: afterMarker)
-        let text = String(remainder[textStart...]).trimmingCharacters(in: .whitespaces)
+        let rawText = String(remainder[textStart...]).trimmingCharacters(in: .whitespaces)
+        if let parsedTask = parseTaskPrefix(rawText) {
+            return MarkdownListItem(
+                indentLevel: indentSpaces / 2,
+                marker: String(markerChar),
+                text: parsedTask.text,
+                taskChecked: parsedTask.checked,
+                sourceLineIndex: lineIndex
+            )
+        }
         return MarkdownListItem(
             indentLevel: indentSpaces / 2,
             marker: String(markerChar),
-            text: text
+            text: rawText
         )
+    }
+
+    private static func parseTaskPrefix(_ rawText: String) -> (checked: Bool, text: String)? {
+        guard rawText.count >= 3, rawText.first == "[" else { return nil }
+        let checkIdx = rawText.index(after: rawText.startIndex)
+        let checkChar = rawText[checkIdx]
+        guard checkChar == " " || checkChar == "x" || checkChar == "X" else { return nil }
+        let closeIdx = rawText.index(after: checkIdx)
+        guard closeIdx < rawText.endIndex && rawText[closeIdx] == "]" else { return nil }
+        let afterClose = rawText.index(after: closeIdx)
+        if afterClose < rawText.endIndex {
+            guard rawText[afterClose] == " " || rawText[afterClose] == "\t" else { return nil }
+            let body = String(rawText[rawText.index(after: afterClose)...]).trimmingCharacters(in: .whitespaces)
+            return (checked: checkChar != " ", text: body)
+        }
+        return (checked: checkChar != " ", text: "")
     }
 
     private static func parseOrderedListItem(_ line: String) -> MarkdownListItem? {

@@ -1013,7 +1013,17 @@ public actor SessionStore {
             if excludeEgressDisabled && loaded.metadata.aiEgressDisabled {
                 return TranscriptSearchResult(hits: [], filteredEgressDisabledSessions: 1)
             }
-            appendSearchHits(from: loaded, loweredQuery: loweredQuery, maxHits: maxHits, into: &hits)
+            let summaryMarkdown = loadSummaryFromDisk(
+                directoryURL: loaded.directoryURL,
+                fileManager: localFM
+            )
+            appendSearchHits(
+                from: loaded,
+                summaryMarkdown: summaryMarkdown,
+                loweredQuery: loweredQuery,
+                maxHits: maxHits,
+                into: &hits
+            )
             return TranscriptSearchResult(hits: hits, filteredEgressDisabledSessions: 0)
         }
 
@@ -1045,13 +1055,30 @@ public actor SessionStore {
                 filteredCount += 1
                 continue
             }
-            appendSearchHits(from: loaded, loweredQuery: loweredQuery, maxHits: maxHits, into: &hits)
+            let summaryMarkdown = loadSummaryFromDisk(
+                directoryURL: loaded.directoryURL,
+                fileManager: localFM
+            )
+            appendSearchHits(
+                from: loaded,
+                summaryMarkdown: summaryMarkdown,
+                loweredQuery: loweredQuery,
+                maxHits: maxHits,
+                into: &hits
+            )
         }
         return TranscriptSearchResult(hits: hits, filteredEgressDisabledSessions: filteredCount)
     }
 
+    private static func loadSummaryFromDisk(directoryURL: URL, fileManager: FileManager) -> String? {
+        let summaryURL = directoryURL.appendingPathComponent("summary.md")
+        guard fileManager.fileExists(atPath: summaryURL.path) else { return nil }
+        return try? String(contentsOf: summaryURL, encoding: .utf8)
+    }
+
     private static func appendSearchHits(
         from session: LoadedSession,
+        summaryMarkdown: String?,
         loweredQuery: String,
         maxHits: Int,
         into hits: inout [TranscriptSearchHit]
@@ -1065,7 +1092,9 @@ public actor SessionStore {
                     bookmarkId: bm.id,
                     offsetSec: bm.offsetSec,
                     text: bm.note,
-                    isBookmark: true
+                    isBookmark: true,
+                    source: .bookmark,
+                    sequence: nil
                 ))
             }
         }
@@ -1079,10 +1108,56 @@ public actor SessionStore {
                     speaker: seg.speaker,
                     offsetSec: seg.startOffsetSec,
                     text: seg.text,
-                    isBookmark: false
+                    isBookmark: false,
+                    source: .transcript,
+                    sequence: seg.sequence
                 ))
             }
         }
+        if let summaryMarkdown, !summaryMarkdown.isEmpty {
+            let lines = summaryMarkdown
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .split(separator: "\n", omittingEmptySubsequences: true)
+            var summaryHitsForSession = 0
+            for rawLine in lines {
+                if hits.count >= maxHits || summaryHitsForSession >= 3 { return }
+                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, trimmed.lowercased().contains(loweredQuery) else { continue }
+                let snippet = formatSummarySearchSnippet(trimmed, loweredQuery: loweredQuery)
+                hits.append(TranscriptSearchHit(
+                    sessionId: session.metadata.sessionId,
+                    sessionTitle: session.metadata.title,
+                    offsetSec: 0,
+                    text: snippet,
+                    isBookmark: false,
+                    source: .summary,
+                    sequence: nil
+                ))
+                summaryHitsForSession += 1
+            }
+        }
+    }
+
+    private static func formatSummarySearchSnippet(_ line: String, loweredQuery: String) -> String {
+        var cleaned = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix("#") || cleaned.hasPrefix(">") {
+            cleaned.removeFirst()
+            cleaned = cleaned.trimmingCharacters(in: .whitespaces)
+        }
+        if cleaned.count <= 140 {
+            return cleaned
+        }
+        if let range = cleaned.lowercased().range(of: loweredQuery) {
+            let startOffset = cleaned.distance(from: cleaned.startIndex, to: range.lowerBound)
+            let windowStart = max(0, startOffset - 45)
+            let startIdx = cleaned.index(cleaned.startIndex, offsetBy: windowStart)
+            let endIdx = cleaned.index(startIdx, offsetBy: min(140, cleaned.distance(from: startIdx, to: cleaned.endIndex)))
+            let prefix = windowStart > 0 ? "…" : ""
+            let suffix = endIdx < cleaned.endIndex ? "…" : ""
+            return "\(prefix)\(cleaned[startIdx..<endIdx])\(suffix)"
+        }
+        return String(cleaned.prefix(140)) + "…"
     }
 
     // MARK: - Markdown Rendering

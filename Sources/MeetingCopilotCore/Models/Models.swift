@@ -554,6 +554,12 @@ public struct LoadedSession: Sendable, Equatable {
     }
 }
 
+public enum TranscriptSearchHitSource: String, Codable, Sendable, Equatable {
+    case transcript
+    case bookmark
+    case summary
+}
+
 public struct TranscriptSearchHit: Codable, Sendable, Equatable {
     public let sessionId: String
     public let sessionTitle: String
@@ -563,6 +569,8 @@ public struct TranscriptSearchHit: Codable, Sendable, Equatable {
     public let offsetSec: Double
     public let text: String
     public let isBookmark: Bool
+    public let source: TranscriptSearchHitSource
+    public let sequence: Int?
 
     public init(
         sessionId: String,
@@ -572,7 +580,9 @@ public struct TranscriptSearchHit: Codable, Sendable, Equatable {
         speaker: SpeakerTrack? = nil,
         offsetSec: Double,
         text: String,
-        isBookmark: Bool = false
+        isBookmark: Bool = false,
+        source: TranscriptSearchHitSource? = nil,
+        sequence: Int? = nil
     ) {
         self.sessionId = sessionId
         self.sessionTitle = sessionTitle
@@ -582,6 +592,27 @@ public struct TranscriptSearchHit: Codable, Sendable, Equatable {
         self.offsetSec = offsetSec
         self.text = text
         self.isBookmark = isBookmark
+        self.source = source ?? (isBookmark ? .bookmark : .transcript)
+        self.sequence = sequence
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId, sessionTitle, chunkId, bookmarkId, speaker, offsetSec, text, isBookmark, source, sequence
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try container.decode(String.self, forKey: .sessionId)
+        sessionTitle = try container.decode(String.self, forKey: .sessionTitle)
+        chunkId = try container.decodeIfPresent(String.self, forKey: .chunkId)
+        bookmarkId = try container.decodeIfPresent(String.self, forKey: .bookmarkId)
+        speaker = try container.decodeIfPresent(SpeakerTrack.self, forKey: .speaker)
+        offsetSec = try container.decode(Double.self, forKey: .offsetSec)
+        text = try container.decode(String.self, forKey: .text)
+        isBookmark = try container.decodeIfPresent(Bool.self, forKey: .isBookmark) ?? false
+        source = try container.decodeIfPresent(TranscriptSearchHitSource.self, forKey: .source)
+            ?? (isBookmark ? .bookmark : .transcript)
+        sequence = try container.decodeIfPresent(Int.self, forKey: .sequence)
     }
 }
 

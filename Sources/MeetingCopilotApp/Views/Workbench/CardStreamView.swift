@@ -23,38 +23,42 @@ public struct CardStreamView: View {
             cardStreamHeaderBar
             Divider().overlay(Color.white.opacity(0.08))
 
-            if coordinator.canGeneratePostMeetingSummary || coordinator.canRefineOffline {
-                postMeetingSummaryBar
-                Divider().overlay(Color.white.opacity(0.08))
+            if coordinator.rightPaneTab == .summary {
+                SummaryDocumentView(coordinator: coordinator)
+            } else {
+                if coordinator.canGeneratePostMeetingSummary || coordinator.canRefineOffline {
+                    postMeetingSummaryBar
+                    Divider().overlay(Color.white.opacity(0.08))
+                }
+
+                if !coordinator.steeringAnchors.isEmpty {
+                    steeringAnchorsStrip
+                    Divider().overlay(Color.white.opacity(0.08))
+                }
+
+                cardListScrollView
+
+                if let incomingQuestion = coordinator.pendingIncomingQuestion {
+                    Divider().overlay(Color.orange.opacity(0.35))
+                    incomingQuestionBanner(incomingQuestion)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if let screenSnapshot = coordinator.pendingScreenSnapshot {
+                    Divider().overlay(Color.cyan.opacity(0.28))
+                    pendingScreenContextStrip(screenSnapshot)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if shouldShowSlashRecipeAutocomplete {
+                    Divider().overlay(Color.cyan.opacity(0.24))
+                    slashRecipeAutocompleteStrip
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                Divider().overlay(Color.white.opacity(0.12))
+                tacticalAdvisorDock
             }
-
-            if !coordinator.steeringAnchors.isEmpty {
-                steeringAnchorsStrip
-                Divider().overlay(Color.white.opacity(0.08))
-            }
-
-            cardListScrollView
-
-            if let incomingQuestion = coordinator.pendingIncomingQuestion {
-                Divider().overlay(Color.orange.opacity(0.35))
-                incomingQuestionBanner(incomingQuestion)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            if let screenSnapshot = coordinator.pendingScreenSnapshot {
-                Divider().overlay(Color.cyan.opacity(0.28))
-                pendingScreenContextStrip(screenSnapshot)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            if shouldShowSlashRecipeAutocomplete {
-                Divider().overlay(Color.cyan.opacity(0.24))
-                slashRecipeAutocompleteStrip
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            Divider().overlay(Color.white.opacity(0.12))
-            tacticalAdvisorDock
 
             Divider().overlay(Color.white.opacity(0.1))
             footerStatusBar
@@ -111,14 +115,25 @@ public struct CardStreamView: View {
 
     private var cardStreamHeaderBar: some View {
         HStack(spacing: 4) {
-            HStack(spacing: 3) {
-                filterChip(label: "全部", kind: nil, tint: .white)
-                filterChip(label: InsightCard.Kind.concept.displayName, kind: .concept, tint: .blue)
-                filterChip(label: InsightCard.Kind.caution.displayName, kind: .caution, tint: .orange)
-                filterChip(label: InsightCard.Kind.extension.displayName, kind: .extension, tint: .purple)
-                filterChip(label: InsightCard.Kind.qa.displayName, kind: .qa, tint: .teal)
+            // Compact Right Pane Switcher: 卡片 / 纪要
+            rightPaneTabSwitcher
+                .fixedSize()
+
+            if coordinator.rightPaneTab == .cards {
+                Divider()
+                    .frame(height: 12)
+                    .overlay(Color.white.opacity(0.14))
+                    .padding(.horizontal, 2)
+
+                HStack(spacing: 3) {
+                    filterChip(label: "全部", kind: nil, tint: .white)
+                    filterChip(label: InsightCard.Kind.concept.displayName, kind: .concept, tint: .blue)
+                    filterChip(label: InsightCard.Kind.caution.displayName, kind: .caution, tint: .orange)
+                    filterChip(label: InsightCard.Kind.extension.displayName, kind: .extension, tint: .purple)
+                    filterChip(label: InsightCard.Kind.qa.displayName, kind: .qa, tint: .teal)
+                }
+                .layoutPriority(1)
             }
-            .layoutPriority(1)
 
             Spacer(minLength: 4)
 
@@ -196,6 +211,46 @@ public struct CardStreamView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .frame(minWidth: 0, maxWidth: .infinity)
+    }
+
+    private var rightPaneTabSwitcher: some View {
+        let hasSummary = !(coordinator.currentSummaryMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return HStack(spacing: 2) {
+            rightPaneSegmentButton(tab: .cards, label: "卡片", showDot: false)
+            rightPaneSegmentButton(tab: .summary, label: "纪要", showDot: hasSummary)
+        }
+        .padding(2)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.6)
+        )
+    }
+
+    private func rightPaneSegmentButton(tab: RightPaneTab, label: String, showDot: Bool) -> some View {
+        let selected = coordinator.rightPaneTab == tab
+        return Button {
+            coordinator.rightPaneTab = tab
+        } label: {
+            HStack(spacing: 3) {
+                Text(label)
+                    .font(.system(size: 10, weight: selected ? .semibold : .medium))
+                if showDot {
+                    Circle()
+                        .fill(selected ? Color.mint : Color.mint.opacity(0.85))
+                        .frame(width: 4.5, height: 4.5)
+                }
+            }
+            .foregroundStyle(selected ? .white : .white.opacity(0.62))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(
+                selected ? Color.indigo.opacity(0.65) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+        .help(tab == .cards ? "切换到实时参谋卡片流" : "切换到独立复盘纪要文档")
     }
 
     private var advisorControlPopoverContent: some View {

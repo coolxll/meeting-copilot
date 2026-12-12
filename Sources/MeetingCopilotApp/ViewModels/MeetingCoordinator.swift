@@ -51,6 +51,11 @@ public enum ToastSeverity: Equatable, Sendable {
     case error
 }
 
+public enum RightPaneTab: String, CaseIterable, Equatable, Sendable {
+    case cards
+    case summary
+}
+
 public enum ReadinessActionKind: Equatable, Sendable {
     case requestMicrophonePermission
     case openMicrophonePrivacySettings
@@ -369,6 +374,8 @@ public final class MeetingCoordinator {
     public var lastQARetryContext: PendingQARetryContext?
     public var isGeneratingSummary: Bool = false
     public var lastSummaryResult: PostMeetingSummaryResult?
+    public var currentSummaryMarkdown: String? = nil
+    public var rightPaneTab: RightPaneTab = .cards
     public var expiredAudioCandidates: [ExpiredAudioCandidate] = []
     public var isManagingAudioRetention: Bool = false
     public var expiredAudioBannerDismissed: Bool = false
@@ -403,7 +410,16 @@ public final class MeetingCoordinator {
     public var recentSessions: [SessionMetadata] = []
     public var showHistoryDrawer: Bool = false
     public var confirmDeleteSessionId: String? = nil
-    public var historySearchQuery: String = ""
+    public var historySearchQuery: String = "" {
+        didSet {
+            if oldValue != historySearchQuery {
+                scheduleHistoryFullTextSearch()
+            }
+        }
+    }
+    public var historyFullTextMatches: [TranscriptSearchHit] = []
+    public var isSearchingHistoryFullText: Bool = false
+    @ObservationIgnored var historySearchDebounceTask: Task<Void, Never>?
     public var renamingSessionId: String? = nil
     public var renameSessionDraft: String = ""
 
@@ -798,6 +814,8 @@ public final class MeetingCoordinator {
         stopElapsedTimer()
         historicalRecoverableDebounceTask?.cancel()
         historicalRecoverableDebounceTask = nil
+        historySearchDebounceTask?.cancel()
+        historySearchDebounceTask = nil
         knowledgeIndexGeneration &+= 1
         knowledgeIndexSessionId = nil
         knowledgeRebuildTask?.cancel()
