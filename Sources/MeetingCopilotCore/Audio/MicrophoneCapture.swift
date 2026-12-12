@@ -36,6 +36,7 @@ public final class MicrophoneCapture: @unchecked Sendable {
         var onSamples: (@Sendable (RawAudioFrameBatch) -> Void)?
         var onWarning: (@Sendable (AudioCaptureWarning) -> Void)?
         var defaultInputListenerBlock: SendableListenerBlock?
+        var observedDefaultInputDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
         var watchdogTask: Task<Void, Never>?
     }
 
@@ -49,6 +50,9 @@ public final class MicrophoneCapture: @unchecked Sendable {
     private var configObserver: NSObjectProtocol?
     private var restartWorkItem: DispatchWorkItem?
     private var pendingNotifyDeviceChanged: Bool = false
+    private var activeTapSampleRate: Double = 0
+    private var activeTapChannelCount: AVAudioChannelCount = 0
+    private var recentConfigRestartTimestamps: [Date] = []
 
     public init(watchdogThresholdSec: TimeInterval = 8.0) {
         self.watchdogThresholdSec = max(0.05, watchdogThresholdSec)
@@ -414,6 +418,42 @@ public final class MicrophoneCapture: @unchecked Sendable {
         }
     }
 
+    internal static func shouldBindExplicitAudioDevice(
+        preferredUID: String?,
+        resolvedIsDefault: Bool,
+        didFallbackToDefault: Bool
+    ) -> Bool {
+        guard let trimmed = preferredUID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !didFallbackToDefault,
+              !resolvedIsDefault else {
+            return false
+        }
+        return true
+    }
+
+    internal static func shouldRestartForConfigurationChange(
+        isEngineRunning: Bool,
+        activeSampleRate: Double,
+        activeChannelCount: UInt32,
+        currentSampleRate: Double,
+        currentChannelCount: UInt32
+    ) -> Bool {
+        if !isEngineRunning {
+            return true
+        }
+        if currentSampleRate <= 0 || currentChannelCount == 0 {
+            return true
+        }
+        if activeSampleRate > 0 && abs(currentSampleRate - activeSampleRate) > 0.5 {
+            return true
+        }
+        if activeChannelCount > 0 && currentChannelCount != activeChannelCount {
+            return true
+        }
+        return false
+    }
+
     private func startEngineOnQueue() throws -> (deviceName: String, didFallbackToDefault: Bool) {
         let preferredUID = state.withLock { $0.preferredDeviceUID }
         let resolved = Self.resolveInputDevice(preferredUID: preferredUID)
@@ -422,8 +462,16 @@ public final class MicrophoneCapture: @unchecked Sendable {
         let newEngine = AVAudioEngine()
         let inputNode = newEngine.inputNode
         // IMPORTANT: NEVER call setVoiceProcessingEnabled(true) — it degrades Bluetooth AirPods to HFP and breaks multi-channel devices.
-
-        if var devID = resolved.deviceID,
+        // IMPORTANT: Do NOT call AudioUnitSetProperty(kAudioOutputUnitProperty_CurrentDevice) when using the
+        // system default input device: AVAudioEngine already binds the system default via its internal HAL unit,
+        // and forcibly overriding it triggers an asynchronous AVAudioEngineConfigurationChange restart loop.
+        let shouldBindExplicit = Self.shouldBindExplicitAudioDevice(
+            preferredUID: preferredUID,
+            resolvedIsDefault: resolved.info?.isDefault ?? true,
+            didFallbackToDefault: resolved.didFallbackToDefault
+        )
+        if shouldBindExplicit,
+           var devID = resolved.deviceID,
            devID != AudioDeviceID(kAudioObjectUnknown),
            let audioUnit = inputNode.audioUnit {
             let bindStatus = AudioUnitSetProperty(
@@ -434,7 +482,7 @@ public final class MicrophoneCapture: @unchecked Sendable {
                 &devID,
                 UInt32(MemoryLayout<AudioDeviceID>.size)
             )
-            if bindStatus != noErr, let preferredUID, !preferredUID.isEmpty, !resolved.didFallbackToDefault {
+            if bindStatus != noErr {
                 throw MicrophoneCaptureError.engineStartFailed(
                     "绑定麦克风「\(resolvedName)」失败 (OSStatus: \(bindStatus))"
                 )
@@ -461,6 +509,8 @@ public final class MicrophoneCapture: @unchecked Sendable {
             newEngine.prepare()
             try newEngine.start()
             self.engine = newEngine
+            self.activeTapSampleRate = tapFormat.sampleRate
+            self.activeTapChannelCount = tapFormat.channelCount
             self.state.withLock { s in
                 s.activeDeviceName = resolvedName
                 s.lastNonZeroSignalAt = Date()
@@ -565,13 +615,29 @@ public final class MicrophoneCapture: @unchecked Sendable {
 
     private func installDefaultInputDeviceListener() {
         removeDefaultInputDeviceListener()
+        let initialDefaultID = Self.defaultInputDeviceID()
+        state.withLock { $0.observedDefaultInputDeviceID = initialDefaultID }
+
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.scheduleEngineRestart(notifyDeviceChanged: true)
+            guard let self else { return }
+            let currentDefaultID = Self.defaultInputDeviceID()
+            let changed = self.state.withLock { s -> Bool in
+                guard s.isRunning else { return false }
+                guard currentDefaultID != AudioDeviceID(kAudioObjectUnknown),
+                      currentDefaultID != s.observedDefaultInputDeviceID else {
+                    return false
+                }
+                s.observedDefaultInputDeviceID = currentDefaultID
+                return true
+            }
+            if changed {
+                self.scheduleEngineRestart(notifyDeviceChanged: true)
+            }
         }
         let status = AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
@@ -652,8 +718,22 @@ public final class MicrophoneCapture: @unchecked Sendable {
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: nil
-        ) { [weak self] _ in
-            self?.scheduleEngineRestart(notifyDeviceChanged: false)
+        ) { [weak self, weak engine] _ in
+            guard let self, let observedEngine = engine else { return }
+            self.queue.async { [weak self, weak observedEngine] in
+                guard let self, let observedEngine, self.engine === observedEngine else { return }
+                guard self.state.withLock({ $0.isRunning }) else { return }
+                let currentFmt = observedEngine.inputNode.outputFormat(forBus: 0)
+                let needsRestart = Self.shouldRestartForConfigurationChange(
+                    isEngineRunning: observedEngine.isRunning,
+                    activeSampleRate: self.activeTapSampleRate,
+                    activeChannelCount: self.activeTapChannelCount,
+                    currentSampleRate: currentFmt.sampleRate,
+                    currentChannelCount: currentFmt.channelCount
+                )
+                guard needsRestart else { return }
+                self.scheduleEngineRestart(notifyDeviceChanged: false)
+            }
         }
     }
 
@@ -669,6 +749,21 @@ public final class MicrophoneCapture: @unchecked Sendable {
             guard let self else { return }
             let expectedGen: UInt64? = self.state.withLock { $0.isRunning ? $0.generation : nil }
             guard let expectedGen else { return }
+            let now = Date()
+            self.recentConfigRestartTimestamps.removeAll { now.timeIntervalSince($0) > 10.0 }
+            if !notifyDeviceChanged && self.recentConfigRestartTimestamps.count >= 4 {
+                let onWarning = self.state.withLock { ($0.isRunning && $0.generation == expectedGen) ? $0.onWarning : nil }
+                onWarning?(.captureError(
+                    engine: .processTap,
+                    message: "麦克风音频配置频繁变更，已暂停自动重连以防循环闪烁；请检查输入设备或重新开始录制。"
+                ))
+                return
+            }
+            self.recentConfigRestartTimestamps.append(now)
+            let backoffSeconds: TimeInterval = notifyDeviceChanged
+                ? 0.3
+                : min(1.5, 0.35 * Double(max(1, self.recentConfigRestartTimestamps.count)))
+
             self.pendingNotifyDeviceChanged = self.pendingNotifyDeviceChanged || notifyDeviceChanged
             self.restartWorkItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
@@ -692,7 +787,7 @@ public final class MicrophoneCapture: @unchecked Sendable {
                 }
             }
             self.restartWorkItem = item
-            self.queue.asyncAfter(deadline: .now() + 0.3, execute: item)
+            self.queue.asyncAfter(deadline: .now() + backoffSeconds, execute: item)
         }
     }
 
@@ -700,6 +795,7 @@ public final class MicrophoneCapture: @unchecked Sendable {
         restartWorkItem?.cancel()
         restartWorkItem = nil
         pendingNotifyDeviceChanged = false
+        recentConfigRestartTimestamps.removeAll()
         removeDefaultInputDeviceListener()
         let watchdog = state.withLock { s -> Task<Void, Never>? in
             let task = s.watchdogTask
@@ -725,6 +821,8 @@ public final class MicrophoneCapture: @unchecked Sendable {
     }
 
     private func teardownEngineOnlyOnQueue() {
+        activeTapSampleRate = 0
+        activeTapChannelCount = 0
         if let existing = engine {
             existing.inputNode.removeTap(onBus: 0)
             existing.stop()

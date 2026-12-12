@@ -783,9 +783,6 @@ public struct CardStreamView: View {
 
             if let text = response?.text, !text.isEmpty {
                 renderedMarkdownText(text)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             } else if response?.isStreaming == true {
@@ -875,9 +872,6 @@ public struct CardStreamView: View {
 
             // Body
             renderedMarkdownText(card.body)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.white.opacity(0.88))
-                .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -1605,15 +1599,7 @@ public struct CardStreamView: View {
         }
     }
 
-    @ViewBuilder
     private func renderedMarkdownText(_ raw: String) -> some View {
-        if let attributed = try? AttributedString(
-            markdown: raw,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            Text(attributed)
-        } else {
-            Text(raw)
-        }
+        MarkdownContentView(markdown: raw, baseFontSize: 11.5)
     }
 }

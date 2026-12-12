@@ -275,6 +275,69 @@ struct MicrophoneCaptureAndClippingTests {
         await pipeline.stop()
     }
 
+    @Test("MicrophoneCapture skips redundant CurrentDevice binding on default input and ignores benign config changes while running")
+    func testMicrophoneCaptureRestartLoopGuards() {
+        #expect(MicrophoneCapture.shouldBindExplicitAudioDevice(
+            preferredUID: nil,
+            resolvedIsDefault: true,
+            didFallbackToDefault: false
+        ) == false)
+        #expect(MicrophoneCapture.shouldBindExplicitAudioDevice(
+            preferredUID: "",
+            resolvedIsDefault: false,
+            didFallbackToDefault: false
+        ) == false)
+        #expect(MicrophoneCapture.shouldBindExplicitAudioDevice(
+            preferredUID: "BuiltInMicrophoneDevice",
+            resolvedIsDefault: true,
+            didFallbackToDefault: false
+        ) == false)
+        #expect(MicrophoneCapture.shouldBindExplicitAudioDevice(
+            preferredUID: "MissingDeviceUID",
+            resolvedIsDefault: false,
+            didFallbackToDefault: true
+        ) == false)
+        #expect(MicrophoneCapture.shouldBindExplicitAudioDevice(
+            preferredUID: "USB_Mic_UID",
+            resolvedIsDefault: false,
+            didFallbackToDefault: false
+        ) == true)
+
+        // Benign config change while engine is still running with unchanged format -> MUST NOT restart
+        #expect(MicrophoneCapture.shouldRestartForConfigurationChange(
+            isEngineRunning: true,
+            activeSampleRate: 48_000,
+            activeChannelCount: 1,
+            currentSampleRate: 48_000,
+            currentChannelCount: 1
+        ) == false)
+
+        // Engine actually stopped -> MUST restart
+        #expect(MicrophoneCapture.shouldRestartForConfigurationChange(
+            isEngineRunning: false,
+            activeSampleRate: 48_000,
+            activeChannelCount: 1,
+            currentSampleRate: 48_000,
+            currentChannelCount: 1
+        ) == true)
+
+        // Sample rate or channel count changed -> MUST restart
+        #expect(MicrophoneCapture.shouldRestartForConfigurationChange(
+            isEngineRunning: true,
+            activeSampleRate: 48_000,
+            activeChannelCount: 1,
+            currentSampleRate: 16_000,
+            currentChannelCount: 1
+        ) == true)
+        #expect(MicrophoneCapture.shouldRestartForConfigurationChange(
+            isEngineRunning: true,
+            activeSampleRate: 48_000,
+            activeChannelCount: 1,
+            currentSampleRate: 48_000,
+            currentChannelCount: 2
+        ) == true)
+    }
+
     // MARK: - Batch 2.4: Audio Pipeline Decoupling, Drop Telemetry & Process Tap Watchdog
 
     @Test("AudioCaptureWarning.audioFramesDropped formats track, count, and estimated duration")

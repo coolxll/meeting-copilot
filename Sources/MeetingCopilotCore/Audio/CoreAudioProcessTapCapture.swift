@@ -54,6 +54,7 @@ public final class CoreAudioProcessTapCapture: SystemAudioCaptureProvider, @unch
         var onSamples: (@Sendable (RawAudioFrameBatch) -> Void)?
         var onWarning: (@Sendable (AudioCaptureWarning) -> Void)?
         var routeListenerBlock: SendableListenerBlock?
+        var observedDefaultOutputDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
         var watchdogTask: Task<Void, Never>?
         var rebuildTask: Task<Void, Never>?
         var isRebuildLoopActive: Bool = false
@@ -359,8 +360,30 @@ public final class CoreAudioProcessTapCapture: SystemAudioCaptureProvider, @unch
 
     // MARK: - Route Change Recovery & Zero-RMS Watchdog
 
+    private static func defaultOutputDeviceID() -> AudioDeviceID {
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size,
+            &deviceID
+        )
+        return status == noErr ? deviceID : AudioDeviceID(kAudioObjectUnknown)
+    }
+
     private func installDefaultOutputRouteListener() {
         removeDefaultOutputRouteListener()
+        let initialOutputID = Self.defaultOutputDeviceID()
+        state.withLock { $0.observedDefaultOutputDeviceID = initialOutputID }
+
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -368,7 +391,20 @@ public final class CoreAudioProcessTapCapture: SystemAudioCaptureProvider, @unch
         )
 
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.scheduleRouteRebuild()
+            guard let self else { return }
+            let currentOutputID = Self.defaultOutputDeviceID()
+            let changed = self.state.withLock { s -> Bool in
+                guard s.isRunning else { return false }
+                guard currentOutputID != AudioDeviceID(kAudioObjectUnknown),
+                      currentOutputID != s.observedDefaultOutputDeviceID else {
+                    return false
+                }
+                s.observedDefaultOutputDeviceID = currentOutputID
+                return true
+            }
+            if changed {
+                self.scheduleRouteRebuild()
+            }
         }
         let status = AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),

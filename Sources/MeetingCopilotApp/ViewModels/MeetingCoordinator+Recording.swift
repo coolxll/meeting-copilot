@@ -870,6 +870,31 @@ extension MeetingCoordinator {
             throw error
         }
 
+        if !isTingwuStreamingActive && activeTingwuForwarderLock.withLock({ $0 == nil }) {
+            let probeBaseURL = config.asrBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let probeSessionId = sessionId
+            let probeEngine = meta.captureEngine
+            if !probeBaseURL.isEmpty {
+                let probeToken = committedASRToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    guard let client = try? ASRHubClient(baseURLString: probeBaseURL, bearerToken: probeToken) else { return }
+                    do {
+                        _ = try await client.checkHealth()
+                    } catch {
+                        guard self.isRecording,
+                              self.currentSession?.sessionId == probeSessionId,
+                              !self.isTingwuStreamingActive else { return }
+                        let msg = "无法连接 ASR 服务（\(probeBaseURL)）：声音已在本地正常录制，请启动 asr-hub 或前往「设置 → 音频与 ASR」切换为千问听悟云流式。"
+                        if self.warningBanner == nil {
+                            self.warningBanner = .captureError(engine: probeEngine, message: msg)
+                        }
+                        self.showToast(msg)
+                    }
+                }
+            }
+        }
+
         return fallbackToast
     }
 
