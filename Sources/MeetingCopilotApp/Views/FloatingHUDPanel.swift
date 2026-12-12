@@ -1,0 +1,564 @@
+import AppKit
+import SwiftUI
+
+public struct NotchGeometry: Equatable, Sendable {
+    public let hasHardwareNotch: Bool
+    public let screenFrame: NSRect
+    public let visibleFrame: NSRect
+    public let notchWidth: CGFloat
+    public let notchHeight: CGFloat
+    public let notchCenterX: CGFloat
+    public let topEdgeY: CGFloat
+
+    public static let activeEarWidth: CGFloat = 112
+    public static let nonNotchedActiveCenterGap: CGFloat = 24
+    public static let nonNotchedStealthWidth: CGFloat = 120
+    public static let nonNotchedStealthHeight: CGFloat = 8
+    public static let topConcaveCornerRadius: CGFloat = 8
+    public static let bottomCornerRadius: CGFloat = 12
+
+    public init(
+        hasHardwareNotch: Bool,
+        screenFrame: NSRect,
+        visibleFrame: NSRect,
+        notchWidth: CGFloat,
+        notchHeight: CGFloat,
+        notchCenterX: CGFloat,
+        topEdgeY: CGFloat
+    ) {
+        self.hasHardwareNotch = hasHardwareNotch
+        self.screenFrame = screenFrame
+        self.visibleFrame = visibleFrame
+        self.notchWidth = notchWidth
+        self.notchHeight = notchHeight
+        self.notchCenterX = notchCenterX
+        self.topEdgeY = topEdgeY
+    }
+
+    @MainActor
+    public static func detect(for screen: NSScreen?) -> NotchGeometry {
+        guard let screen = screen ?? NSScreen.main ?? NSScreen.screens.first else {
+            let fallbackFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let fallbackVisible = NSRect(x: 0, y: 0, width: 1440, height: 875)
+            return NotchGeometry(
+                hasHardwareNotch: false,
+                screenFrame: fallbackFrame,
+                visibleFrame: fallbackVisible,
+                notchWidth: 180,
+                notchHeight: 25,
+                notchCenterX: fallbackFrame.midX,
+                topEdgeY: fallbackFrame.maxY
+            )
+        }
+
+        let frame = screen.frame
+        let visible = screen.visibleFrame
+        let topInset = screen.safeAreaInsets.top
+
+        if topInset > 0 {
+            let leftArea = screen.auxiliaryTopLeftArea
+            let rightArea = screen.auxiliaryTopRightArea
+            let notchWidth: CGFloat
+            let notchHeight: CGFloat
+            let notchCenterX: CGFloat
+
+            if let leftArea, let rightArea, leftArea.width > 0, rightArea.width > 0 {
+                notchWidth = max(160, frame.width - leftArea.width - rightArea.width)
+                notchHeight = max(topInset, leftArea.height, rightArea.height, 32)
+                notchCenterX = (leftArea.maxX + rightArea.minX) / 2.0
+            } else {
+                notchWidth = 186
+                notchHeight = max(topInset, 32)
+                notchCenterX = frame.midX
+            }
+
+            return NotchGeometry(
+                hasHardwareNotch: true,
+                screenFrame: frame,
+                visibleFrame: visible,
+                notchWidth: notchWidth,
+                notchHeight: notchHeight,
+                notchCenterX: notchCenterX,
+                topEdgeY: frame.maxY
+            )
+        } else {
+            let menuBarHeight = max(24, frame.maxY - visible.maxY)
+            return NotchGeometry(
+                hasHardwareNotch: false,
+                screenFrame: frame,
+                visibleFrame: visible,
+                notchWidth: 180,
+                notchHeight: menuBarHeight,
+                notchCenterX: frame.midX,
+                topEdgeY: frame.maxY
+            )
+        }
+    }
+
+    public func collapsedSize(activeEars: Bool) -> NSSize {
+        if activeEars {
+            let rawWidth = hasHardwareNotch
+                ? (Self.activeEarWidth + notchWidth + Self.activeEarWidth)
+                : (Self.activeEarWidth + Self.nonNotchedActiveCenterGap + Self.activeEarWidth)
+            return NSSize(width: min(rawWidth, screenFrame.width), height: notchHeight)
+        }
+        if hasHardwareNotch {
+            return NSSize(width: notchWidth, height: notchHeight)
+        }
+        return NSSize(width: Self.nonNotchedStealthWidth, height: Self.nonNotchedStealthHeight)
+    }
+
+    public func collapsedFrame(activeEars: Bool) -> NSRect {
+        let size = collapsedSize(activeEars: activeEars)
+        let originX = notchCenterX - size.width / 2.0
+        let originY = topEdgeY - size.height
+        return NSRect(x: originX, y: originY, width: size.width, height: size.height)
+    }
+}
+
+@MainActor
+public enum WorkbenchFrameStore {
+    public static let workbenchFrameAutosaveName: NSWindow.FrameAutosaveName = "MeetingCopilotWorkbenchFrame"
+    private static let workbenchFrameDefaultsKey = "MeetingCopilotWorkbenchFrame"
+    private static var cachedExpandedFrame: NSRect?
+
+    public static func saveExpandedFrameIfValid(from window: NSWindow) {
+        let current = window.frame
+        guard current.width >= FloatingHUDPanel.minExpandedSize.width - 1,
+              current.height >= FloatingHUDPanel.minExpandedSize.height - 1 else {
+            return
+        }
+        cachedExpandedFrame = current
+        // Save both under standard AppKit autosave slot and explicit descriptor key;
+        // never attach persistent `frameAutosaveName` so collapsing to 368×40 cannot overwrite it.
+        window.saveFrame(usingName: workbenchFrameAutosaveName)
+        UserDefaults.standard.set(window.frameDescriptor, forKey: workbenchFrameDefaultsKey)
+    }
+
+    public static func resolveRestoredExpandedFrame(on screen: NSScreen?) -> NSRect {
+        let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
+        if let cached = cachedExpandedFrame,
+           cached.width >= FloatingHUDPanel.minExpandedSize.width - 1,
+           cached.height >= FloatingHUDPanel.minExpandedSize.height - 1 {
+            return clampedExpandedFrame(cached, on: targetScreen)
+        }
+
+        let defaults = UserDefaults.standard
+        if let desc = defaults.string(forKey: workbenchFrameDefaultsKey),
+           let parsed = parseFrameDescriptor(desc) {
+            cachedExpandedFrame = parsed
+            return clampedExpandedFrame(parsed, on: targetScreen)
+        }
+        if let appKitDesc = defaults.string(forKey: "NSWindow Frame \(workbenchFrameAutosaveName)"),
+           let parsed = parseFrameDescriptor(appKitDesc) {
+            cachedExpandedFrame = parsed
+            return clampedExpandedFrame(parsed, on: targetScreen)
+        }
+
+        return clampedExpandedFrame(
+            topCenterFrame(for: FloatingHUDPanel.defaultExpandedSize, on: targetScreen),
+            on: targetScreen
+        )
+    }
+
+    public static func parseFrameDescriptor(_ descriptor: String) -> NSRect? {
+        let parts = descriptor
+            .split(whereSeparator: { $0.isWhitespace })
+            .compactMap { Double($0) }
+        guard parts.count >= 4 else { return nil }
+        let rect = NSRect(x: parts[0], y: parts[1], width: parts[2], height: parts[3])
+        guard rect.width >= FloatingHUDPanel.minExpandedSize.width - 1,
+              rect.height >= FloatingHUDPanel.minExpandedSize.height - 1 else {
+            return nil
+        }
+        return rect
+    }
+
+    public static func clampedExpandedFrame(_ candidate: NSRect, on screen: NSScreen?) -> NSRect {
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let maxW = max(FloatingHUDPanel.minExpandedSize.width, visible.width - 16)
+        let maxH = max(FloatingHUDPanel.minExpandedSize.height, visible.height - 16)
+        let width = max(FloatingHUDPanel.minExpandedSize.width, min(candidate.width, maxW))
+        let height = max(FloatingHUDPanel.minExpandedSize.height, min(candidate.height, maxH))
+
+        let originX = max(visible.minX + 8, min(candidate.origin.x, visible.maxX - width - 8))
+        let originY = max(visible.minY + 8, min(candidate.origin.y, visible.maxY - height - 6))
+        return NSRect(x: originX, y: originY, width: width, height: height)
+    }
+
+    public static func topCenterFrame(for size: NSSize, on screen: NSScreen?) -> NSRect {
+        let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let originX = visible.midX - size.width / 2.0
+        let originY = visible.maxY - size.height - 8.0
+        return NSRect(origin: NSPoint(x: originX, y: originY), size: size)
+    }
+}
+
+@MainActor
+public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
+    public static let collapsedSize = NSSize(width: 368, height: 40)
+    public static let defaultExpandedSize = NSSize(width: 900, height: 580)
+    public static let minExpandedSize = NSSize(width: 640, height: 420)
+    public static let expandedSize = defaultExpandedSize
+    public static let collapsedNotchWindowLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 3)
+
+    public static let workbenchFrameAutosaveName: NSWindow.FrameAutosaveName = WorkbenchFrameStore.workbenchFrameAutosaveName
+
+    public var allowsKeyInput: Bool = false
+    public private(set) var isExpandedMode: Bool = false
+    public private(set) var isMaximizedMode: Bool = false
+    public private(set) var isPinnedOnTop: Bool = true
+    public private(set) var isActiveNotchEarsMode: Bool = false
+    public private(set) var currentNotchGeometry: NotchGeometry
+    public var onNotchGeometryChanged: (@MainActor (NotchGeometry) -> Void)?
+
+    private var isTransitioningLayout: Bool = false
+    private var layoutTransitionGeneration: Int = 0
+    private var needsFrameRefreshOnShow: Bool = false
+
+    public override var canBecomeKey: Bool {
+        allowsKeyInput || isExpandedMode
+    }
+
+    public override var canBecomeMain: Bool {
+        isExpandedMode && (!isPinnedOnTop || isMaximizedMode)
+    }
+
+    public override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        if !isExpandedMode {
+            // Allow the collapsed hardware notch panel to sit flush with `screen.frame.maxY`
+            // without AppKit pushing it down below the menu bar.
+            return frameRect
+        }
+        return super.constrainFrameRect(frameRect, to: screen)
+    }
+
+    public init(rootView: some View) {
+        let geometry = NotchGeometry.detect(for: NSScreen.main ?? NSScreen.screens.first)
+        let initialFrame = geometry.collapsedFrame(activeEars: false)
+        self.currentNotchGeometry = geometry
+        super.init(
+            contentRect: initialFrame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        self.delegate = self
+        self.level = Self.collapsedNotchWindowLevel
+        self.isFloatingPanel = true
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = false
+        self.hidesOnDeactivate = false
+        self.isMovableByWindowBackground = false
+        self.ignoresMouseEvents = false
+        self.minSize = initialFrame.size
+        self.maxSize = initialFrame.size
+        self.collectionBehavior = [
+            .canJoinAllSpaces,
+            .fullScreenAuxiliary,
+            .stationary,
+            .ignoresCycle
+        ]
+        self.sharingType = .readOnly
+
+        let hostingView = NSHostingView(rootView: rootView)
+        hostingView.sizingOptions = []
+        hostingView.frame = NSRect(origin: .zero, size: initialFrame.size)
+        hostingView.autoresizingMask = [.width, .height]
+        self.contentView = hostingView
+        self.setFrame(initialFrame, display: false)
+    }
+
+    // MARK: - NSWindowDelegate (Persist Expanded Workbench Frame Only)
+
+    public func windowDidResize(_ notification: Notification) {
+        guard isVisible, isExpandedMode, !isMaximizedMode, !isTransitioningLayout else { return }
+        persistExpandedWorkbenchFrameIfValid()
+    }
+
+    public func windowDidMove(_ notification: Notification) {
+        guard isVisible, isExpandedMode, !isMaximizedMode, !isTransitioningLayout else { return }
+        persistExpandedWorkbenchFrameIfValid()
+    }
+
+    // MARK: - Layout Transitions
+
+    public func hideForStandardWindow() {
+        layoutTransitionGeneration &+= 1
+        isTransitioningLayout = false
+        needsFrameRefreshOnShow = true
+        self.orderOut(nil)
+    }
+
+    public func updateLayout(
+        expanded: Bool,
+        maximized: Bool = false,
+        pinnedOnTop: Bool = true,
+        allowsKeyInput: Bool,
+        activeNotchEars: Bool = false,
+        animated: Bool = true,
+        preferredScreen: NSScreen? = nil
+    ) {
+        self.allowsKeyInput = allowsKeyInput
+        let targetScreen = preferredScreen ?? self.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let resolvedNotchGeometry = NotchGeometry.detect(for: targetScreen)
+        let notchGeometryChanged = (resolvedNotchGeometry != currentNotchGeometry)
+        updateNotchGeometry(resolvedNotchGeometry)
+
+        let targetMaximized = expanded && maximized
+        let targetEffectivePinned = !expanded || (pinnedOnTop && !targetMaximized)
+        let targetActiveNotchEars = !expanded && activeNotchEars
+
+        let wasHidden = !self.isVisible || needsFrameRefreshOnShow
+        needsFrameRefreshOnShow = false
+
+        let wasExpanded = isExpandedMode
+        let wasMaximized = isMaximizedMode
+        let wasActiveNotchEars = isActiveNotchEarsMode
+        let wasEffectivePinned = !wasExpanded || (isPinnedOnTop && !wasMaximized)
+
+        let geometryChanged = (wasExpanded != expanded)
+            || (wasMaximized != targetMaximized)
+            || (!expanded && (wasActiveNotchEars != targetActiveNotchEars || notchGeometryChanged))
+            || wasHidden
+        let pinModeChanged = (wasEffectivePinned != targetEffectivePinned) || (isPinnedOnTop != pinnedOnTop) || wasHidden
+
+        if !wasHidden && wasExpanded && !wasMaximized && (targetMaximized || !expanded) {
+            // Save normal expanded Workbench dimensions BEFORE collapsing to Notch or entering Immersive Maximized mode.
+            persistExpandedWorkbenchFrameIfValid()
+        }
+
+        isExpandedMode = expanded
+        isMaximizedMode = targetMaximized
+        isPinnedOnTop = pinnedOnTop
+        isActiveNotchEarsMode = targetActiveNotchEars
+
+        if geometryChanged || pinModeChanged {
+            if !expanded {
+                // Collapsed Hardware Notch Island (Stealth Retracted or Active Left+Right Ears)
+                // IMPORTANT: set styleMask & isFloatingPanel BEFORE level, because AppKit's
+                // NSPanel.isFloatingPanel setter resets `level` back to `.floating` (3), which
+                // would drop the hardware notch island behind the macOS menu bar (layer 24).
+                self.styleMask = [.borderless, .nonactivatingPanel]
+                self.isFloatingPanel = true
+                self.level = Self.collapsedNotchWindowLevel
+                self.collectionBehavior = [
+                    .canJoinAllSpaces,
+                    .fullScreenAuxiliary,
+                    .stationary,
+                    .ignoresCycle
+                ]
+                self.isMovableByWindowBackground = false
+                self.ignoresMouseEvents = false
+                self.hasShadow = false
+                if NSApp.activationPolicy() != .accessory {
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            } else if targetEffectivePinned {
+                // Expanded Floating HUD
+                self.styleMask = [.borderless, .nonactivatingPanel, .resizable]
+                self.isFloatingPanel = true
+                self.level = .floating
+                self.collectionBehavior = [
+                    .canJoinAllSpaces,
+                    .fullScreenAuxiliary,
+                    .stationary,
+                    .ignoresCycle
+                ]
+                self.isMovableByWindowBackground = true
+                self.ignoresMouseEvents = false
+                self.hasShadow = true
+                if NSApp.activationPolicy() != .accessory {
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            } else {
+                // Floating HUD Immersive Fill-Screen Maximize
+                self.styleMask = [.borderless, .resizable]
+                self.isFloatingPanel = false
+                self.level = .normal
+                self.collectionBehavior = [.moveToActiveSpace, .managed]
+                self.isMovableByWindowBackground = !targetMaximized
+                self.ignoresMouseEvents = false
+                self.hasShadow = true
+                if NSApp.activationPolicy() != .regular {
+                    NSApp.setActivationPolicy(.regular)
+                }
+            }
+
+            self.isOpaque = false
+            self.backgroundColor = .clear
+        }
+
+        if geometryChanged {
+            layoutTransitionGeneration &+= 1
+            let generation = layoutTransitionGeneration
+            isTransitioningLayout = true
+
+            let targetFrame: NSRect
+            if expanded && targetMaximized {
+                targetFrame = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            } else if expanded {
+                targetFrame = WorkbenchFrameStore.resolveRestoredExpandedFrame(on: targetScreen)
+            } else {
+                targetFrame = resolvedNotchGeometry.collapsedFrame(activeEars: targetActiveNotchEars)
+            }
+
+            let finalMinSize = expanded ? Self.minExpandedSize : targetFrame.size
+            let finalMaxSize = expanded
+                ? NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+                : targetFrame.size
+
+            // Relax size constraints before animating or snapping so AppKit never clamps intermediate frames.
+            self.minSize = NSSize(width: 1, height: 1)
+            self.maxSize = NSSize(
+                width: CGFloat.greatestFiniteMagnitude,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+
+            if animated && !wasHidden {
+                NSAnimationContext.runAnimationGroup({ context in
+                    context.duration = 0.20
+                    context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    self.animator().setFrame(targetFrame, display: true)
+                }, completionHandler: { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.layoutTransitionGeneration == generation else { return }
+                        self.minSize = finalMinSize
+                        self.maxSize = finalMaxSize
+                        self.isTransitioningLayout = false
+                        if !self.isExpandedMode {
+                            self.level = Self.collapsedNotchWindowLevel
+                        } else if self.isVisible && !self.isMaximizedMode {
+                            self.persistExpandedWorkbenchFrameIfValid()
+                        }
+                    }
+                })
+            } else {
+                self.setFrame(targetFrame, display: true)
+                self.minSize = finalMinSize
+                self.maxSize = finalMaxSize
+                self.isTransitioningLayout = false
+                if expanded && !targetMaximized {
+                    persistExpandedWorkbenchFrameIfValid()
+                }
+            }
+        }
+
+        if allowsKeyInput {
+            NSApp.activate(ignoringOtherApps: true)
+            self.makeKeyAndOrderFront(nil)
+        } else if !targetEffectivePinned {
+            if geometryChanged || pinModeChanged {
+                NSApp.activate(ignoringOtherApps: true)
+                self.makeKeyAndOrderFront(nil)
+            }
+        } else {
+            if !expanded {
+                if self.isKeyWindow {
+                    self.resignKey()
+                }
+                self.level = Self.collapsedNotchWindowLevel
+            }
+            self.orderFrontRegardless()
+        }
+    }
+
+    public func bringNormalWindowToFront() {
+        guard isVisible && isExpandedMode && (!isPinnedOnTop || isMaximizedMode) else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        self.makeKeyAndOrderFront(nil)
+    }
+
+    public func applyHideFromScreenSharing(_ hide: Bool) {
+        self.sharingType = hide ? .none : .readOnly
+    }
+
+    public func snapToNotchTopCenter(expanded: Bool = false, activeNotchEars: Bool? = nil) {
+        let targetScreen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let geometry = NotchGeometry.detect(for: targetScreen)
+        updateNotchGeometry(geometry)
+
+        let frame: NSRect
+        if expanded {
+            frame = WorkbenchFrameStore.topCenterFrame(for: Self.defaultExpandedSize, on: targetScreen)
+        } else {
+            let showEars = activeNotchEars ?? isActiveNotchEarsMode
+            isActiveNotchEarsMode = showEars
+            self.level = Self.collapsedNotchWindowLevel
+            self.hasShadow = false
+            self.isMovableByWindowBackground = false
+            frame = geometry.collapsedFrame(activeEars: showEars)
+        }
+
+        self.minSize = NSSize(width: 1, height: 1)
+        self.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        self.setFrame(frame, display: true)
+        if !expanded {
+            self.minSize = frame.size
+            self.maxSize = frame.size
+        }
+    }
+
+    public func reanchorForScreenChange() {
+        guard isVisible else { return }
+        let targetScreen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let geometry = NotchGeometry.detect(for: targetScreen)
+        updateNotchGeometry(geometry)
+
+        let targetFrame: NSRect
+        if !isExpandedMode {
+            targetFrame = geometry.collapsedFrame(activeEars: isActiveNotchEarsMode)
+        } else if isMaximizedMode {
+            targetFrame = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        } else {
+            targetFrame = WorkbenchFrameStore.clampedExpandedFrame(self.frame, on: targetScreen)
+        }
+
+        layoutTransitionGeneration &+= 1
+        isTransitioningLayout = true
+        self.minSize = NSSize(width: 1, height: 1)
+        self.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        self.setFrame(targetFrame, display: true)
+        if !isExpandedMode {
+            self.minSize = targetFrame.size
+            self.maxSize = targetFrame.size
+        } else {
+            self.minSize = Self.minExpandedSize
+            self.maxSize = NSSize(
+                width: CGFloat.greatestFiniteMagnitude,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+        }
+        isTransitioningLayout = false
+
+        if isExpandedMode && !isMaximizedMode {
+            persistExpandedWorkbenchFrameIfValid()
+        }
+    }
+
+    // MARK: - Notch Geometry & Workbench Frame Persistence Helpers
+
+    private func updateNotchGeometry(_ geometry: NotchGeometry) {
+        guard geometry != currentNotchGeometry else { return }
+        currentNotchGeometry = geometry
+        onNotchGeometryChanged?(geometry)
+    }
+
+    public func saveWorkbenchFrameIfExpanded() {
+        guard isVisible, isExpandedMode, !isMaximizedMode, !isTransitioningLayout else { return }
+        persistExpandedWorkbenchFrameIfValid()
+    }
+
+    private func persistExpandedWorkbenchFrameIfValid() {
+        WorkbenchFrameStore.saveExpandedFrameIfValid(from: self)
+    }
+}

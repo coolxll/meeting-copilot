@@ -1,0 +1,100 @@
+{
+  "protocolVersion": 2,
+  "frames": {
+    "auth": {
+      "type": "auth",
+      "protocolVersion": 2,
+      "token": "pair-token-v2-fixture",
+      "extensionVersion": "0.2.0",
+      "providers": [
+        {
+          "id": "chatgpt-web",
+          "loggedIn": true,
+          "label": "ChatGPT Web"
+        },
+        {
+          "id": "gemini-web",
+          "loggedIn": true,
+          "label": "Gemini Web"
+        },
+        {
+          "id": "qianwen-record",
+          "loggedIn": true,
+          "label": "千问录音(听悟)"
+        }
+      ]
+    },
+    "auth_ok": {
+      "type": "auth_ok",
+      "appVersion": "0.1.0",
+      "protocolVersion": 2
+    },
+    "auth_error": {
+      "type": "auth_error",
+      "message": "协议版本不兼容：客户端 v99，服务端支持 v1–v2"
+    },
+    "status": {
+      "type": "provider_status",
+      "providers": [
+        {
+          "id": "chatgpt-web",
+          "loggedIn": true,
+          "label": "ChatGPT Web"
+        },
+        {
+          "id": "gemini-web",
+          "loggedIn": false,
+          "label": "Gemini Web"
+        },
+        {
+          "id": "qianwen-record",
+          "loggedIn": true,
+          "label": "千问录音(听悟)"
+        }
+      ]
+    },
+    "stream_error": {
+      "type": "stream_error",
+      "requestId": "req_fixture_err_1",
+      "provider": "chatgpt-web",
+      "code": "auth-required",
+      "message": "ChatGPT Web 登录态已失效，请在扩展设置页重新登录"
+    },
+    "qianwen_rpc_request": {
+      "type": "qianwen_rpc_request",
+      "requestId": "qw_fixture_rpc_1",
+      "action": "ticket_create",
+      "payload": {
+        "count": 2,
+        "title": "Architecture Sync"
+      }
+    },
+    "qianwen_rpc_response": {
+      "type": "qianwen_rpc_response",
+      "requestId": "qw_fixture_rpc_1",
+      "ok": true,
+      "result": {
+        "tickets": [
+          {
+            "minutes_id": "min_fixture_1",
+            "note_id": "note_fixture_1",
+            "task_id": "task_fixture_1",
+            "material_id": "mat_fixture_1",
+            "meeting_join_url": "wss://tingwu.example/api/ws/v1?mc=fixture_1"
+          }
+        ]
+      }
+    },
+    "qianwen_rpc_response_error": {
+      "type": "qianwen_rpc_response",
+      "requestId": "qw_fixture_rpc_2",
+      "ok": false,
+      "code": "auth-required",
+      "message": "千问录音登录态已失效"
+    },
+    "qianwen_rpc_cancel": {
+      "type": "qianwen_rpc_cancel",
+      "requestId": "qw_fixture_rpc_1"
+    }
+  }
+}

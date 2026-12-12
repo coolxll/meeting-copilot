@@ -1,0 +1,1035 @@
+import AppKit
+import SwiftUI
+import MeetingCopilotCore
+
+/// Left column of the split-pane Workbench:
+/// - P0 warning / silence / expired-audio banners
+/// - `⌥B` inline micro-bookmark bar
+/// - Chronological transcript stream supporting BOTH Click/Shift+Click/Cmd+Click block selection
+///   AND cross-paragraph text drag selection (`SelectableTranscriptTextView`)
+/// - Card jump-back (`ScrollViewReader` + animated highlight border)
+/// - Floating/docked Selection Action Bar with fast buttons & optional single-line follow-up input
+public struct TranscriptColumnView: View {
+    @Bindable var coordinator: MeetingCoordinator
+    let onOpenSettings: () -> Void
+
+    @FocusState private var isBookmarkFocused: Bool
+
+    public init(coordinator: MeetingCoordinator, onOpenSettings: @escaping () -> Void) {
+        self.coordinator = coordinator
+        self.onOpenSettings = onOpenSettings
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            if coordinator.silenceNudgeActive {
+                silenceNudgeBanner
+            }
+            if let warning = coordinator.warningBanner {
+                warningBannerView(warning)
+            }
+            if !coordinator.expiredAudioCandidates.isEmpty && !coordinator.expiredAudioBannerDismissed {
+                expiredAudioRetentionBanner
+            }
+
+            columnHeader
+            Divider().overlay(Color.white.opacity(0.08))
+
+            if let notice = coordinator.tingwuStatusNotice,
+               !coordinator.isTingwuStreamingActive,
+               coordinator.isSessionActive {
+                tingwuStatusNoticeStrip(notice)
+                Divider().overlay(Color.white.opacity(0.08))
+            }
+
+            if let chapters = coordinator.currentSession?.chapters, !chapters.isEmpty {
+                chaptersDisclosureBanner(chapters)
+                Divider().overlay(Color.white.opacity(0.08))
+            }
+
+            if coordinator.showBookmarkBar {
+                microBookmarkBar
+                Divider().overlay(Color.white.opacity(0.1))
+            }
+
+            if coordinator.isTextSelectionMode {
+                VStack(spacing: 0) {
+                    SelectableTranscriptTextView(
+                        segments: coordinator.visibleSegments,
+                        bookmarks: coordinator.bookmarks,
+                        sessionStartedAt: coordinator.currentSession?.startedAt ?? Date(timeIntervalSince1970: 0),
+                        transcriptRevision: coordinator.transcriptRevision,
+                        preFilteredVisibleSegments: true,
+                        isAutoScrollEnabled: coordinator.isAutoScrollEnabled,
+                        scrollJumpRequest: coordinator.scrollJumpRequest,
+                        highlightedSequenceRange: coordinator.highlightedSequenceRange,
+                        selectionClearToken: coordinator.selectionClearToken,
+                        onSelectionChanged: { selection in
+                            coordinator.setDragTextSelection(selection)
+                        },
+                        onUserScrolledManually: {
+                            coordinator.isAutoScrollEnabled = false
+                        }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if !coordinator.sortedLiveDraftCaptions.isEmpty {
+                        Divider().overlay(Color.white.opacity(0.08))
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(coordinator.sortedLiveDraftCaptions) { caption in
+                                liveDraftCaptionRow(caption)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.18))
+                    }
+                }
+            } else {
+                blockSelectableTranscriptList
+            }
+
+            if let selection = coordinator.currentSelection {
+                Divider().overlay(Color.white.opacity(0.14))
+                selectionActionBar(selection: selection)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.16), value: coordinator.hasSelection)
+        .onChange(of: coordinator.showBookmarkBar, initial: true) { _, shown in
+            if shown {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    if coordinator.showBookmarkBar {
+                        isBookmarkFocused = true
+                    }
+                }
+            } else {
+                isBookmarkFocused = false
+            }
+        }
+        .onChange(of: coordinator.hasSelection) { _, hasSel in
+            if hasSel {
+                Task { await coordinator.refreshHerdrAgents(forceProbe: false) }
+            }
+        }
+    }
+
+    // MARK: - Sub-Header
+
+    private var columnHeader: some View {
+        HStack(spacing: 8) {
+            Text("实时对话 (\(coordinator.visibleSegments.count))")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.88))
+
+            if coordinator.isTingwuStreamingActive {
+                HStack(spacing: 3.5) {
+                    Circle()
+                        .fill(Color.mint)
+                        .frame(width: 5, height: 5)
+                    Text(coordinator.config.asrStreamingBackend == .tingwuOpenAPI ? "听悟直连" : "听悟流式")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.mint)
+                }
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 1.5)
+                .background(Color.mint.opacity(0.16), in: Capsule())
+                .help(coordinator.tingwuStatusNotice ?? "千问听悟云流式已连接（600ms + 多人声纹）")
+            }
+
+            if coordinator.isEchoGuardEffective {
+                Text("Echo Guard")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.teal)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Color.teal.opacity(0.16), in: Capsule())
+            }
+
+            // Dual Selection Mode Switcher: Block (Click / Shift / Cmd) vs Text Drag
+            HStack(spacing: 2) {
+                Button {
+                    coordinator.toggleTextSelectionMode(false)
+                } label: {
+                    Text("选块模式")
+                        .font(.system(size: 9.5, weight: !coordinator.isTextSelectionMode ? .semibold : .medium))
+                        .foregroundStyle(!coordinator.isTextSelectionMode ? .white : .white.opacity(0.55))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(!coordinator.isTextSelectionMode ? Color.white.opacity(0.16) : Color.clear, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("点击 / Shift+点击 / Cmd+点击快速多选连续对话块")
+
+                Button {
+                    coordinator.toggleTextSelectionMode(true)
+                } label: {
+                    Text("划词模式")
+                        .font(.system(size: 9.5, weight: coordinator.isTextSelectionMode ? .semibold : .medium))
+                        .foregroundStyle(coordinator.isTextSelectionMode ? .white : .white.opacity(0.55))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(coordinator.isTextSelectionMode ? Color.blue.opacity(0.4) : Color.clear, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("自由跨段拖选任意字句并自动映射到精确句子锚点")
+            }
+            .padding(2)
+            .background(Color.white.opacity(0.06), in: Capsule())
+
+            Spacer(minLength: 4)
+
+            if coordinator.recoverableChunksCount > 0 {
+                Button {
+                    Task { await coordinator.retryFailedChunks() }
+                } label: {
+                    Label("重试待补传 (\(coordinator.recoverableChunksCount))", systemImage: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.orange)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            Button {
+                if coordinator.isAutoScrollEnabled {
+                    coordinator.isAutoScrollEnabled = false
+                } else {
+                    coordinator.enableAutoScroll()
+                }
+            } label: {
+                Image(systemName: coordinator.isAutoScrollEnabled ? "arrow.down.to.line.circle.fill" : "pause.circle")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(coordinator.isAutoScrollEnabled ? .cyan : .white.opacity(0.55))
+            }
+            .buttonStyle(.plain)
+            .help(coordinator.isAutoScrollEnabled ? "自动滚动跟随中（点击暂停）" : "已暂停自动滚动（点击恢复）")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+    }
+
+    // MARK: - Block-Selectable Chronological Transcript (`LazyVStack` + `ScrollViewReader`)
+
+    private var timelineItems: [TranscriptTimelineItem] {
+        coordinator.cachedTimelineItems
+    }
+
+    private var scrollToken: String {
+        let items = coordinator.cachedTimelineItems
+        let lastSeg = coordinator.visibleSegments.last
+        let lastBm = coordinator.bookmarks.last
+        let draftSig = coordinator.sortedLiveDraftCaptions
+            .map { "\($0.track.rawValue):\($0.text.count)" }
+            .joined(separator: ",")
+        return "\(items.count):\(coordinator.visibleSegments.count):\(lastSeg?.chunkId ?? ""):\(lastSeg?.text.count ?? 0):\(lastBm?.id ?? ""):\(draftSig)"
+    }
+
+    private var blockSelectableTranscriptList: some View {
+        ScrollViewReader { proxy in
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 5) {
+                        if timelineItems.isEmpty && coordinator.sortedLiveDraftCaptions.isEmpty {
+                            VStack(spacing: 6) {
+                                Text("开始录制后，双轨转写结果与 ⌥B 微书签将实时呈现于此。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.white.opacity(0.5))
+                                Text("点击 / Shift+点击选中对话块，或切换「划词模式」跨段拖选，即可一键提问或直抛 Agent。")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.white.opacity(0.35))
+                            }
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 52)
+                            .padding(.horizontal, 16)
+                        } else {
+                            ForEach(timelineItems) { item in
+                                switch item {
+                                case .segment(let seg):
+                                    segmentRow(seg)
+                                        .id("seg_\(seg.chunkId)")
+                                case .bookmark(let bm):
+                                    bookmarkRow(bm)
+                                        .id("bm_\(bm.id)")
+                                }
+                            }
+                            ForEach(coordinator.sortedLiveDraftCaptions) { caption in
+                                liveDraftCaptionRow(caption)
+                                    .id("draft_\(caption.track.rawValue)")
+                            }
+                        }
+                        Color.clear.frame(height: 1).id("transcript_bottom_anchor")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 5).onChanged { _ in
+                        if coordinator.isAutoScrollEnabled {
+                            coordinator.isAutoScrollEnabled = false
+                        }
+                    }
+                )
+                .onChange(of: scrollToken) { _, _ in
+                    if coordinator.isAutoScrollEnabled {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            proxy.scrollTo("transcript_bottom_anchor", anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: coordinator.scrollJumpRequest) { _, request in
+                    guard let request else { return }
+                    let targetId: String?
+                    if let cid = request.chunkId {
+                        targetId = "seg_\(cid)"
+                    } else if let seg = coordinator.visibleSegments.first(where: { $0.sequence >= request.sequenceStart }) {
+                        targetId = "seg_\(seg.chunkId)"
+                    } else {
+                        targetId = nil
+                    }
+                    if let targetId {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(targetId, anchor: .center)
+                        }
+                    }
+                }
+
+                if !coordinator.isAutoScrollEnabled && !timelineItems.isEmpty {
+                    Button {
+                        coordinator.enableAutoScroll()
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("transcript_bottom_anchor", anchor: .bottom)
+                        }
+                    } label: {
+                        Label("回到底部", systemImage: "arrow.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.blue.opacity(0.85), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(10)
+                }
+            }
+        }
+    }
+
+    private func segmentRow(_ seg: TranscriptSegment) -> some View {
+        let startedAt = coordinator.currentSession?.startedAt ?? Date()
+        let clock = MeetingCoding.formatClockTime(startedAt: startedAt, offsetSec: seg.startOffsetSec)
+        let speakerColor = SpeakerVisualStyle.swiftUIColor(track: seg.speaker, speakerLabel: seg.speakerLabel)
+        let isSelected = coordinator.selectedSegmentIds.contains(seg.chunkId)
+        let isJumpHighlighted = coordinator.highlightedSequenceRange?.contains(seg.sequence) == true
+
+        return HStack(alignment: .top, spacing: 7) {
+            Text(clock)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.45))
+                .frame(width: 34, alignment: .leading)
+                .padding(.top, 1.5)
+
+            Text(seg.effectiveSpeakerDisplayName)
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(speakerColor)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(speakerColor.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+            if seg.status == .failed {
+                HStack(spacing: 6) {
+                    Text("转写失败：\(seg.errorMessage ?? "网络异常")")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("重试") {
+                        Task { await coordinator.retrySegment(seg.chunkId) }
+                    }
+                    .font(.system(size: 10, weight: .semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            } else if (seg.status == .pending || seg.status == .transcribing) && !coordinator.isSessionActive {
+                HStack(spacing: 6) {
+                    Text(seg.status == .pending ? "待补传片段（未完成转写）" : "转写中断 / 待补传")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange.opacity(0.92))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("重试") {
+                        Task { await coordinator.retrySegment(seg.chunkId) }
+                    }
+                    .font(.system(size: 10, weight: .semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            } else if seg.status == .transcribing {
+                Text("转写中…")
+                    .font(.system(size: 11))
+                    .italic()
+                    .foregroundStyle(.white.opacity(0.5))
+            } else {
+                Text(seg.text)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(
+                    isJumpHighlighted
+                        ? Color.orange.opacity(0.22)
+                        : (isSelected ? Color.cyan.opacity(0.16) : Color.white.opacity(0.02))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(
+                    isJumpHighlighted
+                        ? Color.orange.opacity(0.85)
+                        : (isSelected ? Color.cyan.opacity(0.65) : Color.clear),
+                    lineWidth: isJumpHighlighted ? 1.4 : 0.9
+                )
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard seg.isVisibleInTranscript else { return }
+            let flags = NSEvent.modifierFlags
+            coordinator.handleSegmentClick(
+                seg,
+                isShift: flags.contains(.shift),
+                isCommand: flags.contains(.command)
+            )
+        }
+        .animation(.easeInOut(duration: 0.2), value: isJumpHighlighted)
+        .animation(.easeInOut(duration: 0.12), value: isSelected)
+    }
+
+    private func bookmarkRow(_ bm: Bookmark) -> some View {
+        let startedAt = coordinator.currentSession?.startedAt ?? Date()
+        let clock = MeetingCoding.formatClockTime(startedAt: startedAt, offsetSec: bm.offsetSec)
+        return HStack(spacing: 6) {
+            Text(clock)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.yellow.opacity(0.85))
+                .frame(width: 34, alignment: .leading)
+
+            Image(systemName: "bookmark.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(.yellow)
+
+            Text(bm.note)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.yellow)
+            Spacer()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    // MARK: - Selection Action Bar (Fast Buttons + Single-Line Optional Follow-Up Input)
+
+    private func selectionActionBar(selection: TranscriptSelection) -> some View {
+        let seqLabel = selection.sequenceStart == selection.sequenceEnd
+            ? "seq \(selection.sequenceStart)"
+            : "seq \(selection.sequenceStart)–\(selection.sequenceEnd)"
+        let preview = selection.selectedText
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 7) {
+            // Selection summary + Clear
+            HStack(spacing: 6) {
+                Image(systemName: "text.quote")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.cyan)
+                Text("已选 \(seqLabel) · \(selection.selectedText.count)字")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.cyan)
+                Text(preview)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.65))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Button {
+                    coordinator.clearSelection()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                .buttonStyle(.plain)
+                .help("取消选中")
+            }
+
+            // Fast action buttons row 1: AI Actions + Agent Handoffs
+            HStack(spacing: 5) {
+                fastActionButton(
+                    title: SelectionAction.explain.title,
+                    icon: "book.closed",
+                    tint: .blue
+                ) {
+                    Task { await coordinator.performSelectionAction(.explain) }
+                }
+                .disabled(coordinator.isCopilotRequestInFlight)
+
+                fastActionButton(
+                    title: SelectionAction.findRisks.title,
+                    icon: "exclamationmark.shield",
+                    tint: .orange
+                ) {
+                    Task { await coordinator.performSelectionAction(.findRisks) }
+                }
+                .disabled(coordinator.isCopilotRequestInFlight)
+
+                let primaryUsesClipboard = coordinator.primaryAskAIButtonTitle == "复制带上下文"
+                fastActionButton(
+                    title: coordinator.primaryAskAIButtonTitle,
+                    icon: primaryUsesClipboard
+                        ? "doc.on.clipboard"
+                        : (coordinator.primaryLoggedInWebProvider != nil ? "globe" : "sparkles"),
+                    tint: primaryUsesClipboard
+                        ? .gray
+                        : (coordinator.primaryLoggedInWebProvider != nil ? .mint : .purple)
+                ) {
+                    Task { await coordinator.performSelectionAction(.askAI) }
+                }
+                .disabled(coordinator.isCopilotRequestInFlight)
+
+                Spacer(minLength: 2)
+            }
+
+            // Fast action buttons row 2: Local Agent Handoffs + Clipboard
+            HStack(spacing: 5) {
+                fastActionButton(
+                    title: SelectionAction.handoffAgy.title,
+                    icon: "terminal",
+                    tint: .indigo
+                ) {
+                    Task { await coordinator.dispatchSelectionToAgy() }
+                }
+                .disabled(coordinator.isDispatchingHandoff)
+                .help("写入 handoffs/*.md 并在 Herdr/终端新窗格启动 agy -i（自动带入绑定目录）")
+
+                // Split button: Primary tap -> new Herdr pane with default terminal CLI; Dropdown -> existing Herdr panes
+                HStack(spacing: 0) {
+                    Button {
+                        Task { await coordinator.dispatchSelectionToNewTerminalAgent() }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "apple.terminal")
+                                .font(.system(size: 9.5))
+                            Text("丢给终端 Agent")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.leading, 7)
+                        .padding(.trailing, 5)
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(coordinator.isDispatchingHandoff)
+                    .help("新开 Herdr 窗格启动默认终端 Agent（\(coordinator.config.defaultTerminalAgent.displayName)）")
+
+                    Divider()
+                        .frame(height: 14)
+                        .overlay(Color.white.opacity(0.25))
+
+                    Menu {
+                        Button {
+                            Task { await coordinator.dispatchSelectionToNewTerminalAgent() }
+                        } label: {
+                            Label("新开窗格（\(coordinator.config.defaultTerminalAgent.displayName)）", systemImage: "plus.rectangle.on.rectangle")
+                        }
+
+                        Menu("新开其他 CLI 窗格") {
+                            ForEach(TerminalAgentKind.allCases) { kind in
+                                Button(kind.displayName) {
+                                    Task { await coordinator.dispatchSelectionToNewTerminalAgent(kind: kind) }
+                                }
+                            }
+                        }
+
+                        Divider()
+
+                        if !coordinator.herdrAvailable {
+                            Text("Herdr 未运行（将自动回落 Terminal .command）")
+                        } else if coordinator.activeHerdrAgents.isEmpty {
+                            Text("当前无活跃 Herdr Agent 窗格")
+                        } else {
+                            Section("发送到活跃 Herdr Agent 窗格") {
+                                ForEach(coordinator.activeHerdrAgents) { agent in
+                                    Button(agent.displayLabel) {
+                                        Task { await coordinator.dispatchSelectionToExistingHerdrAgent(agent) }
+                                    }
+                                }
+                            }
+                        }
+
+                        Divider()
+
+                        Button {
+                            Task { await coordinator.refreshHerdrAgents(forceProbe: true) }
+                        } label: {
+                            Label("刷新 Herdr 窗格列表", systemImage: "arrow.clockwise")
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+                .background(Color.teal.opacity(0.28), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.teal.opacity(0.55), lineWidth: 0.7)
+                )
+
+                fastActionButton(
+                    title: SelectionAction.copyWithContext.title,
+                    icon: "doc.on.clipboard",
+                    tint: .gray
+                ) {
+                    Task { await coordinator.copySelectionWithContext() }
+                }
+
+                Spacer(minLength: 2)
+            }
+
+            // Single-line optional follow-up input (Return sends immediately)
+            HStack(spacing: 6) {
+                TextField("补充追问（留空直接发送）…", text: $coordinator.followUpDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white)
+                    .onSubmit {
+                        Task { await coordinator.performSelectionAction(.askAI) }
+                    }
+
+                Button {
+                    Task { await coordinator.performSelectionAction(.askAI) }
+                } label: {
+                    Image(systemName: "paperplane.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(coordinator.isCopilotRequestInFlight ? .white.opacity(0.35) : .cyan)
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(coordinator.isCopilotRequestInFlight)
+                .help("发送追问（回车也可直接发送）")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
+            )
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(Color(nsColor: NSColor(calibratedWhite: 0.11, alpha: 0.96)))
+    }
+
+    private func fastActionButton(
+        title: String,
+        icon: String,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 9.5))
+                Text(title)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 4)
+            .background(tint.opacity(0.28), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(tint.opacity(0.55), lineWidth: 0.7)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Inline Micro-Bookmark Bar (⌥B)
+
+    private var microBookmarkBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "bookmark.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.yellow)
+
+            TextField("输入 3 个词或直接回车打红旗…", text: $coordinator.bookmarkDraft)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(.white)
+                .focused($isBookmarkFocused)
+                .onSubmit {
+                    Task { await coordinator.submitBookmark() }
+                }
+
+            Button("标记") {
+                Task { await coordinator.submitBookmark() }
+            }
+            .font(.system(size: 10, weight: .semibold))
+            .buttonStyle(.borderedProminent)
+            .tint(.yellow)
+            .foregroundStyle(.black)
+            .controlSize(.mini)
+
+            Button {
+                coordinator.toggleBookmarkBar()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color.yellow.opacity(0.1))
+    }
+
+    // MARK: - Warning Banners (P0 Reliability & Post-Meeting Audio Retention)
+
+    private var silenceNudgeBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "moon.zzz.fill")
+                .foregroundStyle(.orange)
+                .font(.system(size: 12))
+            Text("双轨已持续静音，会议是否已结束？")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white)
+            Spacer()
+            Button("结束录制") {
+                Task { await coordinator.stopSession() }
+            }
+            .font(.system(size: 10, weight: .semibold))
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .controlSize(.mini)
+
+            Button("继续") {
+                coordinator.snoozeSilenceNudge()
+            }
+            .font(.system(size: 10))
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color.orange.opacity(0.18))
+    }
+
+    private func warningBannerView(_ warning: AudioCaptureWarning) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.yellow)
+                .font(.system(size: 11))
+                .padding(.top, 2)
+
+            Text(warning.message)
+                .font(.system(size: 10))
+                .foregroundStyle(.white.opacity(0.92))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 4)
+
+            if case .systemAudioZeroSignal = warning {
+                Button("切至 SCK") {
+                    Task { await coordinator.switchToScreenCaptureKit() }
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+                .controlSize(.mini)
+            } else if case .microphoneZeroSignal = warning {
+                Button("检查麦克风") {
+                    coordinator.selectedSettingsTab = .audioAndASR
+                    onOpenSettings()
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.mini)
+            }
+
+            Button {
+                coordinator.dismissWarningBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color.yellow.opacity(0.16))
+    }
+
+    private var expiredAudioRetentionBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "externaldrive.badge.timemachine")
+                .foregroundStyle(.cyan)
+                .font(.system(size: 11))
+
+            Text("本机有 \(coordinator.expiredAudioCandidates.count) 场超过 \(coordinator.config.audioRetentionDays) 天的音频可清理/云归档（\(coordinator.formattedExpiredAudioSize)）")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.92))
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            Button("去处理") {
+                coordinator.selectedSettingsTab = .storageAndPrivacy
+                onOpenSettings()
+            }
+            .font(.system(size: 10, weight: .semibold))
+            .buttonStyle(.borderedProminent)
+            .tint(.cyan)
+            .controlSize(.mini)
+
+            Button {
+                coordinator.expiredAudioBannerDismissed = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.cyan.opacity(0.14))
+    }
+
+    // MARK: - v1.4 Live Draft Caption Row, Chapters Banner & Tingwu Status Notice
+
+    private func liveDraftCaptionRow(_ caption: LiveDraftCaption) -> some View {
+        let speakerColor = SpeakerVisualStyle.swiftUIColor(
+            track: caption.track,
+            speakerLabel: caption.speakerLabel
+        )
+        return HStack(alignment: .top, spacing: 6) {
+            TimelineView(.periodic(from: .now, by: 0.65)) { context in
+                let isBright = Int(context.date.timeIntervalSinceReferenceDate / 0.65).isMultiple(of: 2)
+                Text("●")
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(Color.mint.opacity(isBright ? 0.95 : 0.35))
+                    .padding(.top, 2.5)
+            }
+
+            Text("[实时] \(caption.effectiveSpeakerDisplayName)：\(caption.text)")
+                .font(.system(size: 11.5))
+                .italic()
+                .foregroundStyle(speakerColor.opacity(0.95))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(speakerColor.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(speakerColor.opacity(0.32), style: StrokeStyle(lineWidth: 0.8, dash: [3, 2]))
+        )
+    }
+
+    private func chaptersDisclosureBanner(_ chapters: [MeetingChapter]) -> some View {
+        let startedAt = coordinator.currentSession?.startedAt ?? Date()
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                coordinator.isChaptersExpanded.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: coordinator.isChaptersExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .frame(width: 10)
+
+                    Image(systemName: "list.bullet.rectangle.portrait")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.cyan)
+
+                    Text("章节速览（\(chapters.count)）")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+
+                    if coordinator.currentSession?.offlineRefinedAt != nil {
+                        Text("离线精转")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.mint)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.mint.opacity(0.16), in: Capsule())
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text(coordinator.isChaptersExpanded ? "收起" : "展开跳转")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if coordinator.isChaptersExpanded {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(chapters) { chapter in
+                            let clock = MeetingCoding.formatClockTime(
+                                startedAt: startedAt,
+                                offsetSec: Double(chapter.startMs) / 1000.0
+                            )
+                            Button {
+                                coordinator.jumpToChapter(chapter)
+                            } label: {
+                                HStack(alignment: .top, spacing: 7) {
+                                    Text(clock)
+                                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.cyan)
+                                        .padding(.top, 1)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(chapter.headline.isEmpty ? "未命名章节" : chapter.headline)
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(.white.opacity(0.92))
+                                            .lineLimit(1)
+
+                                        if !chapter.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                            && chapter.summary != chapter.headline {
+                                            Text(chapter.summary)
+                                                .font(.system(size: 9.5))
+                                                .foregroundStyle(.white.opacity(0.6))
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4.5)
+                                .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 7)
+                }
+                .frame(maxHeight: 144)
+            }
+        }
+        .background(Color.indigo.opacity(0.11))
+    }
+
+    private func tingwuStatusNoticeStrip(_ notice: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "waveform.path.ecg")
+                .font(.system(size: 10))
+                .foregroundStyle(.orange)
+            Text(notice)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.white.opacity(0.85))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            Button {
+                coordinator.tingwuStatusNotice = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Color.orange.opacity(0.12))
+    }
+}
+
+internal enum SpeakerVisualStyle {
+    static func swiftUIColor(track: SpeakerTrack, speakerLabel: String?) -> Color {
+        guard let index = speakerPaletteIndex(speakerLabel: speakerLabel) else {
+            return track == .me ? .green : .blue
+        }
+        let palette: [Color] = [
+            .blue,
+            .cyan,
+            .indigo,
+            .purple,
+            .teal,
+            .mint,
+            .pink,
+            .orange
+        ]
+        return palette[index % palette.count]
+    }
+
+    static func nsColor(track: SpeakerTrack, speakerLabel: String?) -> NSColor {
+        guard let index = speakerPaletteIndex(speakerLabel: speakerLabel) else {
+            return track == .me
+                ? NSColor.systemGreen.withAlphaComponent(0.95)
+                : NSColor.systemBlue.withAlphaComponent(0.95)
+        }
+        let palette: [NSColor] = [
+            NSColor.systemBlue.withAlphaComponent(0.95),
+            NSColor.systemCyan.withAlphaComponent(0.95),
+            NSColor.systemIndigo.withAlphaComponent(0.95),
+            NSColor.systemPurple.withAlphaComponent(0.95),
+            NSColor.systemTeal.withAlphaComponent(0.95),
+            NSColor.systemMint.withAlphaComponent(0.95),
+            NSColor.systemPink.withAlphaComponent(0.95),
+            NSColor.systemOrange.withAlphaComponent(0.95)
+        ]
+        return palette[index % palette.count]
+    }
+
+    private static func speakerPaletteIndex(speakerLabel: String?) -> Int? {
+        guard let raw = speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if raw == "我" {
+            return nil
+        }
+        let digits = raw.reversed().prefix(while: { $0.isASCII && $0.isNumber }).reversed()
+        if !digits.isEmpty, let num = Int(String(digits)), num >= 1 {
+            return num - 1
+        }
+        var hash: UInt32 = 2_166_136_261
+        for byte in raw.utf8 {
+            hash ^= UInt32(byte)
+            hash = hash &* 16_777_619
+        }
+        return Int(hash % 8)
+    }
+}

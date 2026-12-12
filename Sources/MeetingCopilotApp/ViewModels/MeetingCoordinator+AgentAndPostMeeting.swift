@@ -1,0 +1,964 @@
+import AppKit
+import Foundation
+import MeetingCopilotCore
+
+extension MeetingCoordinator {
+    public var expiredAudioTotalBytes: Int64 {
+        expiredAudioCandidates.reduce(0) { $0 + $1.totalBytes }
+    }
+
+    public var formattedExpiredAudioSize: String {
+        ByteCountFormatter.string(fromByteCount: expiredAudioTotalBytes, countStyle: .file)
+    }
+
+    public var canGeneratePostMeetingSummary: Bool {
+        !isSessionActive && currentSession != nil && (!visibleSegments.isEmpty || !bookmarks.isEmpty)
+    }
+
+    // MARK: - Local Agent Handoff (Allowed Even When `aiEgressDisabled == true`)
+
+    public func refreshHerdrAgents(forceProbe: Bool = false) async {
+        isRefreshingHerdr = true
+        defer { isRefreshingHerdr = false }
+        let available = await handoffDispatcher.isHerdrAvailable(forceRefresh: forceProbe)
+        herdrAvailable = available
+        if available {
+            activeHerdrAgents = await handoffDispatcher.listActiveHerdrAgents()
+        } else {
+            activeHerdrAgents = []
+        }
+    }
+
+    public func dispatchSelectionToAgy(customQuestion: String? = nil) async {
+        guard let loaded = buildCurrentLoadedSession() else {
+            showToast("请先开始或加载一场会议")
+            return
+        }
+        isDispatchingHandoff = true
+        defer { isDispatchingHandoff = false }
+
+        let question = effectiveFollowUp(customQuestion)
+        let pack = SelectionContextPacker.packForAgent(
+            session: loaded,
+            selection: currentSelection,
+            action: .handoffAgy,
+            targetLabel: "agy",
+            userQuestion: question,
+            contextPack: loadedContextPack
+        )
+        do {
+            let res = try await handoffDispatcher.dispatchToAgy(
+                sessionId: loaded.metadata.sessionId,
+                markdown: pack.markdown,
+                boundDirs: activeBoundDirs
+            )
+            followUpDraft = ""
+            showToast(res.userMessage)
+        } catch {
+            showToast("丢给 agy 失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func dispatchSelectionToNewTerminalAgent(
+        kind: TerminalAgentKind? = nil,
+        customQuestion: String? = nil
+    ) async {
+        guard let loaded = buildCurrentLoadedSession() else {
+            showToast("请先开始或加载一场会议")
+            return
+        }
+        isDispatchingHandoff = true
+        defer { isDispatchingHandoff = false }
+
+        let targetKind = kind ?? config.defaultTerminalAgent
+        let question = effectiveFollowUp(customQuestion)
+        let pack = SelectionContextPacker.packForAgent(
+            session: loaded,
+            selection: currentSelection,
+            action: .handoffTerminalAgent,
+            targetLabel: targetKind.displayName,
+            userQuestion: question,
+            contextPack: loadedContextPack
+        )
+        do {
+            let res = try await handoffDispatcher.dispatchToNewTerminalAgent(
+                sessionId: loaded.metadata.sessionId,
+                kind: targetKind,
+                markdown: pack.markdown,
+                boundDirs: activeBoundDirs
+            )
+            followUpDraft = ""
+            showToast(res.userMessage)
+        } catch {
+            showToast("丢给 \(targetKind.displayName) 失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func dispatchSelectionToExistingHerdrAgent(
+        _ agent: HerdrActiveAgent,
+        customQuestion: String? = nil
+    ) async {
+        guard let loaded = buildCurrentLoadedSession() else {
+            showToast("请先开始或加载一场会议")
+            return
+        }
+        isDispatchingHandoff = true
+        defer { isDispatchingHandoff = false }
+
+        let question = effectiveFollowUp(customQuestion)
+        let pack = SelectionContextPacker.packForAgent(
+            session: loaded,
+            selection: currentSelection,
+            action: .handoffTerminalAgent,
+            targetLabel: agent.displayLabel,
+            userQuestion: question,
+            contextPack: loadedContextPack
+        )
+        do {
+            let res = try await handoffDispatcher.dispatchToExistingHerdrAgent(
+                sessionId: loaded.metadata.sessionId,
+                target: agent.targetIdentifier,
+                markdown: pack.markdown
+            )
+            followUpDraft = ""
+            showToast(res.userMessage)
+        } catch {
+            showToast("投递到 Herdr 窗格失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func copySelectionWithContext(customQuestion: String? = nil) async {
+        guard let loaded = buildCurrentLoadedSession() else {
+            showToast("当前没有可复制的会话")
+            return
+        }
+        let question = effectiveFollowUp(customQuestion)
+        let pack = SelectionContextPacker.packForAgent(
+            session: loaded,
+            selection: currentSelection,
+            action: .copyWithContext,
+            targetLabel: "clipboard",
+            userQuestion: question,
+            contextPack: loadedContextPack
+        )
+        do {
+            let res = try await handoffDispatcher.copyWithContext(
+                sessionId: loaded.metadata.sessionId,
+                markdown: pack.markdown
+            )
+            followUpDraft = ""
+            showToast(res.userMessage)
+        } catch {
+            writeToPasteboard(pack.markdown)
+            showToast("已复制带上下文的交接内容到剪贴板")
+        }
+    }
+
+    func effectiveFollowUp(_ customQuestion: String?) -> String? {
+        let raw = customQuestion ?? followUpDraft
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    // MARK: - Post-Meeting Summary & Obsidian Archive (v1.3)
+
+    public func generatePostMeetingSummaryAndArchive() async {
+        guard !isGeneratingSummary else { return }
+        guard let initialLoaded = buildCurrentLoadedSession() else {
+            showToast("没有可总结的会议会话")
+            return
+        }
+        if aiEgressDisabled {
+            showToast("本场已关闭 AI 外发，无法生成远端终稿纪要（仍可本地导出纯逐字稿至 Obsidian）")
+            return
+        }
+        guard let (backend, provider) = resolveSummaryBackendAndProvider() else {
+            showToast("请先连接并登录 Chrome 伴侣插件、配置轻量 OpenAI 兼容 API，或启用本地 CLI 引擎")
+            return
+        }
+
+        let targetSessionId = initialLoaded.metadata.sessionId
+        activeSummaryGeneration &+= 1
+        let summaryGen = activeSummaryGeneration
+        isGeneratingSummary = true
+
+        let summaryCardId = "summary_\(UUID().uuidString.prefix(8))"
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeSummaryGeneration == summaryGen {
+                    self.isGeneratingSummary = false
+                    self.activeSummaryTask = nil
+                }
+            }
+            await self.runPostMeetingSummaryInCurrentTask(
+                summaryGen: summaryGen,
+                targetSessionId: targetSessionId,
+                summaryCardId: summaryCardId,
+                initialLoaded: initialLoaded,
+                provider: provider,
+                backend: backend
+            )
+        }
+        activeSummaryTask = task
+        await task.value
+    }
+
+    func runPostMeetingSummaryInCurrentTask(
+        summaryGen: Int,
+        targetSessionId: String,
+        summaryCardId: String,
+        initialLoaded: LoadedSession,
+        provider: CopilotProviderID,
+        backend: any CopilotBackend
+    ) async {
+        let isStillValid: () -> Bool = {
+            !Task.isCancelled
+                && !self.aiEgressDisabled
+                && self.activeSummaryGeneration == summaryGen
+                && self.currentSession?.sessionId == targetSessionId
+        }
+
+        let initialTitle = "终稿纪要 · \(initialLoaded.metadata.title)"
+
+        // Step A: Wait up to 30s for pending/transcribing tail chunks to finish before generating summary.
+        let waitDeadline = Date().addingTimeInterval(30.0)
+        while isStillValid() {
+            let pendingCount: Int
+            if let diskSession = try? await store.loadSession(sessionId: targetSessionId) {
+                pendingCount = diskSession.segments.filter {
+                    $0.status == .pending || $0.status == .transcribing
+                }.count
+            } else {
+                pendingCount = segments.filter {
+                    $0.status == .pending || $0.status == .transcribing
+                }.count
+            }
+            guard pendingCount > 0 else { break }
+            if Date() >= waitDeadline { break }
+
+            liveQACard = CopilotCard(
+                id: summaryCardId,
+                timestamp: Date(),
+                title: initialTitle,
+                mode: .summary,
+                providers: [provider],
+                responses: [
+                    provider: CopilotProviderResponse(
+                        provider: provider,
+                        text: "正在等待尾段转写完成（剩余 \(pendingCount) 段）…",
+                        isStreaming: true
+                    )
+                ]
+            )
+
+            do {
+                try await Task.sleep(nanoseconds: 400_000_000)
+            } catch {
+                if liveQACard?.id == summaryCardId {
+                    liveQACard = nil
+                }
+                return
+            }
+        }
+        guard isStillValid() else {
+            if liveQACard?.id == summaryCardId {
+                liveQACard = nil
+            }
+            return
+        }
+
+        // Step B: Reload fresh session from disk so late-arriving tail transcripts are included.
+        var freshSession: LoadedSession
+        if let reloaded = try? await store.loadSession(sessionId: targetSessionId) {
+            freshSession = reloaded
+            if currentSession?.sessionId == targetSessionId {
+                self.replaceTranscriptState(segments: reloaded.segments, bookmarks: reloaded.bookmarks)
+                self.currentSession = reloaded.metadata
+            }
+        } else {
+            freshSession = initialLoaded
+        }
+        guard isStillValid() else {
+            if liveQACard?.id == summaryCardId {
+                liveQACard = nil
+            }
+            return
+        }
+
+        // Step C: Warn user if any segments are still failed, pending, or transcribing.
+        let missingSegments = freshSession.segments.filter {
+            $0.status == .failed || $0.status == .pending || $0.status == .transcribing
+        }
+        if !missingSegments.isEmpty {
+            let formattedRanges = missingSegments.prefix(6).map { seg -> String in
+                let start = MeetingCoding.formatOffset(seg.startOffsetSec)
+                let end = MeetingCoding.formatOffset(max(seg.startOffsetSec, seg.endOffsetSec))
+                return "[\(start)]–[\(end)]"
+            }
+            var rangesSummary = formattedRanges.joined(separator: "、")
+            if missingSegments.count > 6 {
+                rangesSummary += " 等共 \(missingSegments.count) 段"
+            }
+
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "存在未完成的转写片段"
+            alert.informativeText = "仍有 \(missingSegments.count) 个音频片段未完成转写（\(rangesSummary)），现在生成终稿可能会缺失这部分内容。建议先重试失败片段，或继续生成。"
+            alert.addButton(withTitle: "继续生成终稿")
+            alert.addButton(withTitle: "取消去重传")
+            NSApp.activate(ignoringOtherApps: true)
+            let response = alert.runModal()
+            if response != .alertFirstButtonReturn {
+                if liveQACard?.id == summaryCardId {
+                    liveQACard = nil
+                }
+                return
+            }
+            guard isStillValid() else {
+                if liveQACard?.id == summaryCardId {
+                    liveQACard = nil
+                }
+                return
+            }
+            // Reload once more after modal confirmation so any tail chunks finalized while the dialog was open are included.
+            if let postAlertReload = try? await store.loadSession(sessionId: targetSessionId) {
+                freshSession = postAlertReload
+                if currentSession?.sessionId == targetSessionId {
+                    self.replaceTranscriptState(segments: postAlertReload.segments, bookmarks: postAlertReload.bookmarks)
+                    self.currentSession = postAlertReload.metadata
+                }
+            }
+        }
+
+        let summaryAnchor = resolveAnchor(for: nil)
+        let summaryTitle = "终稿纪要 · \(freshSession.metadata.title)"
+
+        let initialStatusText: String
+        switch provider {
+        case .openaiCompatible:
+            initialStatusText = "正在使用轻量 API 汇总完整逐字稿与高价值卡片（超长将自动分段合并）…"
+        case .localCLI:
+            initialStatusText = "正在通过本地 CLI（\(config.localCLIAgent.displayName)）汇总完整逐字稿与高价值卡片…"
+        default:
+            initialStatusText = "正在上传完整逐字稿与高价值卡片生成终稿纪要…"
+        }
+
+        let initialCard = CopilotCard(
+            id: summaryCardId,
+            timestamp: Date(),
+            title: summaryTitle,
+            mode: .summary,
+            providers: [provider],
+            responses: [
+                provider: CopilotProviderResponse(
+                    provider: provider,
+                    text: initialStatusText,
+                    isStreaming: true
+                )
+            ]
+        )
+        liveQACard = initialCard
+
+        let cardsForSummary = (try? await cardStore.loadCards(
+            sessionId: targetSessionId,
+            includeDownvoted: false
+        )) ?? nonDownvotedInsightCards
+        guard isStillValid() else {
+            if liveQACard?.id == summaryCardId {
+                liveQACard = nil
+            }
+            return
+        }
+
+        let egressAllowedCheck: @Sendable () async -> Bool = { [weak self] in
+            await MainActor.run {
+                guard let self else { return false }
+                return !self.aiEgressDisabled
+                    && self.currentSession?.sessionId == targetSessionId
+                    && self.activeSummaryGeneration == summaryGen
+            }
+        }
+
+        var effectiveProvider = provider
+        let result: PostMeetingSummaryResult
+
+        do {
+            result = try await summarizer.generateAndArchive(
+                session: freshSession,
+                provider: provider,
+                backend: backend,
+                store: store,
+                obsidianVaultPath: config.obsidianVaultPath,
+                obsidianSubdirectory: config.obsidianSubdirectory,
+                cards: cardsForSummary,
+                glossary: config.domainGlossary,
+                isEgressAllowed: egressAllowedCheck,
+                onProgress: { [weak self] partialText in
+                    await MainActor.run {
+                        guard let self,
+                              self.activeSummaryGeneration == summaryGen,
+                              !self.aiEgressDisabled,
+                              self.currentSession?.sessionId == targetSessionId,
+                              var live = self.liveQACard,
+                              live.id == summaryCardId else { return }
+                        live.responses[provider] = CopilotProviderResponse(
+                            provider: provider,
+                            text: partialText,
+                            isStreaming: true
+                        )
+                        self.liveQACard = live
+                    }
+                }
+            )
+        } catch is CancellationError {
+            if liveQACard?.id == summaryCardId {
+                liveQACard = nil
+            }
+            return
+        } catch PostMeetingSummarizerError.egressDisabled {
+            if liveQACard?.id == summaryCardId {
+                liveQACard = nil
+            }
+            showToast("本场已关闭 AI 外发，已中止终稿生成")
+            return
+        } catch PostMeetingSummarizerError.archiveFailed(
+            let summaryMD,
+            let summaryFileURL,
+            let usedProvider,
+            let extURL,
+            let underlyingMessage
+        ) {
+            // NEVER fall back to a second remote provider when generation succeeded and only local/Obsidian archiving failed.
+            await handleSummaryArchiveFailure(
+                summaryMarkdown: summaryMD,
+                summaryFileURL: summaryFileURL,
+                usedProvider: usedProvider,
+                externalUrl: extURL,
+                underlyingMessage: underlyingMessage,
+                targetSessionId: targetSessionId,
+                summaryTitle: summaryTitle,
+                summaryAnchor: summaryAnchor,
+                summaryCardId: summaryCardId
+            )
+            return
+        } catch PostMeetingSummarizerError.emptyTranscript {
+            if currentSession?.sessionId == targetSessionId, var live = liveQACard, live.id == summaryCardId {
+                live.responses[provider] = CopilotProviderResponse(
+                    provider: provider,
+                    text: "",
+                    isStreaming: false,
+                    errorMessage: PostMeetingSummarizerError.emptyTranscript.localizedDescription
+                )
+                liveQACard = live
+            }
+            if currentSession?.sessionId == targetSessionId {
+                showToast("终稿纪要失败：\(PostMeetingSummarizerError.emptyTranscript.localizedDescription)")
+            }
+            return
+        } catch let primaryError {
+            guard !self.aiEgressDisabled,
+                  !Task.isCancelled,
+                  self.activeSummaryGeneration == summaryGen,
+                  self.currentSession?.sessionId == targetSessionId else {
+                if liveQACard?.id == summaryCardId {
+                    liveQACard = nil
+                }
+                return
+            }
+
+            let fallbackSummaryTarget: (any CopilotBackend, CopilotProviderID)? = {
+                guard provider.isWebBridgeProvider else { return nil }
+                if shouldPreferLocalCLI, let cli = activeLocalCLIBackend {
+                    return (cli, .localCLI)
+                }
+                if let openAI = openAIBackend {
+                    return (openAI, .openaiCompatible)
+                }
+                if let cli = activeLocalCLIBackend {
+                    return (cli, .localCLI)
+                }
+                return nil
+            }()
+
+            if let (fallbackBackend, fallbackProvider) = fallbackSummaryTarget {
+                let fallbackStatusText: String
+                if fallbackProvider == .localCLI {
+                    showToast("网页终稿纪要失败（\(primaryError.localizedDescription)），已自动回落本地 CLI（\(config.localCLIAgent.displayName)）")
+                    fallbackStatusText = "网页终稿纪要失败，已自动回落本地 CLI（\(config.localCLIAgent.displayName)）汇总…"
+                } else {
+                    showToast("网页终稿纪要失败（\(primaryError.localizedDescription)），已自动回落轻量 API 分段汇总")
+                    fallbackStatusText = "网页终稿纪要失败，已自动回落轻量 API 分段汇总…"
+                }
+                effectiveProvider = fallbackProvider
+                if currentSession?.sessionId == targetSessionId, liveQACard?.id == summaryCardId {
+                    liveQACard = CopilotCard(
+                        id: summaryCardId,
+                        timestamp: Date(),
+                        title: summaryTitle,
+                        mode: .summary,
+                        providers: [fallbackProvider],
+                        responses: [
+                            fallbackProvider: CopilotProviderResponse(
+                                provider: fallbackProvider,
+                                text: fallbackStatusText,
+                                isStreaming: true
+                            )
+                        ]
+                    )
+                }
+
+                do {
+                    result = try await summarizer.generateAndArchive(
+                        session: freshSession,
+                        provider: fallbackProvider,
+                        backend: fallbackBackend,
+                        store: store,
+                        obsidianVaultPath: config.obsidianVaultPath,
+                        obsidianSubdirectory: config.obsidianSubdirectory,
+                        cards: cardsForSummary,
+                        glossary: config.domainGlossary,
+                        isEgressAllowed: egressAllowedCheck,
+                        onProgress: { [weak self] partialText in
+                            await MainActor.run {
+                                guard let self,
+                                      self.activeSummaryGeneration == summaryGen,
+                                      !self.aiEgressDisabled,
+                                      self.currentSession?.sessionId == targetSessionId,
+                                      self.liveQACard?.id == summaryCardId else { return }
+                                self.liveQACard = CopilotCard(
+                                    id: summaryCardId,
+                                    timestamp: Date(),
+                                    title: summaryTitle,
+                                    mode: .summary,
+                                    providers: [fallbackProvider],
+                                    responses: [
+                                        fallbackProvider: CopilotProviderResponse(
+                                            provider: fallbackProvider,
+                                            text: partialText,
+                                            isStreaming: true
+                                        )
+                                    ]
+                                )
+                            }
+                        }
+                    )
+                } catch is CancellationError {
+                    if liveQACard?.id == summaryCardId {
+                        liveQACard = nil
+                    }
+                    return
+                } catch PostMeetingSummarizerError.egressDisabled {
+                    if liveQACard?.id == summaryCardId {
+                        liveQACard = nil
+                    }
+                    showToast("本场已关闭 AI 外发，已中止终稿生成")
+                    return
+                } catch PostMeetingSummarizerError.archiveFailed(
+                    let summaryMD,
+                    let summaryFileURL,
+                    let usedProvider,
+                    let extURL,
+                    let underlyingMessage
+                ) {
+                    await handleSummaryArchiveFailure(
+                        summaryMarkdown: summaryMD,
+                        summaryFileURL: summaryFileURL,
+                        usedProvider: usedProvider,
+                        externalUrl: extURL,
+                        underlyingMessage: underlyingMessage,
+                        targetSessionId: targetSessionId,
+                        summaryTitle: summaryTitle,
+                        summaryAnchor: summaryAnchor,
+                        summaryCardId: summaryCardId
+                    )
+                    return
+                } catch let fallbackError {
+                    if currentSession?.sessionId == targetSessionId,
+                       activeSummaryGeneration == summaryGen,
+                       liveQACard?.id == summaryCardId {
+                        liveQACard = CopilotCard(
+                            id: summaryCardId,
+                            timestamp: Date(),
+                            title: summaryTitle,
+                            mode: .summary,
+                            providers: [fallbackProvider],
+                            responses: [
+                                fallbackProvider: CopilotProviderResponse(
+                                    provider: fallbackProvider,
+                                    text: "",
+                                    isStreaming: false,
+                                    errorMessage: fallbackError.localizedDescription
+                                )
+                            ]
+                        )
+                    }
+                    await refreshSessionUsageSummary()
+                    if currentSession?.sessionId == targetSessionId && activeSummaryGeneration == summaryGen {
+                        showToast("终稿纪要失败：\(fallbackError.localizedDescription)")
+                    }
+                    return
+                }
+            } else {
+                if currentSession?.sessionId == targetSessionId, var live = liveQACard, live.id == summaryCardId {
+                    live.responses[provider] = CopilotProviderResponse(
+                        provider: provider,
+                        text: "",
+                        isStreaming: false,
+                        errorMessage: primaryError.localizedDescription
+                    )
+                    liveQACard = live
+                }
+                await refreshSessionUsageSummary()
+                if currentSession?.sessionId == targetSessionId {
+                    showToast("终稿纪要失败：\(primaryError.localizedDescription)")
+                }
+                return
+            }
+        }
+
+        let sourceTag = summarySourceTag(for: effectiveProvider)
+        let summaryInsight = InsightCard(
+            kind: .qa,
+            title: summaryTitle,
+            body: result.summaryMarkdown,
+            term: nil,
+            anchor: summaryAnchor,
+            source: sourceTag,
+            externalUrl: result.externalUrl
+        )
+        await persistAndAppendInsightCard(summaryInsight, sessionId: targetSessionId)
+
+        if currentSession?.sessionId == targetSessionId {
+            lastSummaryResult = result
+            lastSummarySessionId = targetSessionId
+            if liveQACard?.id == summaryCardId {
+                liveQACard = nil
+            }
+        }
+
+        await refreshSessionUsageSummary()
+        await refreshExpiredAudioCandidates()
+
+        if currentSession?.sessionId == targetSessionId {
+            if let obsURL = result.obsidianExportURL {
+                showToast("✅ 已生成 summary.md 并归档 Obsidian：\(obsURL.lastPathComponent)")
+            } else {
+                showToast("✅ 已生成 summary.md（未配置 Obsidian Vault 路径）")
+            }
+        }
+    }
+
+    func handleSummaryArchiveFailure(
+        summaryMarkdown: String,
+        summaryFileURL: URL?,
+        usedProvider: CopilotProviderID,
+        externalUrl: String?,
+        underlyingMessage: String,
+        targetSessionId: String,
+        summaryTitle: String,
+        summaryAnchor: InsightCard.Anchor,
+        summaryCardId: String
+    ) async {
+        let resolvedSummaryURL: URL
+        if let summaryFileURL {
+            resolvedSummaryURL = summaryFileURL
+        } else {
+            resolvedSummaryURL = await store.sessionDirectory(for: targetSessionId)
+                .appendingPathComponent("summary.md")
+        }
+        let preservedResult = PostMeetingSummaryResult(
+            summaryMarkdown: summaryMarkdown,
+            summaryFileURL: resolvedSummaryURL,
+            obsidianExportURL: nil,
+            provider: usedProvider,
+            externalUrl: externalUrl
+        )
+
+        let sourceTag = summarySourceTag(for: usedProvider)
+        let summaryInsight = InsightCard(
+            kind: .qa,
+            title: summaryTitle,
+            body: summaryMarkdown,
+            term: nil,
+            anchor: summaryAnchor,
+            source: sourceTag,
+            externalUrl: externalUrl
+        )
+        await persistAndAppendInsightCard(summaryInsight, sessionId: targetSessionId)
+
+        if currentSession?.sessionId == targetSessionId {
+            lastSummaryResult = preservedResult
+            lastSummarySessionId = targetSessionId
+            if liveQACard?.id == summaryCardId {
+                liveQACard = nil
+            }
+        }
+
+        await refreshSessionUsageSummary()
+        await refreshExpiredAudioCandidates()
+
+        if currentSession?.sessionId == targetSessionId {
+            showToast("终稿已生成并保留在右侧栏，但本地/Obsidian 归档失败（\(underlyingMessage)），请检查目录后点击「导出 Obsidian」重试")
+        }
+    }
+
+    // MARK: - 30-Day Audio Retention & Independent Cloud Archive
+
+    public func refreshExpiredAudioCandidates(retentionDaysOverride: Int? = nil) async {
+        let effectiveDays = retentionDaysOverride ?? config.audioRetentionDays
+        if let found = try? await audioRetentionManager.scanExpiredAudio(retentionDays: effectiveDays) {
+            expiredAudioCandidates = found
+            if found.isEmpty {
+                expiredAudioBannerDismissed = false
+            }
+        }
+    }
+
+    func confirmAudioRetentionAction(
+        title: String,
+        confirmButtonTitle: String,
+        actionDescription: String,
+        retentionDays: Int,
+        candidates: [ExpiredAudioCandidate]
+    ) -> Bool {
+        let totalBytes = candidates.reduce(Int64(0)) { $0 + $1.totalBytes }
+        let totalMB = String(format: "%.2f MB", Double(totalBytes) / 1_048_576.0)
+        let formattedSize = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+        let listedTitles = candidates.prefix(6).map { "• \($0.title)" }
+        var titlesBlock = listedTitles.joined(separator: "\n")
+        if candidates.count > 6 {
+            titlesBlock += "\n…等共 \(candidates.count) 场"
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = """
+        当前保留期：\(retentionDays) 天
+        涉及会话：\(candidates.count) 场（预计可释放 \(formattedSize) / \(totalMB)）
+        \(actionDescription)
+
+        \(titlesBlock)
+        """
+        alert.addButton(withTitle: confirmButtonTitle)
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    public func cleanExpiredLocalAudio(sessionIds: [String]? = nil, retentionDaysOverride: Int? = nil) async {
+        guard !isManagingAudioRetention else { return }
+        isManagingAudioRetention = true
+        defer { isManagingAudioRetention = false }
+
+        let retentionDays = retentionDaysOverride ?? config.audioRetentionDays
+        let freshCandidates: [ExpiredAudioCandidate]
+        do {
+            freshCandidates = try await audioRetentionManager.scanExpiredAudio(retentionDays: retentionDays)
+        } catch {
+            showToast("扫描到期音频失败：\(error.localizedDescription)")
+            return
+        }
+        expiredAudioCandidates = freshCandidates
+        if freshCandidates.isEmpty {
+            expiredAudioBannerDismissed = false
+        }
+
+        let targetCandidates: [ExpiredAudioCandidate]
+        if let requestedIds = sessionIds, !requestedIds.isEmpty {
+            let requestedSet = Set(requestedIds)
+            targetCandidates = freshCandidates.filter { requestedSet.contains($0.sessionId) }
+        } else {
+            targetCandidates = freshCandidates
+        }
+
+        guard !targetCandidates.isEmpty else {
+            showToast("按当前保留期（\(retentionDays) 天）重新检查，暂无到期可清理/归档的音频")
+            return
+        }
+
+        let confirmed = confirmAudioRetentionAction(
+            title: "确认清理 \(targetCandidates.count) 场到期音频？",
+            confirmButtonTitle: "确认清理音频",
+            actionDescription: "仅删除本机 chunks/ 音频切片，完整保留逐字稿、微书签、洞察卡片与终稿纪要。",
+            retentionDays: retentionDays,
+            candidates: targetCandidates
+        )
+        guard confirmed else { return }
+
+        let targetIds = targetCandidates.map(\.sessionId)
+        do {
+            let freed = try await audioRetentionManager.cleanLocalAudioKeepText(
+                sessionIds: targetIds,
+                minRetentionDays: retentionDays
+            )
+            await refreshExpiredAudioCandidates(retentionDaysOverride: retentionDaysOverride)
+            let formatted = ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)
+            showToast("已清理 \(targetIds.count) 场音频（释放 \(formatted)，逐字稿与纪要完整保留）")
+        } catch {
+            await refreshExpiredAudioCandidates(retentionDaysOverride: retentionDaysOverride)
+            showToast("清理失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func archiveExpiredAudioToCloud(
+        sessionIds: [String]? = nil,
+        retentionDaysOverride: Int? = nil,
+        archivePathOverride: String? = nil
+    ) async {
+        guard !isManagingAudioRetention else { return }
+        let rawArchive = (archivePathOverride ?? config.cloudAudioArchivePath)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawArchive.isEmpty else {
+            showToast("请先配置独立的音频云归档目录（严禁指向 Obsidian Vault）")
+            return
+        }
+
+        isManagingAudioRetention = true
+        defer { isManagingAudioRetention = false }
+
+        let retentionDays = retentionDaysOverride ?? config.audioRetentionDays
+        let freshCandidates: [ExpiredAudioCandidate]
+        do {
+            freshCandidates = try await audioRetentionManager.scanExpiredAudio(retentionDays: retentionDays)
+        } catch {
+            showToast("扫描到期音频失败：\(error.localizedDescription)")
+            return
+        }
+        expiredAudioCandidates = freshCandidates
+        if freshCandidates.isEmpty {
+            expiredAudioBannerDismissed = false
+        }
+
+        let targetCandidates: [ExpiredAudioCandidate]
+        if let requestedIds = sessionIds, !requestedIds.isEmpty {
+            let requestedSet = Set(requestedIds)
+            targetCandidates = freshCandidates.filter { requestedSet.contains($0.sessionId) }
+        } else {
+            targetCandidates = freshCandidates
+        }
+
+        guard !targetCandidates.isEmpty else {
+            showToast("按当前保留期（\(retentionDays) 天）重新检查，暂无到期可清理/归档的音频")
+            return
+        }
+
+        let expandedArchive = (rawArchive as NSString).expandingTildeInPath
+        let archiveURL = URL(fileURLWithPath: expandedArchive, isDirectory: true)
+
+        let confirmed = confirmAudioRetentionAction(
+            title: "确认归档并释放 \(targetCandidates.count) 场到期音频？",
+            confirmButtonTitle: "确认归档并释放",
+            actionDescription: "目标目录：\(archiveURL.path)\n逐文件拷贝并完成字节数校验后，才会释放本机音频切片（文本始终保留）。",
+            retentionDays: retentionDays,
+            candidates: targetCandidates
+        )
+        guard confirmed else { return }
+
+        let targetIds = targetCandidates.map(\.sessionId)
+        var totalBytes: Int64 = 0
+        var archivedCount = 0
+        do {
+            for sessionId in targetIds {
+                let res = try await audioRetentionManager.archiveAudioToCloudAndReleaseLocal(
+                    sessionId: sessionId,
+                    cloudArchiveDirectory: archiveURL,
+                    obsidianVaultPath: config.obsidianVaultPath,
+                    minRetentionDays: retentionDays
+                )
+                totalBytes += res.copiedBytes
+                archivedCount += 1
+            }
+            await refreshExpiredAudioCandidates(retentionDaysOverride: retentionDaysOverride)
+            let formatted = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+            showToast("已云归档并释放 \(archivedCount) 场本机音频（\(formatted)）")
+        } catch {
+            await refreshExpiredAudioCandidates(retentionDaysOverride: retentionDaysOverride)
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public func exportCurrentSessionToObsidian() async {
+        guard let loaded = buildCurrentLoadedSession() else {
+            showToast("没有可导出的会议会话")
+            return
+        }
+        let sessionId = loaded.metadata.sessionId
+        let vaultPath = config.obsidianVaultPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !vaultPath.isEmpty else {
+            showToast("请先在设置页配置 Obsidian Vault 路径")
+            return
+        }
+        var targetDir = URL(fileURLWithPath: (vaultPath as NSString).expandingTildeInPath, isDirectory: true)
+        let sub = config.obsidianSubdirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sub.isEmpty {
+            targetDir = targetDir.appendingPathComponent(sub, isDirectory: true)
+        }
+        do {
+            let sessionToExport = (try? await store.loadSession(sessionId: sessionId)) ?? loaded
+            var summaryToExport = try? await store.loadSummary(sessionId: sessionId)
+            var savedSummaryURL: URL?
+
+            if summaryToExport == nil,
+               let preserved = lastSummaryResult,
+               lastSummarySessionId == sessionId,
+               !preserved.summaryMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                summaryToExport = preserved.summaryMarkdown
+                savedSummaryURL = try? await store.saveSummary(preserved.summaryMarkdown, sessionId: sessionId)
+            }
+
+            let outputURL = try exporter.export(
+                session: sessionToExport,
+                summary: summaryToExport,
+                toDirectory: targetDir,
+                overwriteExisting: false
+            )
+            if let preserved = lastSummaryResult, lastSummarySessionId == sessionId {
+                lastSummaryResult = PostMeetingSummaryResult(
+                    summaryMarkdown: preserved.summaryMarkdown,
+                    summaryFileURL: savedSummaryURL ?? preserved.summaryFileURL,
+                    obsidianExportURL: outputURL,
+                    provider: preserved.provider,
+                    externalUrl: preserved.externalUrl
+                )
+            }
+            showToast("已导出至 Obsidian：\(outputURL.lastPathComponent)")
+        } catch {
+            showToast("Obsidian 导出失败：\(error.localizedDescription)")
+        }
+    }
+
+    func summarySourceTag(for provider: CopilotProviderID) -> String {
+        switch provider {
+        case .openaiCompatible:
+            return "openai-compatible:\(config.openAICompatModel)"
+        case .localCLI:
+            return localCLISourceTag
+        default:
+            return provider.rawValue
+        }
+    }
+
+    func resolveSummaryBackendAndProvider() -> (any CopilotBackend, CopilotProviderID)? {
+        if bridgeStatus.isConnected, let bridge = bridgeServer {
+            if let primary = primaryLoggedInWebProvider {
+                return (bridge, primary)
+            }
+            if let anyLoggedIn = bridgeStatus.loggedInProviders.first {
+                return (bridge, anyLoggedIn)
+            }
+        }
+        if shouldPreferLocalCLI, let cli = activeLocalCLIBackend {
+            return (cli, .localCLI)
+        }
+        if let openAI = openAIBackend {
+            return (openAI, .openaiCompatible)
+        }
+        if let cli = activeLocalCLIBackend {
+            return (cli, .localCLI)
+        }
+        return nil
+    }
+
+}

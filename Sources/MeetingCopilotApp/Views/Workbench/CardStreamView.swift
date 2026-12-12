@@ -1,0 +1,953 @@
+import SwiftUI
+import MeetingCopilotCore
+
+/// Right column of the split-pane Workbench:
+/// - Filter tabs: `全部` / `概念` / `注意` / `扩展` / `问答`
+/// - Compact controls row: Web Bridge status + selectable web provider chips, quick presets, Reset Thread, Obsidian Export, Post-Meeting Summary
+/// - Live streaming QA card (multi-model tabs + Cancel / Retry)
+/// - Persisted `InsightCard` stream with click-to-jump-back, `↗ 去网页续聊`, `👎 没用`, `不再解释`
+/// - Footer status line with `SidebarEngineStatus` + cumulative session token telemetry
+public struct CardStreamView: View {
+    @Bindable var coordinator: MeetingCoordinator
+    let onOpenSettings: () -> Void
+
+    public init(coordinator: MeetingCoordinator, onOpenSettings: @escaping () -> Void) {
+        self.coordinator = coordinator
+        self.onOpenSettings = onOpenSettings
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            filterTabBar
+            Divider().overlay(Color.white.opacity(0.08))
+
+            compactControlsRow
+            Divider().overlay(Color.white.opacity(0.08))
+
+            if coordinator.canGeneratePostMeetingSummary || coordinator.canRefineOffline {
+                postMeetingSummaryBar
+                Divider().overlay(Color.white.opacity(0.08))
+            }
+
+            cardListScrollView
+
+            Divider().overlay(Color.white.opacity(0.1))
+            footerStatusBar
+        }
+        .background(Color.white.opacity(0.015))
+    }
+
+    // MARK: - Filter Tabs
+
+    private var filterTabBar: some View {
+        HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    filterChip(label: "全部", kind: nil, tint: .white)
+                    filterChip(label: InsightCard.Kind.concept.displayName, kind: .concept, tint: .blue)
+                    filterChip(label: InsightCard.Kind.caution.displayName, kind: .caution, tint: .orange)
+                    filterChip(label: InsightCard.Kind.extension.displayName, kind: .extension, tint: .purple)
+                    filterChip(label: InsightCard.Kind.qa.displayName, kind: .qa, tint: .teal)
+                }
+                .padding(.vertical, 7)
+            }
+
+            Button {
+                coordinator.toggleSlowLaneEnabled()
+            } label: {
+                HStack(spacing: 3) {
+                    Circle()
+                        .fill(coordinator.isSlowLaneEnabled ? Color.orange : Color.white.opacity(0.35))
+                        .frame(width: 5, height: 5)
+                    Text("注意雷达")
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+                .foregroundStyle(coordinator.isSlowLaneEnabled ? .orange : .white.opacity(0.55))
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 3)
+                .background(
+                    coordinator.isSlowLaneEnabled ? Color.orange.opacity(0.18) : Color.white.opacity(0.05),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            coordinator.isSlowLaneEnabled ? Color.orange.opacity(0.6) : Color.white.opacity(0.1),
+                            lineWidth: 0.7
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help(coordinator.isSlowLaneEnabled
+                  ? "慢通道（注意/主动参谋）本场已开启（点击关闭）"
+                  : "慢通道（注意/主动参谋）本场已关闭（点击一键开启，支持面试/线下场景临时启用）")
+        }
+        .padding(.horizontal, 10)
+    }
+
+    private func filterChip(label: String, kind: InsightCard.Kind?, tint: Color) -> some View {
+        let isActive = coordinator.cardFilterKind == kind
+        let count = coordinator.cardCount(for: kind)
+        return Button {
+            coordinator.cardFilterKind = kind
+        } label: {
+            HStack(spacing: 4) {
+                if let kind {
+                    Circle()
+                        .fill(kindColor(kind))
+                        .frame(width: 5.5, height: 5.5)
+                }
+                Text(label)
+                    .font(.system(size: 10.5, weight: isActive ? .semibold : .medium))
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(isActive ? .white : .white.opacity(0.6))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 0.5)
+                        .background(Color.white.opacity(isActive ? 0.18 : 0.08), in: Capsule())
+                }
+            }
+            .foregroundStyle(isActive ? .white : .white.opacity(0.68))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(
+                isActive ? tint.opacity(kind == nil ? 0.18 : 0.28) : Color.white.opacity(0.04),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(isActive ? tint.opacity(0.65) : Color.white.opacity(0.08), lineWidth: 0.7)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Compact Controls Row
+
+    private var compactControlsRow: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                // Bridge / Engine status pill
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(statusPillDotColor)
+                        .frame(width: 6, height: 6)
+                    Text(statusPillLabel)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(statusPillTextColor)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(Color.white.opacity(0.06), in: Capsule())
+                .help(statusPillHelpText)
+
+                // Quick Meeting Presets Menu (3m recap / action items / better solution / copy delta)
+                Menu {
+                    Button("找更优解") { Task { await coordinator.triggerPreset(.betterSolution) } }
+                    Button("找坑追问") { Task { await coordinator.triggerPreset(.findRisks) } }
+                    Button("3分钟速览") { Task { await coordinator.triggerPreset(.threeMinRecap) } }
+                    Button("提炼待办") { Task { await coordinator.triggerPreset(.actionItems) } }
+                    Button("回答要点") { Task { await coordinator.triggerPreset(.answerPoints) } }
+                    Button("无状态滑窗 3m 快问") { Task { await coordinator.triggerRollingWindow(minutes: 3.0) } }
+                    Divider()
+                    Button("复制智能增量（+\(coordinator.pendingDeltaCount)句）") { coordinator.copyPreset(.copyDelta) }
+                    Button("复制开场背景（Bootstrap）") { coordinator.copyBootstrap() }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 9.5))
+                        Text("快捷问")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                Spacer(minLength: 4)
+
+                Button {
+                    Task { await coordinator.resetActiveThreads() }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 9))
+                        Text("重置线程")
+                            .font(.system(size: 9.5, weight: .medium))
+                    }
+                    .foregroundStyle(.white.opacity(0.75))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(Color.white.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("重置本场会议网页/本地 CLI 同线程游标与 API 多轮历史")
+
+                Button {
+                    Task { await coordinator.exportCurrentSessionToObsidian() }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 9))
+                        Text("导出 Obsidian")
+                            .font(.system(size: 9.5, weight: .medium))
+                    }
+                    .foregroundStyle(.cyan.opacity(0.92))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(Color.cyan.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(coordinator.currentSession == nil)
+                .help("原子导出纯 Markdown 笔记至 Obsidian Vault（绝不含音频）")
+            }
+
+            // Selectable Web Provider chips when Bridge is connected
+            if coordinator.bridgeStatus.isConnected {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(CopilotProviderID.webBridgeProviders) { provider in
+                            webProviderChip(provider)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+    }
+
+    private func webProviderChip(_ provider: CopilotProviderID) -> some View {
+        let selected = coordinator.isProviderSelected(provider)
+        let loggedIn = coordinator.bridgeStatus.isProviderLoggedIn(provider)
+        return Button {
+            coordinator.toggleProviderSelection(provider)
+        } label: {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(loggedIn ? Color.mint : Color.gray.opacity(0.55))
+                    .frame(width: 5, height: 5)
+                Text(provider.displayName)
+                    .font(.system(size: 9.5, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? .white : .white.opacity(0.58))
+            }
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 2.5)
+            .background(
+                selected ? Color.purple.opacity(0.28) : Color.white.opacity(0.04),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(selected ? Color.purple.opacity(0.75) : Color.white.opacity(0.09), lineWidth: 0.7)
+            )
+        }
+        .buttonStyle(.plain)
+        .help("\(provider.displayName)（\(loggedIn ? "已登录" : "未登录") · 点击勾选多模型并发）")
+    }
+
+    // MARK: - Post-Meeting Summary & Offline Refinement CTA
+
+    private var postMeetingSummaryBar: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                if coordinator.canGeneratePostMeetingSummary {
+                    Button {
+                        Task { await coordinator.generatePostMeetingSummaryAndArchive() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if coordinator.isGeneratingSummary {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .scaleEffect(0.72)
+                                Text("正在生成终稿纪要…")
+                            } else {
+                                Image(systemName: "doc.text.magnifyingglass")
+                                Text("终稿纪要（含卡片+归档）")
+                            }
+                        }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            (coordinator.aiEgressDisabled ? Color.gray.opacity(0.3) : Color.indigo.opacity(0.72)),
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(
+                                    coordinator.aiEgressDisabled ? Color.white.opacity(0.15) : Color.indigo.opacity(0.95),
+                                    lineWidth: 0.8
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(coordinator.isGeneratingSummary || coordinator.aiEgressDisabled)
+                    .help(coordinator.aiEgressDisabled ? "本场已关闭 AI 外发" : "汇总完整逐字稿、微书签与未被 👎 的高价值卡片生成终稿纪要")
+                }
+
+                if coordinator.canRefineOffline {
+                    Button {
+                        Task { await coordinator.refineCurrentSessionOffline() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if coordinator.isRefiningOffline {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .scaleEffect(0.72)
+                                Text("精转中…")
+                            } else {
+                                Image(systemName: "waveform.badge.magnifyingglass")
+                                Text("离线精转")
+                            }
+                        }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            (coordinator.aiEgressDisabled ? Color.gray.opacity(0.3) : Color.teal.opacity(0.68)),
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(
+                                    coordinator.aiEgressDisabled ? Color.white.opacity(0.15) : Color.teal.opacity(0.95),
+                                    lineWidth: 0.8
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .disabled(coordinator.isRefiningOffline || coordinator.aiEgressDisabled || coordinator.isSessionActive)
+                    .help(coordinator.aiEgressDisabled
+                          ? "本场已关闭 AI 外发，无法执行云端离线精转"
+                          : "合并本地音频切片并提交云端离线精转，回填多人声纹与自动章节速览")
+                }
+            }
+
+            if coordinator.isRefiningOffline, let progress = coordinator.offlineRefinementProgress, !progress.isEmpty {
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(progress)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.cyan.opacity(0.92))
+                        .lineLimit(2)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+    }
+
+    // MARK: - Card Stream
+
+    private var cardListScrollView: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                if let notice = coordinator.replayMissingAINotice, !coordinator.isSidebarChannelAvailable {
+                    replayMissingAINoticeBanner(notice)
+                }
+
+                if let live = coordinator.liveQACard {
+                    liveStreamingQACardView(live)
+                }
+
+                if coordinator.filteredInsightCards.isEmpty && coordinator.liveQACard == nil {
+                    emptyStateCard
+                } else {
+                    ForEach(coordinator.filteredInsightCards) { card in
+                        insightCardRow(card)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func replayMissingAINoticeBanner(_ notice: String) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.orange)
+                Text("本次回放未启用实时 AI 卡片")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    coordinator.replayMissingAINotice = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.plain)
+                .help("关闭此提示")
+            }
+
+            Text(notice)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.white.opacity(0.82))
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 6) {
+                Button {
+                    coordinator.selectedSettingsTab = .aiSidebar
+                    onOpenSettings()
+                } label: {
+                    Text("去配置轻量 API / 插件")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.orange.opacity(0.75), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Task { await coordinator.startQuickSampleReplay() }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 8))
+                        Text("改跑内建卡片演练")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(.purple.opacity(0.98))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.purple.opacity(0.22), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.purple.opacity(0.55), lineWidth: 0.7)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.52), lineWidth: 0.9)
+        )
+    }
+
+    private func liveStreamingQACardView(_ card: CopilotCard) -> some View {
+        let activeTab = coordinator.selectedTab(for: card)
+        let response = card.responses[activeTab]
+        let hasAnyStreaming = card.providers.contains { card.responses[$0]?.isStreaming == true }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(hasAnyStreaming ? "流式问答" : "问答状态")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.teal.opacity(0.78), in: Capsule())
+
+                Text(card.title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                Spacer()
+
+                if coordinator.isCopilotRequestInFlight {
+                    Button {
+                        coordinator.cancelLiveQARequest()
+                    } label: {
+                        Text("取消")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        coordinator.dismissLiveQACard()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if card.providers.count > 1 {
+                HStack(spacing: 4) {
+                    ForEach(card.providers) { p in
+                        let selected = p == activeTab
+                        let streaming = card.responses[p]?.isStreaming == true
+                        let hasErr = card.responses[p]?.errorMessage != nil
+                        Button {
+                            coordinator.selectTab(p, for: card)
+                        } label: {
+                            HStack(spacing: 3) {
+                                if streaming {
+                                    Circle().fill(Color.mint).frame(width: 4.5, height: 4.5)
+                                } else if hasErr {
+                                    Circle().fill(Color.orange).frame(width: 4.5, height: 4.5)
+                                }
+                                Text(p.displayName)
+                                    .font(.system(size: 9.5, weight: selected ? .bold : .medium))
+                            }
+                            .foregroundStyle(selected ? .white : .white.opacity(0.62))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(selected ? Color.white.opacity(0.18) : Color.white.opacity(0.05), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if let errorMsg = response?.errorMessage, !errorMsg.isEmpty {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                    Text(errorMsg)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let text = response?.text, !text.isEmpty {
+                renderedMarkdownText(text)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if response?.isStreaming == true {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.72)
+                    Text("\(activeTab.displayName) 正在流式生成…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.68))
+                }
+                .padding(.vertical, 4)
+            }
+
+            if !hasAnyStreaming && response?.errorMessage != nil {
+                HStack(spacing: 8) {
+                    if coordinator.lastQARetryContext != nil {
+                        Button("重试") {
+                            Task { await coordinator.retryLastFailedQA() }
+                        }
+                        .font(.system(size: 10, weight: .semibold))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
+                    Button("复制上下文") {
+                        Task { await coordinator.copySelectionWithContext() }
+                    }
+                    .font(.system(size: 10))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    Spacer()
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.teal.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.teal.opacity(0.5), lineWidth: 1)
+        )
+    }
+
+    private func insightCardRow(_ card: InsightCard) -> some View {
+        let badgeColor = kindColor(card.kind)
+        let isP0Caution = (card.kind == .caution && card.priority == .p0)
+        let startedAt = coordinator.currentSession?.startedAt ?? card.createdAt
+        let clock = MeetingCoding.formatClockTime(startedAt: startedAt, offsetSec: card.anchor.startOffsetSec)
+        let seqText = card.anchor.sequenceStart > 0
+            ? (card.anchor.sequenceStart == card.anchor.sequenceEnd
+               ? "#\(card.anchor.sequenceStart)"
+               : "#\(card.anchor.sequenceStart)–\(card.anchor.sequenceEnd)")
+            : ""
+
+        return VStack(alignment: .leading, spacing: 6) {
+            // Header row (clickable to jump back to anchor in Left Column)
+            HStack(spacing: 6) {
+                Text(card.kind.displayName)
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(badgeColor.opacity(0.85), in: Capsule())
+                    .fixedSize()
+
+                if card.kind == .caution, let priority = card.priority {
+                    priorityBadge(priority)
+                }
+
+                Text(card.title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.uturn.left")
+                        .font(.system(size: 8.5))
+                    Text("\(clock)\(seqText.isEmpty ? "" : " \(seqText)")")
+                        .font(.system(size: 9.5, design: .monospaced))
+                }
+                .foregroundStyle(.white.opacity(0.55))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(Color.white.opacity(0.06), in: Capsule())
+            }
+
+            // Body
+            renderedMarkdownText(card.body)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white.opacity(0.88))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+
+            // Footer actions
+            HStack(spacing: 8) {
+                Text(card.source)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 4)
+
+                if let extURL = card.externalUrl, !extURL.isEmpty {
+                    Button {
+                        coordinator.openExternalConversation(extURL)
+                    } label: {
+                        Text("↗ 去网页续聊")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.cyan)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    coordinator.copyInsightCard(card)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+                .buttonStyle(.plain)
+                .help("复制卡片内容")
+
+                if card.kind == .concept {
+                    Button {
+                        Task { await coordinator.markTermNeverExplain(card) }
+                    } label: {
+                        Text(card.feedback == .neverExplain ? "已忽略此词" : "不再解释")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(card.feedback == .neverExplain ? .mint : .white.opacity(0.68))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(card.feedback == .neverExplain)
+                    .help("加入全局已掌握术语表（known_terms.json），后续会议不再重复解释")
+                }
+
+                Button {
+                    Task { await coordinator.markCardDownvoted(card) }
+                } label: {
+                    Text("👎 没用")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+                .buttonStyle(.plain)
+                .help("标记没用并从侧边栏与纪要中隐藏")
+            }
+            .padding(.top, 2)
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(
+                    isP0Caution
+                        ? Color.red.opacity(0.68)
+                        : (card.kind == .caution ? Color.orange.opacity(0.45) : Color.white.opacity(0.1)),
+                    lineWidth: isP0Caution ? 1.0 : 0.8
+                )
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            coordinator.jumpToCardAnchor(card)
+        }
+    }
+
+    @ViewBuilder
+    private func priorityBadge(_ priority: InsightCard.Priority) -> some View {
+        switch priority {
+        case .p0:
+            Text(priority.displayName)
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 2)
+                .background(Color.red.opacity(0.88), in: Capsule())
+                .fixedSize()
+        case .p1:
+            Text(priority.displayName)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 2)
+                .background(Color.orange.opacity(0.24), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.orange.opacity(0.5), lineWidth: 0.6)
+                )
+                .fixedSize()
+        }
+    }
+
+    private var emptyStateCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.purple)
+                Text(emptyStateTitle)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+            }
+
+            Text(emptyStateSubtitle)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.white.opacity(0.6))
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !coordinator.isSidebarChannelAvailable && !coordinator.aiEgressDisabled {
+                HStack(spacing: 8) {
+                    Button("去设置配置 AI 引擎") {
+                        coordinator.selectedSettingsTab = .aiSidebar
+                        onOpenSettings()
+                    }
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    if !coordinator.isReplaySimulating && !coordinator.isSessionActive {
+                        Button {
+                            Task { await coordinator.startQuickSampleReplay() }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 8.5))
+                                Text("免配置跑内建演练")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.purple.opacity(0.96))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.purple.opacity(0.18), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color.purple.opacity(0.5), lineWidth: 0.7)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.7)
+        )
+    }
+
+    private var emptyStateTitle: String {
+        if coordinator.cardFilterKind != nil {
+            return "当前分类暂无卡片"
+        }
+        if coordinator.aiEgressDisabled {
+            return "本场已关闭 AI 外发"
+        }
+        if !coordinator.isSidebarChannelAvailable {
+            return "配置轻量 API 或本地 CLI 开启右侧实时知识流"
+        }
+        return "右侧实时 AI 侧边栏已就绪"
+    }
+
+    private var emptyStateSubtitle: String {
+        if coordinator.cardFilterKind != nil {
+            return "切换「全部」查看其他类型卡片，或在左栏选中任意原话直接提问。"
+        }
+        if coordinator.aiEgressDisabled {
+            return "侧边栏与远端 AI 问答均已静默暂停；左栏选句仍可直抛本地 agy / 终端 Agent 或复制上下文。"
+        }
+        if !coordinator.isSidebarChannelAvailable {
+            if coordinator.isLocalCLIAvailable {
+                return "已检测到本地 CLI（\(coordinator.config.localCLIAgent.displayName)），可直接划句提问与生成终稿纪要；若需自动生成右侧实时卡片，可在设置中配置轻量 API 或将慢通道切换为「本地 CLI 引擎」。"
+            }
+            return "推荐使用 DeepSeek 等低价 Flash 模型驱动快慢双通道，或在设置中启用本地 CLI 引擎（Codex / Claude / Gemini / agy）免 API Key；也可通过左栏选句直接丢给本地 agy 或剪贴板。"
+        }
+        return "开始录制后，快通道每 20–40s 自动提炼「概念/扩展」，慢通道每 2–3 分钟或 ⌥B 书签扫描「注意」风险；点击任意卡片即可高亮回跳左栏原话。"
+    }
+
+    private var statusPillDotColor: Color {
+        if coordinator.bridgeStatus.isConnected { return .mint }
+        if !coordinator.isOpenAIAPIReady && coordinator.isLocalCLIAvailable { return .cyan }
+        return Color.gray.opacity(0.6)
+    }
+
+    private var statusPillLabel: String {
+        if coordinator.bridgeStatus.isConnected { return "伴侣在线" }
+        if coordinator.isOpenAIAPIReady { return "API 模式" }
+        if coordinator.isLocalCLIAvailable { return "本地 CLI" }
+        return "离线"
+    }
+
+    private var statusPillTextColor: Color {
+        if coordinator.bridgeStatus.isConnected { return .mint }
+        if !coordinator.isOpenAIAPIReady && coordinator.isLocalCLIAvailable { return .cyan }
+        return .white.opacity(0.72)
+    }
+
+    private var statusPillHelpText: String {
+        if coordinator.bridgeStatus.isConnected {
+            return "Chrome 伴侣插件已连接（\(coordinator.bridgeStatus.loggedInProviders.count) 个网页模型已登录）"
+        }
+        if coordinator.isOpenAIAPIReady {
+            if coordinator.isLocalCLIAvailable {
+                return "轻量 API 已就绪（\(coordinator.config.openAICompatModel)）· 本地 CLI（\(coordinator.config.localCLIAgent.displayName)）可用 · Chrome 伴侣插件未连接"
+            }
+            return "轻量 API 已就绪（\(coordinator.config.openAICompatModel)）· Chrome 伴侣插件未连接（ws://127.0.0.1:\(String(coordinator.config.bridgePort))/ws）"
+        }
+        if coordinator.isLocalCLIAvailable {
+            return "本地 CLI 引擎已就绪（\(coordinator.config.localCLIAgent.displayName)）· 免 Chrome / 免额外 API Key；Chrome 伴侣插件未连接（ws://127.0.0.1:\(String(coordinator.config.bridgePort))/ws）"
+        }
+        return "Chrome 伴侣插件未连接（ws://127.0.0.1:\(String(coordinator.config.bridgePort))/ws），且未配置轻量 API 或本地 CLI"
+    }
+
+    private var footerStatusTooltip: String {
+        if coordinator.aiEgressDisabled {
+            return "本场已关闭 AI 外发，侧边栏分析、网页/API/本地 CLI 问答与终稿纪要均已暂停"
+        }
+        var parts: [String] = [
+            "快通道：\(coordinator.config.fastLaneChannel.displayName)",
+            "慢通道：\(coordinator.config.slowLaneChannel.displayName)"
+        ]
+        if coordinator.isLocalCLIAvailable {
+            parts.append("本地 CLI 就绪：\(coordinator.config.localCLIAgent.displayName)")
+        }
+        if coordinator.isOpenAIAPIReady {
+            parts.append("轻量 API 就绪：\(coordinator.config.openAICompatModel)")
+        }
+        if coordinator.bridgeStatus.isConnected {
+            parts.append("伴侣插件在线（\(coordinator.bridgeStatus.loggedInProviders.count) 个网页登录）")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - Footer Status Bar
+
+    private var footerStatusBar: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(statusIndicatorColor)
+                .frame(width: 6, height: 6)
+
+            Text(coordinator.sidebarStatusDisplayText)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.68))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(footerStatusTooltip)
+
+            if !coordinator.isSidebarChannelAvailable && !coordinator.aiEgressDisabled {
+                Button("去设置") {
+                    coordinator.selectedSettingsTab = .aiSidebar
+                    onOpenSettings()
+                }
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.cyan)
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 4)
+
+            let usage = coordinator.sessionUsageSummary
+            if usage.callCount > 0 {
+                Text("Tokens: \(usage.totalTokens) (\(usage.callCount)次)")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .help("本场累计：输入 \(usage.promptTokens) / 输出 \(usage.completionTokens) / 调用 \(usage.callCount) 次（成功 \(usage.successCount)）")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.22))
+    }
+
+    private var statusIndicatorColor: Color {
+        if coordinator.isReplaySimulating {
+            return coordinator.isReplayPaused ? .orange : .purple
+        }
+        if coordinator.aiEgressDisabled { return .red }
+        if !coordinator.isSidebarChannelAvailable { return .gray }
+        switch coordinator.sidebarStatus {
+        case .running: return .mint
+        case .coolingDown: return .orange
+        case .pausedByUser, .pausedByEgressDisabled: return .yellow
+        case .idle: return .cyan.opacity(0.7)
+        }
+    }
+
+    private func kindColor(_ kind: InsightCard.Kind) -> Color {
+        switch kind {
+        case .concept: return .blue
+        case .caution: return .orange
+        case .extension: return .purple
+        case .qa: return .teal
+        }
+    }
+
+    @ViewBuilder
+    private func renderedMarkdownText(_ raw: String) -> some View {
+        if let attributed = try? AttributedString(
+            markdown: raw,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            Text(attributed)
+        } else {
+            Text(raw)
+        }
+    }
+}

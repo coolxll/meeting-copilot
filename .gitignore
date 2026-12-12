@@ -1,0 +1,32 @@
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+dist/
+
+# Chrome Companion Extension
+companion-extension/node_modules/
+companion-extension/.output/
+companion-extension/.wxt/
+companion-extension/dist/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+
+# Local runtime & secrets (never commit recordings, transcripts, or keys)
+sessions/
+*.m4a
+*.wav
+*.opus
+*.pem
+*.p12
+*.cer
+.env
+.env.*
+config.local.json

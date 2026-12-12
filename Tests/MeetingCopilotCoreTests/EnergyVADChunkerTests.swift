@@ -1,0 +1,163 @@
+import Foundation
+import Testing
+@testable import MeetingCopilotCore
+
+@Suite("EnergyVADChunker")
+struct EnergyVADChunkerTests {
+    private let sampleRate: Double = 16_000.0
+
+    private func makeSineSpeech(seconds: Double, amplitude: Float = 0.25) -> [Float] {
+        let count = Int(seconds * sampleRate)
+        return (0..<count).map { i in
+            amplitude * sin(Float(i) * 2.0 * .pi * 440.0 / Float(sampleRate))
+        }
+    }
+
+    private func makeSilence(seconds: Double) -> [Float] {
+        [Float](repeating: 0.0, count: Int(seconds * sampleRate))
+    }
+
+    @Test("Splits speech on silence pause after >= 3s speech")
+    func splitsOnSilencePause() {
+        var chunker = EnergyVADChunker(track: .remote)
+        let samples = makeSilence(seconds: 0.5)
+            + makeSineSpeech(seconds: 3.5)
+            + makeSilence(seconds: 1.0)
+
+        let chunks = chunker.append(samples: samples)
+        #expect(chunks.count == 1)
+        if let first = chunks.first {
+            #expect(first.track == .remote)
+            #expect(first.speechDurationSec >= 3.0)
+            #expect(first.endOffsetSec > first.startOffsetSec)
+        }
+    }
+
+    @Test("Discards brief noise bursts shorter than minSpeechDurationSec")
+    func discardsShortNoiseBurst() {
+        var chunker = EnergyVADChunker(track: .me)
+        let samples = makeSilence(seconds: 0.4)
+            + makeSineSpeech(seconds: 0.4, amplitude: 0.2)
+            + makeSilence(seconds: 1.5)
+
+        let chunks = chunker.append(samples: samples)
+        #expect(chunks.isEmpty)
+        #expect(chunker.flush() == nil)
+    }
+
+    @Test("Hard-cuts continuous speech at maxChunkDurationSec with 0.6s overlap")
+    func hardCutWithOverlap() {
+        var chunker = EnergyVADChunker(track: .remote)
+        let speech = makeSineSpeech(seconds: 28.0)
+
+        let chunks = chunker.append(samples: speech)
+        #expect(chunks.count == 1)
+        let first = chunks[0]
+        #expect(abs((first.endOffsetSec - first.startOffsetSec) - 25.0) < 0.1)
+
+        // Flush remaining ~3s + 0.6s overlap
+        let tail = chunker.flush()
+        #expect(tail != nil)
+        if let second = tail {
+            let overlap = first.endOffsetSec - second.startOffsetSec
+            #expect(overlap >= 0.55 && overlap <= 0.65)
+            #expect(second.speechDurationSec >= 2.5)
+        }
+    }
+
+    @Test("Flush drains trailing speech cleanly on stop")
+    func flushDrainsTrailingSpeech() {
+        var chunker = EnergyVADChunker(track: .me)
+        let emitted = chunker.append(samples: makeSineSpeech(seconds: 2.0))
+        #expect(emitted.isEmpty)
+
+        let flushed = chunker.flush()
+        #expect(flushed != nil)
+        #expect((flushed?.speechDurationSec ?? 0) >= 1.9)
+        #expect(chunker.flush() == nil)
+    }
+
+    @Test("Preserves initialOffsetSec when resuming after a pause")
+    func preservesInitialOffsetOnResume() {
+        var chunker = EnergyVADChunker(track: .me, initialOffsetSec: 900.0)
+        var emitted = chunker.append(samples: makeSineSpeech(seconds: 3.5))
+        emitted.append(contentsOf: chunker.append(samples: makeSilence(seconds: 1.2)))
+
+        #expect(emitted.count == 1)
+        if let first = emitted.first {
+            #expect(first.startOffsetSec >= 900.0)
+            #expect(first.endOffsetSec > 903.0)
+        }
+    }
+
+    @Test("Anchors chunk timestamps to wall-clock batchEndOffsetSec despite 30s startup delay or capture gaps")
+    func wallClockAnchoringIgnoresStartupDelay() {
+        var chunker = EnergyVADChunker(track: .remote, initialOffsetSec: 0.0)
+        // Simulate remote audio staying idle for 30s (e.g. kAudioAggregateDeviceTapAutoStartKey wait),
+        // then delivering 3.5s speech + 1.0s silence in 100ms batches from t=30.0s to t=34.5s.
+        let speech = makeSineSpeech(seconds: 3.5)
+        let silence = makeSilence(seconds: 1.0)
+        let allSamples = speech + silence
+        let batchSize = Int(0.1 * sampleRate)
+
+        var emitted: [VADChunkOutput] = []
+        var cursor = 0
+        var batchIndex = 1
+        while cursor < allSamples.count {
+            let end = min(allSamples.count, cursor + batchSize)
+            let batch = Array(allSamples[cursor..<end])
+            let batchEndOffset = 30.0 + Double(batchIndex) * 0.1
+            emitted.append(contentsOf: chunker.append(samples: batch, batchEndOffsetSec: batchEndOffset))
+            cursor = end
+            batchIndex += 1
+        }
+
+        #expect(emitted.count == 1)
+        if let first = emitted.first {
+            #expect(first.startOffsetSec >= 29.0)
+            #expect(first.startOffsetSec <= 30.5)
+            #expect(first.endOffsetSec >= 33.2)
+        }
+    }
+
+    @Test("StatefulAudioResampler preserves fractional phase across buffers with zero cumulative drift")
+    func statefulResamplerZeroDrift() {
+        var resampler = StatefulAudioResampler(targetSampleRate: 16_000.0)
+        let srcRate = 44_100.0
+        let bufferFrames = 512
+        let bufferCount = 200
+
+        var totalOutputSamples = 0
+        for _ in 0..<bufferCount {
+            let input = [Float](repeating: 0.1, count: bufferFrames)
+            let out = resampler.toTargetMono(
+                samples: input,
+                sourceSampleRate: srcRate,
+                channelCount: 1,
+                isInterleaved: true
+            )
+            totalOutputSamples += out.count
+        }
+
+        let expected = Double(bufferFrames * bufferCount) * (16_000.0 / srcRate)
+        #expect(abs(Double(totalOutputSamples) - expected) <= 2.0)
+    }
+
+    @Test("Preserves short continuation tail speech after a 25s hard-cut on both flush and silence pause")
+    func preservesShortTailAfterHardCut() {
+        // Case 1: 25.0s continuous speech (triggers hard-cut) + 0.8s continuation speech + flush()
+        var chunkerFlush = EnergyVADChunker(track: .me)
+        let hardCutChunks = chunkerFlush.append(samples: makeSineSpeech(seconds: 25.8))
+        #expect(hardCutChunks.count == 1)
+        let tailFlush = chunkerFlush.flush()
+        #expect(tailFlush != nil)
+        #expect((tailFlush?.speechDurationSec ?? 0) >= 0.7)
+
+        // Case 2: 25.0s continuous speech + 0.8s continuation speech + 1.2s silence pause
+        var chunkerSilence = EnergyVADChunker(track: .remote)
+        var emitted = chunkerSilence.append(samples: makeSineSpeech(seconds: 25.8))
+        emitted.append(contentsOf: chunkerSilence.append(samples: makeSilence(seconds: 1.2)))
+        #expect(emitted.count == 2)
+        #expect(emitted[1].speechDurationSec >= 0.7)
+    }
+}

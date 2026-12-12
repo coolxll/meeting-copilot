@@ -1,0 +1,596 @@
+import AppKit
+import SwiftUI
+import MeetingCopilotCore
+
+/// Hosts only Collapsed Pill or Expanded Floating HUD inside `FloatingHUDPanel`.
+/// Collapses to `Color.clear` whenever `StandardWorkbenchWindow` is the active surface,
+/// preventing duplicate heavy `WorkbenchView` trees from ever mounting simultaneously.
+private struct FloatingHUDRootView: View {
+    @Bindable var coordinator: MeetingCoordinator
+    let onOpenSettings: () -> Void
+
+    var body: some View {
+        Group {
+            if !coordinator.isExpanded {
+                CollapsedPillView(coordinator: coordinator, onOpenSettings: onOpenSettings)
+            } else if coordinator.isWindowPinnedOnTop {
+                WorkbenchView(coordinator: coordinator, onOpenSettings: onOpenSettings)
+            } else {
+                Color.clear
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+@MainActor
+public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let coordinator = MeetingCoordinator()
+    private var hudPanel: FloatingHUDPanel?
+    private var standardWindow: StandardWorkbenchWindow?
+    private var lastPresentedStandardMode: Bool = false
+    private var statusBarController: StatusBarController?
+    private var hotKeyManager: HotKeyManager?
+    private var settingsWindow: NSWindow?
+    private var pendingLaunchURLs: [URL] = []
+    private var hasBootstrapped: Bool = false
+    private var isTerminating: Bool = false
+    private var didReplyToTerminate: Bool = false
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        installMainMenu()
+
+        let rootView = FloatingHUDRootView(
+            coordinator: coordinator,
+            onOpenSettings: { [weak self] in self?.openSettingsWindow() }
+        )
+        let panel = FloatingHUDPanel(rootView: rootView)
+        coordinator.activeNotchGeometry = panel.currentNotchGeometry
+        panel.onNotchGeometryChanged = { [weak self] geometry in
+            self?.coordinator.activeNotchGeometry = geometry
+        }
+        panel.snapToNotchTopCenter(expanded: false, activeNotchEars: coordinator.shouldShowActiveNotchEars)
+        panel.orderFrontRegardless()
+        self.hudPanel = panel
+
+        coordinator.onLayoutStateChanged = { [weak self] in
+            // Defer one main-queue turn when cross-window presentation changes so the triggering
+            // SwiftUI button/AXPress action finishes cleanly before its hosting window hides or
+            // NSApp switches activation policy (.accessory <-> .regular).
+            DispatchQueue.main.async { [weak self] in
+                self?.syncWindowPresentation()
+            }
+        }
+
+        coordinator.onToggleStandardWindowZoom = { [weak self] in
+            guard let self else { return }
+            if self.coordinator.isStandardWindowHidden || self.standardWindow?.isVisible != true {
+                self.bringWorkbenchToFront()
+            }
+            self.standardWindow?.toggleNativeZoomOrExitFullScreen()
+        }
+
+        coordinator.onSharingTypeChanged = { [weak self] hide in
+            self?.hudPanel?.applyHideFromScreenSharing(hide)
+            self?.standardWindow?.applyHideFromScreenSharing(hide)
+            self?.settingsWindow?.sharingType = hide ? .none : .readOnly
+        }
+
+        statusBarController = StatusBarController(
+            coordinator: coordinator,
+            onOpenSettings: { [weak self] in self?.openSettingsWindow() },
+            onToggleHUD: { [weak self] in self?.toggleHUDFromUser() },
+            onTogglePinnedOnTop: { [weak self] in self?.coordinator.toggleWindowPinnedOnTop() },
+            onToggleMaximize: { [weak self] in self?.coordinator.toggleMaximized() },
+            onBringToFront: { [weak self] in self?.bringWorkbenchToFront() },
+            onQuit: { NSApp.terminate(nil) }
+        )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScreenParametersDidChange(_:)),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+
+        let hk = HotKeyManager { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .toggleHUD:
+                self.toggleHUDFromUser()
+            case .microBookmark:
+                if !self.coordinator.isWindowPinnedOnTop && self.standardWindow?.isMiniaturized == true {
+                    self.coordinator.openBookmarkBar()
+                } else {
+                    self.coordinator.toggleBookmarkBar()
+                }
+            }
+        }
+        let failedHotKeys = hk.registerDefaultHotKeys()
+        self.hotKeyManager = hk
+        if !failedHotKeys.isEmpty {
+            coordinator.showToast("全局热键冲突（\(failedHotKeys.joined(separator: "、"))），可通过菜单栏或界面按钮操作")
+        }
+
+        Task { @MainActor in
+            await coordinator.bootstrap()
+            hasBootstrapped = true
+            let urls = pendingLaunchURLs
+            pendingLaunchURLs.removeAll()
+            for url in urls {
+                await coordinator.handleURLScheme(url)
+            }
+        }
+    }
+
+    public func applicationDidBecomeActive(_ notification: Notification) {
+        coordinator.refreshAvailableMicrophones()
+        syncSettingsWindowLevel(appIsActive: true)
+    }
+
+    public func applicationDidResignActive(_ notification: Notification) {
+        syncSettingsWindowLevel(appIsActive: false)
+    }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !coordinator.isWindowPinnedOnTop {
+            bringWorkbenchToFront()
+            return true
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if coordinator.isExpanded {
+            hudPanel?.makeKeyAndOrderFront(nil)
+        } else {
+            coordinator.toggleExpanded()
+        }
+        syncSettingsWindowLevel(appIsActive: true)
+        return true
+    }
+
+    public func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            dispatchIncomingURL(url)
+        }
+    }
+
+    private func dispatchIncomingURL(_ url: URL) {
+        if hasBootstrapped {
+            Task { @MainActor in
+                await coordinator.handleURLScheme(url)
+            }
+        } else {
+            pendingLaunchURLs.append(url)
+        }
+    }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isTerminating else { return .terminateLater }
+        isTerminating = true
+        NotificationCenter.default.removeObserver(
+            self,
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+        // Perform clean ordered async teardown (stop capture + flush VAD + destroy Process Tap + stop HTTP MCP + save meta.json).
+        // Save Workbench dimensions before teardown if currently expanded.
+        hudPanel?.saveWorkbenchFrameIfExpanded()
+        standardWindow?.saveWorkbenchFrameIfNormal()
+        hotKeyManager?.unregisterAll()
+        statusBarController?.invalidate()
+        hudPanel?.orderOut(nil)
+        standardWindow?.hideAndDetach()
+        settingsWindow?.close()
+
+        let timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            self?.finishTermination()
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else {
+                NSApp.reply(toApplicationShouldTerminate: true)
+                return
+            }
+            await self.coordinator.shutdown()
+            timeoutTask.cancel()
+            self.finishTermination()
+        }
+        return .terminateLater
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(
+            self,
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleScreenParametersDidChange(_ notification: Notification) {
+        hudPanel?.reanchorForScreenChange()
+        standardWindow?.reanchorForScreenChange()
+    }
+
+    // MARK: - Two-Mode Window Coordinator (Floating HUD ↔ Standard macOS Window)
+
+    private func ensureStandardWindow() -> StandardWorkbenchWindow {
+        if let existing = standardWindow {
+            return existing
+        }
+        let window = StandardWorkbenchWindow()
+        window.applyHideFromScreenSharing(coordinator.config.hideFromScreenSharing)
+        window.onDidHideByCloseButton = { [weak self] in
+            guard let self else { return }
+            self.coordinator.isStandardWindowHidden = true
+            self.syncSettingsWindowLevel(appIsActive: NSApp.isActive)
+        }
+        window.onFullScreenStateChanged = { [weak self] _ in
+            guard let self else { return }
+            self.syncSettingsWindowLevel(appIsActive: NSApp.isActive)
+        }
+        self.standardWindow = window
+        return window
+    }
+
+    private func makeStandardWorkbenchView() -> some View {
+        WorkbenchView(
+            coordinator: coordinator,
+            onOpenSettings: { [weak self] in self?.openSettingsWindow() }
+        )
+        .preferredColorScheme(.dark)
+    }
+
+    private func syncWindowPresentation() {
+        let isExpanded = coordinator.isExpanded
+        let useStandardWindow = isExpanded && !coordinator.isWindowPinnedOnTop
+
+        if useStandardWindow {
+            if !coordinator.isStandardWindowHidden {
+                let settingsWasKey = (settingsWindow?.isVisible == true && settingsWindow?.isKeyWindow == true)
+                let preferredScreen = (hudPanel?.isVisible == true ? hudPanel?.screen : nil)
+                    ?? standardWindow?.screen
+                    ?? NSScreen.main
+                    ?? NSScreen.screens.first
+
+                if hudPanel?.isVisible == true {
+                    hudPanel?.saveWorkbenchFrameIfExpanded()
+                    hudPanel?.hideForStandardWindow()
+                }
+
+                let window = ensureStandardWindow()
+                let needsRestoreFrame = !lastPresentedStandardMode || (!window.isVisible && !window.isMiniaturized)
+                let switchedPolicyToRegular = (NSApp.activationPolicy() != .regular)
+                if switchedPolicyToRegular {
+                    NSApp.setActivationPolicy(.regular)
+                }
+                let keepSettingsInFront = settingsWasKey && !coordinator.showBookmarkBar
+                window.present(
+                    on: preferredScreen,
+                    restoreSharedFrame: needsRestoreFrame,
+                    activateAndFocus: !keepSettingsInFront
+                ) {
+                    self.makeStandardWorkbenchView()
+                }
+                lastPresentedStandardMode = true
+                syncSettingsWindowLevel(appIsActive: NSApp.isActive)
+                if keepSettingsInFront {
+                    settingsWindow?.makeKeyAndOrderFront(nil)
+                } else if switchedPolicyToRegular {
+                    // On the first .accessory -> .regular transition, WindowServer may still be
+                    // promoting the process; re-assert key/front on the next runloop turn.
+                    DispatchQueue.main.async { [weak self, weak window] in
+                        guard let self, let window,
+                              self.coordinator.isExpanded,
+                              !self.coordinator.isWindowPinnedOnTop,
+                              !self.coordinator.isStandardWindowHidden else {
+                            return
+                        }
+                        NSApp.activate(ignoringOtherApps: true)
+                        window.makeKeyAndOrderFront(nil)
+                        self.syncSettingsWindowLevel(appIsActive: true)
+                    }
+                }
+                return
+            } else {
+                hudPanel?.hideForStandardWindow()
+                if let window = standardWindow, window.isVisible {
+                    window.hideAndDetach()
+                }
+                if NSApp.activationPolicy() != .regular {
+                    NSApp.setActivationPolicy(.regular)
+                }
+                lastPresentedStandardMode = true
+            }
+            syncSettingsWindowLevel(appIsActive: NSApp.isActive)
+            return
+        }
+
+        // Target is Collapsed Notch Pill OR Expanded Floating HUD.
+        if let window = standardWindow, window.isInFullScreen {
+            window.exitFullScreenIfNeeded { [weak self] in
+                self?.syncWindowPresentation()
+            }
+            return
+        }
+
+        let preferredScreen = (standardWindow?.isVisible == true ? standardWindow?.screen : nil)
+            ?? hudPanel?.screen
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let cameFromStandardWindow = lastPresentedStandardMode
+
+        if let window = standardWindow {
+            window.saveWorkbenchFrameIfNormal()
+            window.hideAndDetach()
+        }
+        lastPresentedStandardMode = false
+
+        let shouldAnimate = !(cameFromStandardWindow && isExpanded)
+        hudPanel?.updateLayout(
+            expanded: isExpanded,
+            maximized: coordinator.isMaximized,
+            pinnedOnTop: true,
+            allowsKeyInput: coordinator.showBookmarkBar,
+            activeNotchEars: coordinator.shouldShowActiveNotchEars,
+            animated: shouldAnimate,
+            preferredScreen: preferredScreen
+        )
+        syncSettingsWindowLevel(appIsActive: NSApp.isActive)
+    }
+
+    private func toggleHUDFromUser() {
+        if coordinator.isExpanded && !coordinator.isWindowPinnedOnTop {
+            if coordinator.isStandardWindowHidden || standardWindow?.isMiniaturized == true {
+                bringWorkbenchToFront()
+                return
+            }
+        }
+        coordinator.toggleExpanded()
+    }
+
+    private func bringWorkbenchToFront() {
+        if !coordinator.isWindowPinnedOnTop {
+            coordinator.isExpanded = true
+            coordinator.isStandardWindowHidden = false
+            let window = ensureStandardWindow()
+            if hudPanel?.isVisible == true {
+                hudPanel?.saveWorkbenchFrameIfExpanded()
+                hudPanel?.hideForStandardWindow()
+            }
+            if NSApp.activationPolicy() != .regular {
+                NSApp.setActivationPolicy(.regular)
+            }
+            lastPresentedStandardMode = true
+            window.bringToFrontAndFocus {
+                self.makeStandardWorkbenchView()
+            }
+            syncSettingsWindowLevel(appIsActive: true)
+            return
+        }
+
+        if coordinator.isExpanded {
+            if coordinator.isMaximized {
+                hudPanel?.bringNormalWindowToFront()
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+                hudPanel?.makeKeyAndOrderFront(nil)
+            }
+            syncSettingsWindowLevel(appIsActive: true)
+        } else {
+            coordinator.toggleExpanded()
+        }
+    }
+
+    private func desiredSettingsWindowLevel(appIsActive: Bool) -> NSWindow.Level {
+        if appIsActive,
+           let panel = hudPanel,
+           panel.isVisible,
+           panel.level.rawValue >= NSWindow.Level.floating.rawValue {
+            return NSWindow.Level(rawValue: max(panel.level.rawValue, NSWindow.Level.floating.rawValue) + 1)
+        }
+        return .normal
+    }
+
+    private func syncSettingsWindowLevel(appIsActive: Bool) {
+        guard let settingsWindow, settingsWindow.isVisible else { return }
+        let targetLevel = desiredSettingsWindowLevel(appIsActive: appIsActive)
+        if settingsWindow.level != targetLevel {
+            settingsWindow.level = targetLevel
+        }
+    }
+
+    private func finishTermination() {
+        guard !didReplyToTerminate else { return }
+        didReplyToTerminate = true
+        NSApp.reply(toApplicationShouldTerminate: true)
+    }
+
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+
+        // App Menu
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "Meeting Copilot")
+        let settingsItem = NSMenuItem(
+            title: "偏好设置…",
+            action: #selector(openSettingsFromMenu),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
+        let quitItem = NSMenuItem(
+            title: "退出 Meeting Copilot",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        quitItem.target = NSApp
+        appMenu.addItem(quitItem)
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        // Edit Menu (targets nil to route cleanly through the responder chain for Cmd+Z/X/C/V/A)
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        let undoItem = NSMenuItem(title: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        undoItem.target = nil
+        editMenu.addItem(undoItem)
+
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        redoItem.target = nil
+        editMenu.addItem(redoItem)
+
+        editMenu.addItem(.separator())
+
+        let cutItem = NSMenuItem(title: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        cutItem.target = nil
+        editMenu.addItem(cutItem)
+
+        let copyItem = NSMenuItem(title: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        copyItem.target = nil
+        editMenu.addItem(copyItem)
+
+        let pasteItem = NSMenuItem(title: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        pasteItem.target = nil
+        editMenu.addItem(pasteItem)
+
+        let selectAllItem = NSMenuItem(title: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        selectAllItem.target = nil
+        editMenu.addItem(selectAllItem)
+
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        // Window Menu
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        let togglePinnedItem = NSMenuItem(
+            title: "置顶浮窗 / 普通窗口",
+            action: #selector(togglePinnedOnTopFromMenu),
+            keyEquivalent: "p"
+        )
+        togglePinnedItem.keyEquivalentModifierMask = [.command, .shift]
+        togglePinnedItem.target = self
+        windowMenu.addItem(togglePinnedItem)
+
+        let toggleMaximizeItem = NSMenuItem(
+            title: "缩放 / 沉浸最大化",
+            action: #selector(toggleMaximizeFromMenu),
+            keyEquivalent: "f"
+        )
+        toggleMaximizeItem.keyEquivalentModifierMask = [.command, .shift]
+        toggleMaximizeItem.target = self
+        windowMenu.addItem(toggleMaximizeItem)
+        windowMenu.addItem(.separator())
+
+        let minimizeItem = NSMenuItem(
+            title: "最小化",
+            action: #selector(NSWindow.performMiniaturize(_:)),
+            keyEquivalent: "m"
+        )
+        minimizeItem.target = nil
+        windowMenu.addItem(minimizeItem)
+
+        let zoomItem = NSMenuItem(
+            title: "缩放",
+            action: #selector(NSWindow.performZoom(_:)),
+            keyEquivalent: ""
+        )
+        zoomItem.target = nil
+        windowMenu.addItem(zoomItem)
+
+        let fullScreenItem = NSMenuItem(
+            title: "进入全屏幕",
+            action: #selector(NSWindow.toggleFullScreen(_:)),
+            keyEquivalent: "f"
+        )
+        fullScreenItem.keyEquivalentModifierMask = [.command, .control]
+        fullScreenItem.target = nil
+        windowMenu.addItem(fullScreenItem)
+
+        windowMenu.addItem(.separator())
+        let closeWindowItem = NSMenuItem(
+            title: "关闭窗口",
+            action: #selector(NSWindow.performClose(_:)),
+            keyEquivalent: "w"
+        )
+        closeWindowItem.target = nil
+        windowMenu.addItem(closeWindowItem)
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
+    }
+
+    @objc private func openSettingsFromMenu() {
+        openSettingsWindow()
+    }
+
+    @objc private func togglePinnedOnTopFromMenu() {
+        coordinator.toggleWindowPinnedOnTop()
+    }
+
+    @objc private func toggleMaximizeFromMenu() {
+        coordinator.toggleMaximized()
+    }
+
+    public func openSettingsWindow() {
+        let targetSharingType: NSWindow.SharingType = coordinator.config.hideFromScreenSharing ? .none : .readOnly
+        if let existing = settingsWindow {
+            let wasVisible = existing.isVisible
+            if !wasVisible {
+                Task { @MainActor in
+                    await coordinator.onSettingsOpened()
+                }
+            }
+            if existing.isMiniaturized {
+                existing.deminiaturize(nil)
+            }
+            existing.delegate = self
+            existing.hidesOnDeactivate = false
+            existing.level = desiredSettingsWindowLevel(appIsActive: true)
+            existing.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            existing.sharingType = targetSharingType
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            syncSettingsWindowLevel(appIsActive: true)
+            return
+        }
+
+        Task { @MainActor in
+            await coordinator.onSettingsOpened()
+        }
+        let settingsView = SettingsView(coordinator: coordinator)
+        let hosting = NSHostingController(rootView: settingsView)
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "Meeting Copilot 偏好设置"
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.hidesOnDeactivate = false
+        window.level = desiredSettingsWindowLevel(appIsActive: true)
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        window.sharingType = targetSharingType
+        window.minSize = NSSize(width: 680, height: 520)
+        window.setContentSize(NSSize(width: 780, height: 640))
+        window.center()
+        self.settingsWindow = window
+
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        syncSettingsWindowLevel(appIsActive: true)
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        guard let closedWindow = notification.object as? NSWindow,
+              closedWindow === settingsWindow else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            await self?.coordinator.onSettingsClosed()
+        }
+    }
+}

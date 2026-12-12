@@ -1,0 +1,822 @@
+import AppKit
+import AVFoundation
+import Foundation
+import Observation
+import os
+import UniformTypeIdentifiers
+import MeetingCopilotCore
+
+public struct ScrollJumpRequest: Equatable, Sendable {
+    public let id: UUID
+    public let sequenceStart: Int
+    public let sequenceEnd: Int
+    public let chunkId: String?
+
+    public init(
+        id: UUID = UUID(),
+        sequenceStart: Int,
+        sequenceEnd: Int,
+        chunkId: String?
+    ) {
+        self.id = id
+        self.sequenceStart = sequenceStart
+        self.sequenceEnd = sequenceEnd
+        self.chunkId = chunkId
+    }
+}
+
+public struct PendingQARetryContext: Sendable {
+    public let action: SelectionAction
+    public let customQuestion: String?
+    public let selection: TranscriptSelection?
+    public let presetOverride: CopilotPreset?
+
+    public init(
+        action: SelectionAction,
+        customQuestion: String?,
+        selection: TranscriptSelection?,
+        presetOverride: CopilotPreset? = nil
+    ) {
+        self.action = action
+        self.customQuestion = customQuestion
+        self.selection = selection
+        self.presetOverride = presetOverride
+    }
+}
+
+@MainActor
+@Observable
+public final class MeetingClockState {
+    public var elapsedSeconds: TimeInterval = 0 {
+        didSet {
+            let formatted = Self.formatElapsedTime(elapsedSeconds)
+            if formatted != formattedElapsedTime {
+                formattedElapsedTime = formatted
+            }
+        }
+    }
+
+    public private(set) var formattedElapsedTime: String = "00:00:00"
+
+    public init(elapsedSeconds: TimeInterval = 0) {
+        self.elapsedSeconds = elapsedSeconds
+        self.formattedElapsedTime = Self.formatElapsedTime(elapsedSeconds)
+    }
+
+    private static func formatElapsedTime(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded(.down)))
+        let hrs = total / 3600
+        let mins = (total % 3600) / 60
+        let secs = total % 60
+        return String(format: "%02d:%02d:%02d", hrs, mins, secs)
+    }
+}
+
+public enum TranscriptTimelineItem: Identifiable, Sendable, Equatable {
+    case segment(TranscriptSegment)
+    case bookmark(Bookmark)
+
+    public var id: String {
+        switch self {
+        case .segment(let s): return "seg_\(s.chunkId)"
+        case .bookmark(let b): return "bm_\(b.id)"
+        }
+    }
+
+    public var offsetSec: Double {
+        switch self {
+        case .segment(let s): return s.startOffsetSec
+        case .bookmark(let b): return b.offsetSec
+        }
+    }
+
+    public var tieBreaker: Int {
+        switch self {
+        case .segment(let s): return s.sequence * 2
+        case .bookmark: return Int.max
+        }
+    }
+}
+
+@MainActor
+@Observable
+public final class MeetingCoordinator {
+    public enum RecordingState: String, Sendable, Equatable {
+        case idle
+        case starting
+        case recording
+        case pausing
+        case paused
+        case switching
+        case stopping
+    }
+
+    // Core actors & services
+    public let store: SessionStore
+    public let keychain: KeychainStore
+    public let secretsVault: KeychainSecretsVault
+    let audioPipeline: AudioPipeline
+    let mcpHandler: MCPProtocolHandler
+    let mcpAuditStore: MCPAccessAuditStore
+    var mcpServer: LocalHTTPMCPServer?
+    var bridgeServer: LocalCopilotBridgeServer?
+    var openAIBackend: OpenAICompatibleCopilotBackend?
+    var localCLIBackend: LocalCLICopilotBackend?
+    let cardStore: CardStore
+    let knownTermsStore: KnownTermsStore
+    let sidebarEngine: SidebarInsightEngine
+    let handoffDispatcher: AgentHandoffDispatcher
+    let contextPackLoader = ContextPackLoader()
+    let copilotSessionManager: CopilotSessionManager
+    let summarizer = PostMeetingSummarizer()
+    let audioRetentionManager: AudioRetentionManager
+    var transcriptionQueue: TranscriptionQueue?
+    var clipboard = SmartDeltaClipboard()
+    var askSessionHistory = AskSessionHistory()
+    let exporter = ObsidianExporter()
+
+    // Session & Recording state
+    public let clockState = MeetingClockState()
+    public let settingsDraft = SettingsDraftState()
+    public var config: AppConfig = AppConfig()
+    public var currentSession: SessionMetadata?
+    public var segments: [TranscriptSegment] = []
+    public var bookmarks: [Bookmark] = []
+    public internal(set) var transcriptRevision: Int = 0
+    public internal(set) var cachedTimelineItems: [TranscriptTimelineItem] = []
+    var cachedVisibleSegments: [TranscriptSegment] = []
+    var cachedPendingChunksCount: Int = 0
+    var cachedFailedChunksCount: Int = 0
+    var cachedSessionInactiveRecoverableCount: Int = 0
+    @ObservationIgnored var segmentIndexByChunkId: [String: Int] = [:]
+    @ObservationIgnored var cachedTimelineSessionActive: Bool = false
+    public var recordingState: RecordingState = .idle {
+        didSet {
+            if oldValue != recordingState {
+                syncTimelineForSessionActivityChange()
+                notifyCollapsedNotchStateIfNeeded()
+            }
+        }
+    }
+    var pendingStopAfterTransition: Bool = false
+    public var remoteLevel: Float = 0
+    public var meLevel: Float = 0
+    public var activeOutputRoute: AudioOutputRouteKind = .unknown
+
+    // Workbench & HUD UI State (all mutable state lives here; zero @State macros in Views)
+    public var activeNotchGeometry: NotchGeometry = NotchGeometry.detect(for: nil)
+    public var isExpanded: Bool = false
+    public var isMaximized: Bool = false
+    public var isWindowPinnedOnTop: Bool = true
+    public var isStandardWindowHidden: Bool = false
+    @ObservationIgnored public var onToggleStandardWindowZoom: (@MainActor () -> Void)?
+    public var isRightSidebarVisible: Bool = true
+    public var workbenchSplitRatio: CGFloat = 0.56
+    public var isAutoScrollEnabled: Bool = true
+    public var isTextSelectionMode: Bool = false
+    public var showBookmarkBar: Bool = false {
+        didSet {
+            if oldValue != showBookmarkBar {
+                notifyCollapsedNotchStateIfNeeded()
+            }
+        }
+    }
+    public var showContextFilesPopover: Bool = false
+    public var showBoundDirsPopover: Bool = false
+    public var readinessBannerDismissed: Bool = false
+    public var selectedSettingsTab: SettingsTab = .aiSidebar
+    public var bookmarkDraft: String = ""
+    public var sessionTitleDraft: String = ""
+    public var followUpDraft: String = ""
+    public var toastMessage: String?
+    public var warningBanner: AudioCaptureWarning?
+    public var silenceNudgeActive: Bool = false
+
+    // Selection & Card Jump-Back State
+    public var selectedSegmentIds: Set<String> = []
+    public var lastClickedSegmentId: String?
+    public var dragSelectedTextSelection: TranscriptSelection?
+    public var selectionClearToken: Int = 0
+    public var scrollJumpRequest: ScrollJumpRequest?
+    public var highlightedSequenceRange: ClosedRange<Int>?
+
+    // ASR & MCP State (committed runtime secrets isolated from unsaved settingsDraft)
+    var vaultLoadFailed: Bool = false
+    var committedASRToken: String = ""
+    var committedASRTokenLoadFailed: Bool = false
+    public var healthCheckMessage: String?
+    public var isTestingHealth: Bool = false
+    public var mcpServerRunning: Bool = false
+    var currentMCPAuthToken: String = ""
+    public var mcpAuthTokenAvailable: Bool = false
+    public var selectedMCPClientTarget: MCPClientTarget = .codex
+    public var recentMCPAuditEntries: [MCPAccessAuditEntry] = []
+    public var historicalRecoverableChunksCount: Int = 0
+
+    // P1A Sidebar Insight Engine, Persisted Cards, Usage & Known Terms State
+    public var insightCards: [InsightCard] = [] {
+        didSet {
+            rebuildInsightCardCaches()
+        }
+    }
+    public var cardFilterKind: InsightCard.Kind? = nil {
+        didSet {
+            if oldValue != cardFilterKind {
+                rebuildFilteredInsightCardsCache()
+            }
+        }
+    }
+    var cachedNonDownvotedInsightCards: [InsightCard] = []
+    public internal(set) var cachedFilteredInsightCards: [InsightCard] = []
+    var cachedCardCountsByKind: [InsightCard.Kind: Int] = [:]
+    public var sidebarStatus: SidebarEngineStatus = .idle
+    public var isSidebarPaused: Bool = false
+    public var isSlowLaneEnabled: Bool = true
+    public var aiEgressDisabled: Bool = false
+    public var unreadCautionCardsCount: Int = 0 {
+        didSet {
+            if (oldValue > 0) != (unreadCautionCardsCount > 0) {
+                notifyCollapsedNotchStateIfNeeded()
+            }
+        }
+    }
+    public var sessionUsageSummary: LLMUsageSummary = .empty
+    public var knownTerms: [KnownTermEntry] = []
+    public var loadedContextPack: LoadedContextPack?
+
+    // P1A OpenAI-Compatible API Config & Testing State
+    var committedOpenAIAPIKey: String = ""
+    var committedOpenAIAPIKeyLoadFailed: Bool = false
+    public var openAIBackendInitError: String?
+    public var isTestingOpenAIAPI: Bool = false
+    public var openAIHealthCheckMessage: String?
+
+    // Milestone A: Native Local CLI Engine State
+    public var isLocalCLIAvailable: Bool = false
+    public var isTestingLocalCLI: Bool = false
+    public var localCLIHealthCheckMessage: String? = nil
+
+    // P1A Agent Handoff & Herdr Discovery State
+    public var herdrAvailable: Bool = false
+    public var activeHerdrAgents: [HerdrActiveAgent] = []
+    public var isRefreshingHerdr: Bool = false
+    public var isDispatchingHandoff: Bool = false
+
+    // P1B Chrome Companion Bridge, Live Streaming QA, Summary & Audio Retention State
+    public var bridgeServerRunning: Bool = false
+    public var bridgeStatus: BridgeConnectionStatus = .disconnected
+    var bridgePairingToken: String = ""
+    public var bridgeTokenAvailable: Bool = false
+    public var lastRejectedExtensionId: String?
+    public var liveQACard: CopilotCard?
+    public var selectedProviderTabByCard: [String: CopilotProviderID] = [:]
+    public var isCopilotRequestInFlight: Bool = false
+    public var lastQARetryContext: PendingQARetryContext?
+    public var isGeneratingSummary: Bool = false
+    public var lastSummaryResult: PostMeetingSummaryResult?
+    public var expiredAudioCandidates: [ExpiredAudioCandidate] = []
+    public var isManagingAudioRetention: Bool = false
+    public var expiredAudioBannerDismissed: Bool = false
+
+    // P1B v1.4 Cloud Live Streaming ASR (Tingwu / Qianwen Record) & Post-Meeting Offline Refinement
+    public var liveDraftCaptions: [SpeakerTrack: LiveDraftCaption] = [:]
+    public var isTingwuStreamingActive: Bool = false
+    public var tingwuStatusNotice: String?
+    public var isRefiningOffline: Bool = false
+    public var offlineRefinementProgress: String?
+    public var isChaptersExpanded: Bool = false
+    public var currentSessionHasLocalAudioChunks: Bool = false
+    var committedTingwuOfficialJoinURL: String = ""
+    var committedTingwuOfficialJoinURLLoadFailed: Bool = false
+
+    // v1.4.1 Microphone Selection & Live Mic Tester
+    public var availableMicrophones: [AudioInputDeviceInfo] = []
+    public var isTestingMicrophone: Bool = false
+    public var micTestLevel: Float = 0
+    public var micTestStatusText: String = ""
+    public var micAuthorizationStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+    public var micPermissionStatusText: String = ""
+    var micTestCapture: MicrophoneCapture?
+    var micTestGeneration: UInt64 = 0
+
+    // v1.4.1 History Meeting Drawer
+    public var recentSessions: [SessionMetadata] = []
+    public var showHistoryDrawer: Bool = false
+    public var confirmDeleteSessionId: String? = nil
+
+    // v1.4.1 In-App Accelerated Live UI Replay Simulation
+    public var isReplaySimulating: Bool = false {
+        didSet {
+            if oldValue != isReplaySimulating {
+                notifyCollapsedNotchStateIfNeeded()
+            }
+        }
+    }
+    public var isReplayPaused: Bool = false
+    public var replaySpeed: Double = 10.0
+    public var replayProgressText: String = ""
+    public var replayMissingAINotice: String? = nil
+    var replayTask: Task<Void, Never>?
+    var replayGeneration: UInt64 = 0
+    var isReplayUsingLiveSidebar: Bool = false
+
+    // Callbacks for AppKit panel sync
+    public var onLayoutStateChanged: (@MainActor () -> Void)?
+    public var onSharingTypeChanged: (@MainActor (Bool) -> Void)?
+
+    var activeTingwuSession: TingwuStreamingSession?
+    var activeTingwuGeneration: UInt64 = 0
+    @ObservationIgnored var lastTingwuFinalEndOffsetByTrack: [SpeakerTrack: Double] = [:]
+    @ObservationIgnored var enqueuedBackfillChunkIds: Set<String> = []
+    @ObservationIgnored var historicalRecoverableDebounceTask: Task<Void, Never>?
+    let activeTingwuForwarderLock = OSAllocatedUnfairLock<TingwuStreamingSession?>(initialState: nil)
+    let tingwuTicketSourceLock = OSAllocatedUnfairLock<TingwuTicketSourceKind>(initialState: .auto)
+    var activeOfflineRefinementTask: Task<Void, Never>?
+    var activeOfflineRefinementGeneration: Int = 0
+    var elapsedTimer: Timer?
+    var toastDismissTask: Task<Void, Never>?
+    var highlightClearTask: Task<Void, Never>?
+    var bookmarkNudgeTask: Task<Void, Never>?
+    var activeLiveQATask: Task<Void, Never>?
+    var activeQAGeneration: Int = 0
+    var activeSummaryTask: Task<Void, Never>?
+    var activeSummaryGeneration: Int = 0
+    var lastSummarySessionId: String?
+    enum ActiveQABackendKind {
+        case webBridge
+        case openAI
+        case localCLI
+    }
+    var activeQABackend: ActiveQABackendKind?
+    var activeOpenAIRequestId: String?
+    var apiQASentChunkIdsBySession: [String: Set<String>] = [:]
+    var apiQASentBookmarkIdsBySession: [String: Set<String>] = [:]
+    var accumulatedActiveSeconds: TimeInterval = 0
+    var currentSegmentStartDate: Date?
+
+    public var dataDirectoryURL: URL {
+        store.baseDirectory
+    }
+
+    public init(
+        store: SessionStore = SessionStore(),
+        keychain: KeychainStore = KeychainStore()
+    ) {
+        self.store = store
+        self.keychain = keychain
+        self.secretsVault = KeychainSecretsVault(service: keychain.service)
+        self.audioPipeline = AudioPipeline()
+        self.mcpHandler = MCPProtocolHandler(store: store)
+        self.mcpAuditStore = MCPAccessAuditStore(baseDirectory: store.baseDirectory)
+        self.cardStore = CardStore(store: store)
+        self.knownTermsStore = KnownTermsStore(baseDirectory: store.baseDirectory)
+        self.sidebarEngine = SidebarInsightEngine(
+            knownTermsStore: self.knownTermsStore,
+            cardStore: self.cardStore
+        )
+        self.handoffDispatcher = AgentHandoffDispatcher(store: store)
+        self.copilotSessionManager = CopilotSessionManager(
+            store: store,
+            contextPackLoader: self.contextPackLoader
+        )
+        self.audioRetentionManager = AudioRetentionManager(store: store)
+    }
+
+    // MARK: - Bootstrap & Teardown
+
+    public func bootstrap() async {
+        do {
+            config = try await store.loadConfig()
+        } catch {
+            config = AppConfig()
+        }
+        let ticketSource = config.tingwuTicketSource
+        tingwuTicketSourceLock.withLock { $0 = ticketSource }
+
+        isRightSidebarVisible = config.sidebarVisibleByDefault
+        isWindowPinnedOnTop = config.workbenchAlwaysOnTop
+
+        let legacyPlaintextJoinURL = config.tingwuOfficialJoinURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let vaultResult = try secretsVault.loadOrMigrateAll()
+            let secrets = vaultResult.secrets
+            let partialFailures = Set(vaultResult.partialLegacyFailures)
+            let allLegacyReadsFailed = secrets.isEmpty && !partialFailures.isEmpty
+
+            vaultLoadFailed = allLegacyReadsFailed
+
+            committedASRTokenLoadFailed = partialFailures.contains(KeychainStore.asrTokenAccount)
+            committedASRToken = committedASRTokenLoadFailed ? "" : (secrets[KeychainStore.asrTokenAccount] ?? "")
+
+            committedOpenAIAPIKeyLoadFailed = partialFailures.contains(KeychainStore.openAICompatAPIKeyAccount)
+                || partialFailures.contains(KeychainStore.legacyOpenAICompatAPIKeyAccount)
+            committedOpenAIAPIKey = committedOpenAIAPIKeyLoadFailed
+                ? ""
+                : (secrets[KeychainStore.openAICompatAPIKeyAccount] ?? "")
+
+            var pendingVaultUpdates: [String: String] = [:]
+
+            let bridgeTokenLoadFailed = partialFailures.contains(KeychainStore.bridgePairingTokenAccount)
+            if let existingBridgeToken = secrets[KeychainStore.bridgePairingTokenAccount], !existingBridgeToken.isEmpty {
+                bridgePairingToken = existingBridgeToken
+                bridgeTokenAvailable = true
+            } else if bridgeTokenLoadFailed || allLegacyReadsFailed {
+                // Fallback ephemeral session token; never overwrite a failed legacy item or create a premature vault marker.
+                bridgePairingToken = KeychainStore.generateSecureHexToken(byteCount: 32)
+                bridgeTokenAvailable = true
+            } else {
+                let generated = KeychainStore.generateSecureHexToken(byteCount: 32)
+                bridgePairingToken = generated
+                bridgeTokenAvailable = true
+                pendingVaultUpdates[KeychainStore.bridgePairingTokenAccount] = generated
+            }
+
+            let mcpTokenLoadFailed = partialFailures.contains(KeychainStore.mcpAuthTokenAccount)
+            if let existingMCPToken = secrets[KeychainStore.mcpAuthTokenAccount], !existingMCPToken.isEmpty {
+                currentMCPAuthToken = existingMCPToken
+                mcpAuthTokenAvailable = true
+            } else if mcpTokenLoadFailed || allLegacyReadsFailed {
+                // Fallback ephemeral session token; never overwrite a failed legacy item or create a premature vault marker.
+                currentMCPAuthToken = KeychainStore.generateSecureHexToken(byteCount: 32)
+                mcpAuthTokenAvailable = true
+            } else {
+                let generated = KeychainStore.generateSecureHexToken(byteCount: 32)
+                currentMCPAuthToken = generated
+                mcpAuthTokenAvailable = true
+                pendingVaultUpdates[KeychainStore.mcpAuthTokenAccount] = generated
+            }
+
+            let tingwuPartialFailed = partialFailures.contains(KeychainStore.tingwuOfficialJoinURLAccount)
+            var shouldScrubLegacyPlaintextJoinURL = false
+            var migratingLegacyPlaintextJoinURL = false
+            if tingwuPartialFailed {
+                committedTingwuOfficialJoinURL = ""
+                committedTingwuOfficialJoinURLLoadFailed = true
+            } else if let storedJoinURL = secrets[KeychainStore.tingwuOfficialJoinURLAccount], !storedJoinURL.isEmpty {
+                committedTingwuOfficialJoinURL = storedJoinURL
+                committedTingwuOfficialJoinURLLoadFailed = false
+                shouldScrubLegacyPlaintextJoinURL = !config.tingwuOfficialJoinURL.isEmpty
+            } else if !legacyPlaintextJoinURL.isEmpty {
+                if allLegacyReadsFailed {
+                    // Defer migration while all legacy Keychain reads failed; preserve plaintext in config.json.
+                    committedTingwuOfficialJoinURL = ""
+                    committedTingwuOfficialJoinURLLoadFailed = true
+                } else {
+                    committedTingwuOfficialJoinURL = legacyPlaintextJoinURL
+                    committedTingwuOfficialJoinURLLoadFailed = false
+                    pendingVaultUpdates[KeychainStore.tingwuOfficialJoinURLAccount] = legacyPlaintextJoinURL
+                    migratingLegacyPlaintextJoinURL = true
+                }
+            } else {
+                committedTingwuOfficialJoinURL = ""
+                committedTingwuOfficialJoinURLLoadFailed = false
+                shouldScrubLegacyPlaintextJoinURL = !config.tingwuOfficialJoinURL.isEmpty
+            }
+
+            if !pendingVaultUpdates.isEmpty {
+                do {
+                    try secretsVault.update { vault in
+                        for (accountKey, secretValue) in pendingVaultUpdates {
+                            vault[accountKey] = secretValue
+                        }
+                    }
+                    if migratingLegacyPlaintextJoinURL {
+                        shouldScrubLegacyPlaintextJoinURL = true
+                    }
+                } catch {
+                    // Newly generated bridge/MCP tokens remain active as ephemeral in-memory session tokens.
+                    if migratingLegacyPlaintextJoinURL {
+                        // Preserve un-migrated plaintext in config.json if Keychain write failed.
+                        committedTingwuOfficialJoinURL = ""
+                        committedTingwuOfficialJoinURLLoadFailed = true
+                    }
+                }
+            }
+
+            if shouldScrubLegacyPlaintextJoinURL {
+                config.tingwuOfficialJoinURL = ""
+                try? await store.saveConfig(config)
+            }
+        } catch {
+            vaultLoadFailed = true
+            committedASRToken = ""
+            committedASRTokenLoadFailed = true
+            committedOpenAIAPIKey = ""
+            committedOpenAIAPIKeyLoadFailed = true
+            committedTingwuOfficialJoinURL = ""
+            committedTingwuOfficialJoinURLLoadFailed = true
+            // Fallback ephemeral session tokens if Keychain is temporarily locked; never log raw values.
+            bridgePairingToken = KeychainStore.generateSecureHexToken(byteCount: 32)
+            bridgeTokenAvailable = true
+            currentMCPAuthToken = KeychainStore.generateSecureHexToken(byteCount: 32)
+            mcpAuthTokenAvailable = true
+        }
+
+        if !currentMCPAuthToken.isEmpty {
+            try? await store.writeMCPTokenFile(currentMCPAuthToken)
+        }
+
+        await copilotSessionManager.setEgressAllowedProvider { [weak self] in
+            await MainActor.run {
+                !(self?.aiEgressDisabled ?? true)
+            }
+        }
+
+        await sidebarEngine.setStatusChangeHandler { [weak self] status in
+            await MainActor.run {
+                self?.sidebarStatus = status
+            }
+        }
+
+        isSlowLaneEnabled = config.proactiveRadarEnabled && config.defaultScenario.defaultSlowLaneEnabled
+        isSidebarPaused = !config.effectiveFastLaneEnabled(for: config.defaultScenario)
+            && !isSlowLaneEnabled
+        rebuildOpenAIBackend()
+        rebuildLocalCLIBackend()
+        settingsDraft.snapshot(
+            config: config,
+            asrToken: committedASRToken,
+            asrTokenLoadFailed: committedASRTokenLoadFailed,
+            openAIAPIKey: committedOpenAIAPIKey,
+            openAIAPIKeyLoadFailed: committedOpenAIAPIKeyLoadFailed,
+            tingwuOfficialJoinURL: committedTingwuOfficialJoinURL,
+            tingwuOfficialJoinURLLoadFailed: committedTingwuOfficialJoinURLLoadFailed,
+            isLocalCLIAvailable: isLocalCLIAvailable
+        )
+
+        activeOutputRoute = EchoGuard.detectDefaultOutputRoute()
+        refreshAvailableMicrophones()
+        onSharingTypeChanged?(config.hideFromScreenSharing)
+
+        // Normalize any crash-leftover `.recording` sessions on disk before loading latest session / history.
+        await normalizeCrashLeftoverRecordingSessions()
+
+        // Load latest session metadata, persisted cards, and token usage without starting capture.
+        if let latest = try? await store.loadLatestSession() {
+            currentSession = latest.metadata
+            replaceTranscriptState(segments: latest.segments, bookmarks: latest.bookmarks)
+            sessionTitleDraft = latest.metadata.title
+            isSlowLaneEnabled = config.proactiveRadarEnabled && latest.metadata.scenario.defaultSlowLaneEnabled
+            isSidebarPaused = latest.metadata.sidebarPaused
+            aiEgressDisabled = latest.metadata.aiEgressDisabled
+            isChaptersExpanded = !latest.metadata.chapters.isEmpty
+            await loadSessionCardsAndUsage(sessionId: latest.metadata.sessionId)
+            await refreshCurrentSessionLocalChunksFlag()
+        }
+        await refreshSessionHistory()
+
+        reloadContextPack()
+        await loadKnownTerms()
+        await configureTranscriptionQueue()
+        await recoverIncompleteChunksAcrossSessions()
+        await restartLocalMCPServerIfNeeded()
+        await restartLocalBridgeServerIfNeeded()
+        // NOTE (v1.3): Audio retention scan is intentionally NOT run in bootstrap()
+        // so 1-second cold-launch-to-record never prompts or blocks.
+    }
+
+    public func shutdown() async {
+        stopElapsedTimer()
+        historicalRecoverableDebounceTask?.cancel()
+        historicalRecoverableDebounceTask = nil
+        await stopMicrophoneTest()
+        await stopReplaySimulationInternal(showToastMessage: false)
+        cancelInFlightSessionTasks()
+        highlightClearTask?.cancel()
+        highlightClearTask = nil
+        await sidebarEngine.stop()
+        if isSessionActive {
+            pendingStopAfterTransition = false
+            recordingState = .stopping
+            await stopSessionInternal(triggerRetentionScan: false)
+        } else {
+            await audioPipeline.stop()
+            await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
+        }
+        if let queue = transcriptionQueue {
+            await queue.stop()
+        }
+        try? await store.flushAllPendingTranscriptMarkdown()
+        if let server = mcpServer {
+            await server.stop()
+            mcpServer = nil
+            mcpServerRunning = false
+        }
+        if let bridge = bridgeServer {
+            await bridge.stop()
+            bridgeServer = nil
+            bridgeServerRunning = false
+            bridgeStatus = .disconnected
+        }
+    }
+
+
+    // MARK: - Derived Properties
+
+    public var elapsedSeconds: TimeInterval {
+        get { clockState.elapsedSeconds }
+        set { clockState.elapsedSeconds = newValue }
+    }
+
+    public var formattedElapsedTime: String {
+        clockState.formattedElapsedTime
+    }
+
+    public var isRecording: Bool {
+        recordingState == .recording
+    }
+
+    public var isPaused: Bool {
+        recordingState == .paused
+    }
+
+    public var isTransitioningSession: Bool {
+        switch recordingState {
+        case .starting, .pausing, .switching, .stopping:
+            return true
+        case .idle, .recording, .paused:
+            return false
+        }
+    }
+
+    public var isSessionActive: Bool {
+        recordingState != .idle
+    }
+
+    public var shouldShowActiveNotchEars: Bool {
+        isRecording
+            || isPaused
+            || recordingState == .starting
+            || recordingState == .pausing
+            || recordingState == .switching
+            || isReplaySimulating
+            || unreadCautionCardsCount > 0
+            || showBookmarkBar
+    }
+
+    private func notifyCollapsedNotchStateIfNeeded() {
+        guard !isExpanded else { return }
+        onLayoutStateChanged?()
+    }
+
+    public var activeRecordingMode: RecordingMode {
+        isSessionActive ? (currentSession?.audioMode ?? config.recordingMode) : config.recordingMode
+    }
+
+    public var activeScenario: ScenarioProfile {
+        isSessionActive ? (currentSession?.scenario ?? config.defaultScenario) : config.defaultScenario
+    }
+
+    public var isEchoGuardEffective: Bool {
+        EchoGuard.shouldApplyEchoSuppression(mode: config.echoGuardMode, route: activeOutputRoute)
+    }
+
+    public var hasActiveAlert: Bool {
+        silenceNudgeActive || warningBanner != nil || recoverableChunksCount > 0
+    }
+
+    public var isAnyAIEngineReady: Bool {
+        isSidebarChannelAvailable || activeLocalCLIBackend != nil
+    }
+
+    public var shouldShowReadinessGuide: Bool {
+        !readinessBannerDismissed
+            && !aiEgressDisabled
+            && (!isAnyAIEngineReady || !isMicrophoneReady || isActiveMicrophoneLikelyVirtualOrRemote)
+    }
+
+    public func dismissReadinessGuide() {
+        readinessBannerDismissed = true
+    }
+
+    // MARK: - HUD Layout, Sidebar Controls & Micro-Bookmarks
+
+    public func toggleExpanded() {
+        if isExpanded && !isWindowPinnedOnTop && isStandardWindowHidden {
+            isStandardWindowHidden = false
+            if unreadCautionCardsCount > 0 {
+                unreadCautionCardsCount = 0
+            }
+            onLayoutStateChanged?()
+            return
+        }
+        if isExpanded {
+            collapseToPill()
+        } else {
+            isExpanded = true
+            isStandardWindowHidden = false
+            if unreadCautionCardsCount > 0 {
+                unreadCautionCardsCount = 0
+            }
+            onLayoutStateChanged?()
+        }
+    }
+
+    public func collapseToPill() {
+        guard isExpanded || isMaximized || isStandardWindowHidden else { return }
+        isExpanded = false
+        isMaximized = false
+        isStandardWindowHidden = false
+        showBookmarkBar = false
+        showContextFilesPopover = false
+        showBoundDirsPopover = false
+        onLayoutStateChanged?()
+    }
+
+    public var isEffectivelyPinnedOnTop: Bool {
+        !isExpanded || (isWindowPinnedOnTop && !isMaximized)
+    }
+
+    public func toggleWindowPinnedOnTop() {
+        if !isExpanded {
+            isExpanded = true
+            isMaximized = false
+            isStandardWindowHidden = false
+            isWindowPinnedOnTop.toggle()
+            if unreadCautionCardsCount > 0 {
+                unreadCautionCardsCount = 0
+            }
+        } else {
+            isMaximized = false
+            isStandardWindowHidden = false
+            isWindowPinnedOnTop.toggle()
+        }
+        config.workbenchAlwaysOnTop = isWindowPinnedOnTop
+        settingsDraft.syncLiveConfigField(\.workbenchAlwaysOnTop, newValue: isWindowPinnedOnTop)
+        Task { try? await store.saveConfig(config) }
+        onLayoutStateChanged?()
+        showToast(
+            isWindowPinnedOnTop
+                ? "已切换为置顶浮窗模式（刘海胶囊 + 始终浮于最前）"
+                : "已切换为普通窗口模式（带原生红黄绿最小化/最大化栏，支持 ⌘Tab）"
+        )
+    }
+
+    public func toggleMaximized() {
+        if !isWindowPinnedOnTop {
+            // Standard macOS Window Mode: delegate ⌘⇧F to native NSWindow zoom / exit fullscreen.
+            let wasCollapsedOrHidden = !isExpanded || isStandardWindowHidden
+            isExpanded = true
+            isMaximized = false
+            isStandardWindowHidden = false
+            if unreadCautionCardsCount > 0 {
+                unreadCautionCardsCount = 0
+            }
+            if wasCollapsedOrHidden {
+                onLayoutStateChanged?()
+            }
+            onToggleStandardWindowZoom?()
+            return
+        }
+        isStandardWindowHidden = false
+        if !isExpanded {
+            isExpanded = true
+            isMaximized = true
+            if unreadCautionCardsCount > 0 {
+                unreadCautionCardsCount = 0
+            }
+        } else {
+            isMaximized.toggle()
+        }
+        onLayoutStateChanged?()
+    }
+
+    public func toggleRightSidebarVisible() {
+        isRightSidebarVisible.toggle()
+        config.sidebarVisibleByDefault = isRightSidebarVisible
+        settingsDraft.syncLiveConfigField(\.sidebarVisibleByDefault, newValue: isRightSidebarVisible)
+        Task { try? await store.saveConfig(config) }
+    }
+
+    func buildCurrentLoadedSession() -> LoadedSession? {
+        guard let meta = currentSession else { return nil }
+        let dir = store.baseDirectory
+            .appendingPathComponent("sessions", isDirectory: true)
+            .appendingPathComponent(meta.sessionId, isDirectory: true)
+        return LoadedSession(
+            metadata: meta,
+            segments: segments,
+            bookmarks: bookmarks,
+            directoryURL: dir
+        )
+    }
+
+    func writeToPasteboard(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    public func showToast(_ message: String) {
+        toastMessage = message
+        toastDismissTask?.cancel()
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            if self.toastMessage == message {
+                self.toastMessage = nil
+            }
+        }
+    }
+
+}

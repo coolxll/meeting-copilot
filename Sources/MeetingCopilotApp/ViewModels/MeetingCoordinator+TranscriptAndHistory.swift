@@ -1,0 +1,879 @@
+import AppKit
+import Foundation
+import MeetingCopilotCore
+
+extension MeetingCoordinator {
+    public var visibleSegments: [TranscriptSegment] {
+        cachedVisibleSegments
+    }
+
+    public var pendingChunksCount: Int {
+        cachedPendingChunksCount
+    }
+
+    public var failedChunksCount: Int {
+        cachedFailedChunksCount
+    }
+
+    public var recoverableChunksCount: Int {
+        let currentCount = isSessionActive ? cachedFailedChunksCount : cachedSessionInactiveRecoverableCount
+        return currentCount + historicalRecoverableChunksCount
+    }
+
+    public var activeBoundDirs: [String] {
+        if let session = currentSession {
+            return session.boundDirs
+        }
+        return config.boundDirs
+    }
+
+    public var activeContextFiles: [String] {
+        if let session = currentSession {
+            return session.contextFiles
+        }
+        return config.attachedContextFiles
+    }
+
+    public var isContextPackTruncated: Bool {
+        guard let pack = loadedContextPack else { return false }
+        return pack.wasTotalTruncated || pack.loadedFiles.contains(where: \.wasTruncated)
+    }
+
+    public var currentSelection: TranscriptSelection? {
+        if isTextSelectionMode {
+            return dragSelectedTextSelection
+        }
+        guard !selectedSegmentIds.isEmpty else { return nil }
+        let matched = visibleSegments.filter { selectedSegmentIds.contains($0.chunkId) }
+        return TranscriptSelection.from(segments: matched)
+    }
+
+    public var hasSelection: Bool {
+        currentSelection != nil
+    }
+
+    public func openBookmarkBar() {
+        if !isExpanded {
+            isExpanded = true
+        }
+        isStandardWindowHidden = false
+        showBookmarkBar = true
+        onLayoutStateChanged?()
+    }
+
+    public func toggleBookmarkBar() {
+        if !isExpanded || isStandardWindowHidden {
+            isExpanded = true
+            isStandardWindowHidden = false
+            showBookmarkBar = true
+        } else {
+            showBookmarkBar.toggle()
+        }
+        onLayoutStateChanged?()
+    }
+
+    public func submitBookmark(noteOverride: String? = nil) async {
+        guard let session = currentSession else {
+            showToast("请先开始一场会议录制")
+            return
+        }
+        let rawNote = noteOverride ?? bookmarkDraft
+        let cleanNote = rawNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let now = Date()
+        let bm = Bookmark(
+            id: "bm_\(String(format: "%02d", bookmarks.count + 1))_\(UUID().uuidString.prefix(4))",
+            offsetSec: sessionTimelineOffset(for: session, now: now),
+            note: cleanNote.isEmpty ? "重点标记" : cleanNote,
+            createdAt: now
+        )
+        do {
+            try await store.appendBookmark(bm, sessionId: session.sessionId)
+            appendBookmarkInMemory(bm)
+            bookmarkDraft = ""
+            showBookmarkBar = false
+            onLayoutStateChanged?()
+            showToast("🔖 已打微书签：\(bm.note)")
+
+            // Immediately nudge Slow Lane on new ⌥B bookmark when sidebar slow lane is active.
+            let slowLocalCLIReady = config.slowLaneChannel == .localCLI && activeLocalCLIBackend != nil
+            if isRecording,
+               !isSidebarPaused,
+               !aiEgressDisabled,
+               isSlowLaneEnabled,
+               (openAIBackend != nil || slowLocalCLIReady || config.slowLaneChannel.webProviderID != nil),
+               let loaded = buildCurrentLoadedSession() {
+                let targetSessionId = loaded.metadata.sessionId
+                let backend = openAIBackend
+                let cliBackend: (any SidebarInsightBackend)? = activeLocalCLIBackend
+                let contextSummary = loadedContextPack?.formattedBlock
+                let glossary = config.domainGlossary
+                let slowModelOverride = config.effectiveSlowModel
+                let webEvaluator = makeSidebarWebEvaluator()
+                let onChannelNotice: @Sendable (String) async -> Void = { [weak self] msg in
+                    await MainActor.run {
+                        self?.showToast(msg)
+                    }
+                }
+                bookmarkNudgeTask?.cancel()
+                bookmarkNudgeTask = Task { [weak self] in
+                    guard let self else { return }
+                    let newCards = await self.sidebarEngine.nudgeForNewBookmark(
+                        session: loaded,
+                        backend: backend,
+                        localCLIBackend: cliBackend,
+                        webEvaluator: webEvaluator,
+                        contextSummary: contextSummary,
+                        glossary: glossary,
+                        modelOverride: slowModelOverride,
+                        onChannelNotice: onChannelNotice
+                    )
+                    guard !Task.isCancelled else { return }
+                    if !newCards.isEmpty {
+                        await MainActor.run {
+                            self.handleEmittedSidebarCards(newCards, sessionId: targetSessionId)
+                        }
+                    }
+                    await self.refreshSessionUsageSummary()
+                }
+            }
+        } catch {
+            showToast("写入微书签失败：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Left Column Selection & Card Jump-Back
+
+    public func toggleTextSelectionMode(_ enabled: Bool) {
+        guard isTextSelectionMode != enabled else { return }
+        isTextSelectionMode = enabled
+        clearSelection()
+    }
+
+    public func handleSegmentClick(_ segment: TranscriptSegment, isShift: Bool, isCommand: Bool) {
+        let visible = visibleSegments
+        guard visible.contains(where: { $0.chunkId == segment.chunkId }) else { return }
+
+        if isShift,
+           let anchorId = lastClickedSegmentId,
+           let anchorIdx = visible.firstIndex(where: { $0.chunkId == anchorId }),
+           let targetIdx = visible.firstIndex(where: { $0.chunkId == segment.chunkId }) {
+            let low = min(anchorIdx, targetIdx)
+            let high = max(anchorIdx, targetIdx)
+            selectedSegmentIds = Set(visible[low...high].map(\.chunkId))
+        } else if isCommand {
+            if selectedSegmentIds.contains(segment.chunkId) {
+                selectedSegmentIds.remove(segment.chunkId)
+            } else {
+                selectedSegmentIds.insert(segment.chunkId)
+            }
+            lastClickedSegmentId = segment.chunkId
+        } else {
+            if selectedSegmentIds.count == 1 && selectedSegmentIds.contains(segment.chunkId) {
+                selectedSegmentIds.removeAll()
+                lastClickedSegmentId = nil
+            } else {
+                selectedSegmentIds = [segment.chunkId]
+                lastClickedSegmentId = segment.chunkId
+            }
+        }
+        dragSelectedTextSelection = nil
+    }
+
+    public func setDragTextSelection(_ selection: TranscriptSelection?) {
+        dragSelectedTextSelection = selection
+    }
+
+    public func clearSelection() {
+        selectedSegmentIds.removeAll()
+        lastClickedSegmentId = nil
+        dragSelectedTextSelection = nil
+        selectionClearToken &+= 1
+    }
+
+    public func enableAutoScroll() {
+        isAutoScrollEnabled = true
+        scrollJumpRequest = nil
+    }
+
+    public func jumpToCardAnchor(_ card: InsightCard) {
+        let range = card.anchor.sequenceRange
+        let visible = visibleSegments
+
+        let sequenceCandidate = visible.first(where: { range.contains($0.sequence) })
+        let sequenceStillMatchesTimeline: Bool
+        if sequenceCandidate != nil, currentSession?.offlineRefinedAt == nil {
+            sequenceStillMatchesTimeline = true
+        } else if let seqSeg = sequenceCandidate {
+            sequenceStillMatchesTimeline = abs(seqSeg.startOffsetSec - card.anchor.startOffsetSec) <= 8.0
+        } else {
+            sequenceStillMatchesTimeline = false
+        }
+
+        let matchedSegment: TranscriptSegment?
+        let resolvedRange: ClosedRange<Int>
+        if sequenceStillMatchesTimeline, let seqSeg = sequenceCandidate {
+            matchedSegment = seqSeg
+            resolvedRange = range
+        } else if let timeSeg = visible.min(by: {
+            abs($0.startOffsetSec - card.anchor.startOffsetSec) < abs($1.startOffsetSec - card.anchor.startOffsetSec)
+        }) {
+            matchedSegment = timeSeg
+            resolvedRange = timeSeg.sequence...timeSeg.sequence
+        } else {
+            matchedSegment = nil
+            resolvedRange = range
+        }
+
+        isAutoScrollEnabled = false
+        scrollJumpRequest = ScrollJumpRequest(
+            sequenceStart: resolvedRange.lowerBound,
+            sequenceEnd: resolvedRange.upperBound,
+            chunkId: matchedSegment?.chunkId
+        )
+        highlightedSequenceRange = resolvedRange
+
+        highlightClearTask?.cancel()
+        highlightClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            guard !Task.isCancelled else { return }
+            self?.highlightedSequenceRange = nil
+        }
+    }
+
+    public func jumpToChapter(_ chapter: MeetingChapter) {
+        let targetSec = Double(chapter.startMs) / 1000.0
+        let visible = visibleSegments
+        guard !visible.isEmpty else { return }
+
+        let matched = visible.first(where: { $0.endOffsetSec >= targetSec - 0.5 })
+            ?? visible.min(by: {
+                abs($0.startOffsetSec - targetSec) < abs($1.startOffsetSec - targetSec)
+            })
+        guard let matched else { return }
+
+        let endSec = Double(chapter.endMs) / 1000.0
+        let endMatched = visible.last(where: { $0.startOffsetSec <= max(targetSec, endSec) })
+        let seqEnd = max(matched.sequence, endMatched?.sequence ?? matched.sequence)
+
+        isAutoScrollEnabled = false
+        scrollJumpRequest = ScrollJumpRequest(
+            sequenceStart: matched.sequence,
+            sequenceEnd: seqEnd,
+            chunkId: matched.chunkId
+        )
+        highlightedSequenceRange = matched.sequence...matched.sequence
+
+        highlightClearTask?.cancel()
+        highlightClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            guard !Task.isCancelled else { return }
+            self?.highlightedSequenceRange = nil
+        }
+    }
+
+    // MARK: - Multi-Directory Workspace Binding & Pre-Meeting Context Files
+
+    public func pickBoundDirectories() {
+        let panel = NSOpenPanel()
+        panel.title = "绑定本地项目目录（支持多选，首个为主目录）"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK {
+            let incoming = panel.urls.map(\.path)
+            let merged = SessionMetadata.normalizePathList(activeBoundDirs + incoming)
+            applyBoundDirs(merged)
+            showToast("已绑定 \(merged.count) 个本地目录")
+        }
+    }
+
+    public func removeBoundDirectory(_ path: String) {
+        let updated = activeBoundDirs.filter { $0 != path }
+        applyBoundDirs(updated)
+    }
+
+    public func promoteBoundDirectoryToPrimary(_ path: String) {
+        var dirs = activeBoundDirs.filter { $0 != path }
+        dirs.insert(path, at: 0)
+        applyBoundDirs(dirs)
+        showToast("已设为主目录：\(URL(fileURLWithPath: path).lastPathComponent)")
+    }
+
+    func applyBoundDirs(_ dirs: [String]) {
+        let normalized = SessionMetadata.normalizePathList(dirs)
+        config.boundDirs = normalized
+        settingsDraft.syncLiveConfigField(\.boundDirs, newValue: normalized, forceUpdateDraft: true)
+        if var meta = currentSession {
+            meta.boundDirs = normalized
+            currentSession = meta
+            Task { try? await store.updateSessionMetadata(meta) }
+        }
+        Task { try? await store.saveConfig(config) }
+        reloadContextPack()
+    }
+
+    public func pickContextFiles() {
+        let panel = NSOpenPanel()
+        panel.title = "选择会前挂载的本地纯文本/Markdown/源码文件"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK {
+            let existing = activeContextFiles
+            let merged = SessionMetadata.normalizePathList(existing + panel.urls.map(\.path))
+            let added = max(0, merged.count - existing.count)
+            applyContextFiles(merged)
+            if added > 0 {
+                showToast("已挂载 \(added) 个会前参考文件")
+            }
+        }
+    }
+
+    public func removeContextFile(_ path: String) {
+        let updated = activeContextFiles.filter { $0 != path }
+        applyContextFiles(updated)
+    }
+
+    func applyContextFiles(_ files: [String]) {
+        let normalized = SessionMetadata.normalizePathList(files)
+        config.attachedContextFiles = normalized
+        settingsDraft.syncLiveConfigField(\.attachedContextFiles, newValue: normalized, forceUpdateDraft: true)
+        if var meta = currentSession {
+            meta.contextFiles = normalized
+            currentSession = meta
+            Task { try? await store.updateSessionMetadata(meta) }
+        }
+        Task { try? await store.saveConfig(config) }
+        reloadContextPack()
+    }
+
+    public func reloadContextPack() {
+        loadedContextPack = contextPackLoader.load(
+            filePaths: activeContextFiles,
+            preMeetingText: currentSession?.preMeetingContext ?? config.preMeetingContext,
+            boundDirs: activeBoundDirs
+        )
+    }
+
+    func upsertSegment(_ segment: TranscriptSegment, sessionId: String) {
+        guard currentSession?.sessionId == sessionId else {
+            if segment.status == .done || segment.status == .failed || segment.status == .skippedEmpty {
+                scheduleRefreshHistoricalRecoverableCount()
+            }
+            return
+        }
+
+        if let existingIdx = segmentIndexByChunkId[segment.chunkId],
+           existingIdx < segments.count,
+           segments[existingIdx].chunkId == segment.chunkId {
+            let previous = segments[existingIdx]
+            if previous == segment {
+                return
+            }
+
+            let prevOrderOk = (existingIdx == 0) || !Self.segmentComesBefore(segment, segments[existingIdx - 1])
+            let nextOrderOk = (existingIdx + 1 >= segments.count) || !Self.segmentComesBefore(segments[existingIdx + 1], segment)
+            if prevOrderOk && nextOrderOk {
+                segments[existingIdx] = segment
+                applySegmentCounterDelta(removing: previous, adding: segment)
+                updateVisibleSegmentInPlace(previous: previous, updated: segment)
+                updateTimelineSegmentInPlace(previous: previous, updated: segment)
+                transcriptRevision &+= 1
+                return
+            }
+
+            // Rare out-of-order timestamp shift on an existing segment
+            segments.remove(at: existingIdx)
+            let insertIdx = binarySearchSegmentInsertIndex(for: segment)
+            segments.insert(segment, at: insertIdx)
+            rebuildSegmentIndexMap(from: min(existingIdx, insertIdx))
+            rebuildTranscriptCaches()
+            transcriptRevision &+= 1
+            return
+        }
+
+        // New segment: O(1) tail append when chronological (common path)
+        if let last = segments.last, Self.segmentComesBefore(segment, last) {
+            let insertIdx = binarySearchSegmentInsertIndex(for: segment)
+            segments.insert(segment, at: insertIdx)
+            rebuildSegmentIndexMap(from: insertIdx)
+            applySegmentCounterDelta(removing: nil, adding: segment)
+            if segment.isVisibleInTranscript {
+                insertVisibleSegmentSorted(segment)
+            }
+            if isSegmentIncludedInTimeline(segment, isSessionActive: isSessionActive) {
+                insertTimelineItemSorted(.segment(segment))
+            }
+        } else {
+            let newIdx = segments.count
+            segments.append(segment)
+            segmentIndexByChunkId[segment.chunkId] = newIdx
+            applySegmentCounterDelta(removing: nil, adding: segment)
+            if segment.isVisibleInTranscript {
+                cachedVisibleSegments.append(segment)
+            }
+            if isSegmentIncludedInTimeline(segment, isSessionActive: isSessionActive) {
+                let item = TranscriptTimelineItem.segment(segment)
+                if let lastItem = cachedTimelineItems.last, Self.timelineItemComesBefore(item, lastItem) {
+                    insertTimelineItemSorted(item)
+                } else {
+                    cachedTimelineItems.append(item)
+                }
+            }
+        }
+        transcriptRevision &+= 1
+    }
+
+    // MARK: - Indexed Transcript & Card Caches
+
+    static func segmentComesBefore(_ lhs: TranscriptSegment, _ rhs: TranscriptSegment) -> Bool {
+        if abs(lhs.startOffsetSec - rhs.startOffsetSec) > 0.001 {
+            return lhs.startOffsetSec < rhs.startOffsetSec
+        }
+        if lhs.sequence != rhs.sequence {
+            return lhs.sequence < rhs.sequence
+        }
+        return lhs.chunkId < rhs.chunkId
+    }
+
+    static func bookmarkComesBefore(_ lhs: Bookmark, _ rhs: Bookmark) -> Bool {
+        if abs(lhs.offsetSec - rhs.offsetSec) > 0.001 {
+            return lhs.offsetSec < rhs.offsetSec
+        }
+        if lhs.createdAt != rhs.createdAt {
+            return lhs.createdAt < rhs.createdAt
+        }
+        return lhs.id < rhs.id
+    }
+
+    public static func timelineItemComesBefore(_ lhs: TranscriptTimelineItem, _ rhs: TranscriptTimelineItem) -> Bool {
+        if abs(lhs.offsetSec - rhs.offsetSec) > 0.001 {
+            return lhs.offsetSec < rhs.offsetSec
+        }
+        if lhs.tieBreaker != rhs.tieBreaker {
+            return lhs.tieBreaker < rhs.tieBreaker
+        }
+        return lhs.id < rhs.id
+    }
+
+    func isSegmentIncludedInTimeline(_ seg: TranscriptSegment, isSessionActive: Bool) -> Bool {
+        seg.isVisibleInTranscript
+            || seg.status == .failed
+            || seg.status == .transcribing
+            || (!isSessionActive && seg.status == .pending)
+    }
+
+    func replaceTranscriptState(segments newSegments: [TranscriptSegment], bookmarks newBookmarks: [Bookmark]) {
+        var sortedSegments = newSegments
+        var segmentsAlreadySorted = true
+        if sortedSegments.count > 1 {
+            for i in 1..<sortedSegments.count {
+                if Self.segmentComesBefore(sortedSegments[i], sortedSegments[i - 1]) {
+                    segmentsAlreadySorted = false
+                    break
+                }
+            }
+        }
+        if !segmentsAlreadySorted {
+            sortedSegments.sort(by: Self.segmentComesBefore)
+        }
+
+        var sortedBookmarks = newBookmarks
+        var bookmarksAlreadySorted = true
+        if sortedBookmarks.count > 1 {
+            for i in 1..<sortedBookmarks.count {
+                if Self.bookmarkComesBefore(sortedBookmarks[i], sortedBookmarks[i - 1]) {
+                    bookmarksAlreadySorted = false
+                    break
+                }
+            }
+        }
+        if !bookmarksAlreadySorted {
+            sortedBookmarks.sort(by: Self.bookmarkComesBefore)
+        }
+
+        segments = sortedSegments
+        bookmarks = sortedBookmarks
+        rebuildSegmentIndexMap(from: 0)
+        rebuildTranscriptCaches()
+        transcriptRevision &+= 1
+    }
+
+    func appendBookmarkInMemory(_ bookmark: Bookmark) {
+        if let last = bookmarks.last, Self.bookmarkComesBefore(bookmark, last) {
+            var lo = 0
+            var hi = bookmarks.count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if Self.bookmarkComesBefore(bookmarks[mid], bookmark) {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            bookmarks.insert(bookmark, at: lo)
+        } else {
+            bookmarks.append(bookmark)
+        }
+        let item = TranscriptTimelineItem.bookmark(bookmark)
+        if let lastItem = cachedTimelineItems.last, Self.timelineItemComesBefore(item, lastItem) {
+            insertTimelineItemSorted(item)
+        } else {
+            cachedTimelineItems.append(item)
+        }
+        transcriptRevision &+= 1
+    }
+
+    func rebuildSegmentIndexMap(from startIndex: Int) {
+        if startIndex <= 0 {
+            segmentIndexByChunkId.removeAll(keepingCapacity: true)
+            segmentIndexByChunkId.reserveCapacity(segments.count)
+            for (idx, seg) in segments.enumerated() {
+                segmentIndexByChunkId[seg.chunkId] = idx
+            }
+        } else {
+            for idx in startIndex..<segments.count {
+                segmentIndexByChunkId[segments[idx].chunkId] = idx
+            }
+        }
+    }
+
+    func binarySearchSegmentInsertIndex(for segment: TranscriptSegment) -> Int {
+        var lo = 0
+        var hi = segments.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if Self.segmentComesBefore(segments[mid], segment) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    func insertVisibleSegmentSorted(_ segment: TranscriptSegment) {
+        var lo = 0
+        var hi = cachedVisibleSegments.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if Self.segmentComesBefore(cachedVisibleSegments[mid], segment) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        cachedVisibleSegments.insert(segment, at: lo)
+    }
+
+    func insertTimelineItemSorted(_ item: TranscriptTimelineItem) {
+        var lo = 0
+        var hi = cachedTimelineItems.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if Self.timelineItemComesBefore(cachedTimelineItems[mid], item) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        cachedTimelineItems.insert(item, at: lo)
+    }
+
+    func applySegmentCounterDelta(removing previous: TranscriptSegment?, adding current: TranscriptSegment) {
+        if let previous {
+            if previous.status == .pending || previous.status == .transcribing {
+                cachedPendingChunksCount = max(0, cachedPendingChunksCount - 1)
+            }
+            if previous.status == .failed {
+                cachedFailedChunksCount = max(0, cachedFailedChunksCount - 1)
+            }
+            if previous.status == .failed || previous.status == .pending || previous.status == .transcribing {
+                cachedSessionInactiveRecoverableCount = max(0, cachedSessionInactiveRecoverableCount - 1)
+            }
+        }
+        if current.status == .pending || current.status == .transcribing {
+            cachedPendingChunksCount += 1
+        }
+        if current.status == .failed {
+            cachedFailedChunksCount += 1
+        }
+        if current.status == .failed || current.status == .pending || current.status == .transcribing {
+            cachedSessionInactiveRecoverableCount += 1
+        }
+    }
+
+    func updateVisibleSegmentInPlace(previous: TranscriptSegment, updated: TranscriptSegment) {
+        let wasVisible = previous.isVisibleInTranscript
+        let isVisible = updated.isVisibleInTranscript
+        if wasVisible && isVisible {
+            if let idx = cachedVisibleSegments.lastIndex(where: { $0.chunkId == updated.chunkId }) {
+                cachedVisibleSegments[idx] = updated
+            } else {
+                insertVisibleSegmentSorted(updated)
+            }
+        } else if !wasVisible && isVisible {
+            if let last = cachedVisibleSegments.last, Self.segmentComesBefore(updated, last) {
+                insertVisibleSegmentSorted(updated)
+            } else {
+                cachedVisibleSegments.append(updated)
+            }
+        } else if wasVisible && !isVisible {
+            if let idx = cachedVisibleSegments.lastIndex(where: { $0.chunkId == updated.chunkId }) {
+                cachedVisibleSegments.remove(at: idx)
+            }
+        }
+    }
+
+    func updateTimelineSegmentInPlace(previous: TranscriptSegment, updated: TranscriptSegment) {
+        let active = isSessionActive
+        let wasIncluded = isSegmentIncludedInTimeline(previous, isSessionActive: active)
+        let isIncluded = isSegmentIncludedInTimeline(updated, isSessionActive: active)
+        let targetId = "seg_\(updated.chunkId)"
+
+        if wasIncluded && isIncluded {
+            if let idx = cachedTimelineItems.lastIndex(where: { $0.id == targetId }) {
+                cachedTimelineItems[idx] = .segment(updated)
+            } else {
+                insertTimelineItemSorted(.segment(updated))
+            }
+        } else if !wasIncluded && isIncluded {
+            let item = TranscriptTimelineItem.segment(updated)
+            if let last = cachedTimelineItems.last, Self.timelineItemComesBefore(item, last) {
+                insertTimelineItemSorted(item)
+            } else {
+                cachedTimelineItems.append(item)
+            }
+        } else if wasIncluded && !isIncluded {
+            if let idx = cachedTimelineItems.lastIndex(where: { $0.id == targetId }) {
+                cachedTimelineItems.remove(at: idx)
+            }
+        }
+    }
+
+    func rebuildTranscriptCaches() {
+        var visible: [TranscriptSegment] = []
+        visible.reserveCapacity(segments.count)
+        var pending = 0
+        var failed = 0
+        var inactiveRecoverable = 0
+
+        for seg in segments {
+            if seg.isVisibleInTranscript {
+                visible.append(seg)
+            }
+            if seg.status == .pending || seg.status == .transcribing {
+                pending += 1
+                inactiveRecoverable += 1
+            } else if seg.status == .failed {
+                failed += 1
+                inactiveRecoverable += 1
+            }
+        }
+
+        cachedVisibleSegments = visible
+        cachedPendingChunksCount = pending
+        cachedFailedChunksCount = failed
+        cachedSessionInactiveRecoverableCount = inactiveRecoverable
+        cachedTimelineSessionActive = isSessionActive
+        rebuildTimelineItemsCache()
+    }
+
+    func rebuildTimelineItemsCache() {
+        let active = isSessionActive
+        var merged: [TranscriptTimelineItem] = []
+        merged.reserveCapacity(segments.count + bookmarks.count)
+
+        var segIdx = 0
+        var bmIdx = 0
+        while segIdx < segments.count || bmIdx < bookmarks.count {
+            while segIdx < segments.count && !isSegmentIncludedInTimeline(segments[segIdx], isSessionActive: active) {
+                segIdx += 1
+            }
+            if segIdx < segments.count && bmIdx < bookmarks.count {
+                let segItem = TranscriptTimelineItem.segment(segments[segIdx])
+                let bmItem = TranscriptTimelineItem.bookmark(bookmarks[bmIdx])
+                if Self.timelineItemComesBefore(bmItem, segItem) {
+                    merged.append(bmItem)
+                    bmIdx += 1
+                } else {
+                    merged.append(segItem)
+                    segIdx += 1
+                }
+            } else if segIdx < segments.count {
+                merged.append(.segment(segments[segIdx]))
+                segIdx += 1
+            } else if bmIdx < bookmarks.count {
+                merged.append(.bookmark(bookmarks[bmIdx]))
+                bmIdx += 1
+            }
+        }
+
+        cachedTimelineItems = merged
+    }
+
+    func syncTimelineForSessionActivityChange() {
+        let active = isSessionActive
+        guard active != cachedTimelineSessionActive else { return }
+        cachedTimelineSessionActive = active
+        if cachedPendingChunksCount > 0 || cachedSessionInactiveRecoverableCount > 0 {
+            rebuildTimelineItemsCache()
+            transcriptRevision &+= 1
+        }
+    }
+
+    // MARK: - History Meeting Drawer & Safe Trash Deletion (v1.4.1)
+
+    public func refreshSessionHistory() async {
+        recentSessions = (try? await store.listSessions(limit: 50)) ?? []
+    }
+
+    public func toggleHistoryDrawer() {
+        showHistoryDrawer.toggle()
+        confirmDeleteSessionId = nil
+        if showHistoryDrawer {
+            Task { await refreshSessionHistory() }
+        }
+    }
+
+    public func selectHistoricalSession(_ sessionId: String) async {
+        guard !isSessionActive && !isReplaySimulating else {
+            showToast("请先停止当前录制或演练，再切换历史会议")
+            return
+        }
+
+        do {
+            let loaded = try await store.loadSession(sessionId: sessionId)
+            guard !isSessionActive && !isReplaySimulating else {
+                return
+            }
+            cancelInFlightSessionTasks()
+            highlightClearTask?.cancel()
+            highlightClearTask = nil
+            highlightedSequenceRange = nil
+            scrollJumpRequest = nil
+            clearSelection()
+
+            currentSession = loaded.metadata
+            replaceTranscriptState(segments: loaded.segments, bookmarks: loaded.bookmarks)
+            lastTingwuFinalEndOffsetByTrack = [:]
+            enqueuedBackfillChunkIds = []
+            sessionTitleDraft = loaded.metadata.title
+            isSlowLaneEnabled = config.proactiveRadarEnabled && loaded.metadata.scenario.defaultSlowLaneEnabled
+            isSidebarPaused = loaded.metadata.sidebarPaused
+            aiEgressDisabled = loaded.metadata.aiEgressDisabled
+            isChaptersExpanded = !loaded.metadata.chapters.isEmpty
+            liveDraftCaptions = [:]
+            dragSelectedTextSelection = nil
+            followUpDraft = ""
+            liveQACard = nil
+            lastQARetryContext = nil
+            selectedProviderTabByCard = [:]
+            unreadCautionCardsCount = 0
+            lastSummaryResult = nil
+            lastSummarySessionId = nil
+            warningBanner = nil
+            silenceNudgeActive = false
+            tingwuStatusNotice = nil
+            replayMissingAINotice = nil
+            confirmDeleteSessionId = nil
+
+            let segDuration = loaded.segments.map(\.endOffsetSec).max() ?? 0
+            let wallDuration: TimeInterval
+            if let endedAt = loaded.metadata.endedAt {
+                wallDuration = max(0, endedAt.timeIntervalSince(loaded.metadata.startedAt))
+            } else {
+                wallDuration = 0
+            }
+            elapsedSeconds = max(segDuration, wallDuration)
+            accumulatedActiveSeconds = elapsedSeconds
+
+            clipboard.resetCursor(for: loaded.metadata.sessionId)
+            askSessionHistory.reset(sessionId: loaded.metadata.sessionId)
+            await loadSessionCardsAndUsage(sessionId: loaded.metadata.sessionId)
+            await refreshCurrentSessionLocalChunksFlag()
+            reloadContextPack()
+        } catch {
+            showToast("加载历史会议失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func deleteHistoricalSession(_ sessionId: String) async {
+        guard !(currentSession?.sessionId == sessionId && (isSessionActive || isReplaySimulating)) else {
+            showToast("正在进行中的会议不能删除，请先停止")
+            return
+        }
+
+        let title = recentSessions.first(where: { $0.sessionId == sessionId })?.title
+            ?? (currentSession?.sessionId == sessionId ? currentSession?.title : nil)
+            ?? sessionId
+
+        do {
+            try await store.deleteSession(sessionId: sessionId, moveToTrash: true)
+        } catch {
+            showToast("删除会议失败：\(error.localizedDescription)")
+            return
+        }
+
+        let wasCurrent = (currentSession?.sessionId == sessionId)
+        confirmDeleteSessionId = nil
+        await refreshSessionHistory()
+
+        if wasCurrent && currentSession?.sessionId == sessionId && !isSessionActive && !isReplaySimulating {
+            if let next = recentSessions.first {
+                await selectHistoricalSession(next.sessionId)
+            } else {
+                cancelInFlightSessionTasks()
+                highlightClearTask?.cancel()
+                highlightClearTask = nil
+                highlightedSequenceRange = nil
+                scrollJumpRequest = nil
+                clearSelection()
+                currentSession = nil
+                replaceTranscriptState(segments: [], bookmarks: [])
+                insightCards = []
+                lastTingwuFinalEndOffsetByTrack = [:]
+                enqueuedBackfillChunkIds = []
+                sessionTitleDraft = ""
+                elapsedSeconds = 0
+                accumulatedActiveSeconds = 0
+                liveDraftCaptions = [:]
+                liveQACard = nil
+                lastQARetryContext = nil
+                selectedProviderTabByCard = [:]
+                unreadCautionCardsCount = 0
+                currentSessionHasLocalAudioChunks = false
+                sessionUsageSummary = .empty
+                isChaptersExpanded = false
+                warningBanner = nil
+                silenceNudgeActive = false
+                tingwuStatusNotice = nil
+                reloadContextPack()
+            }
+        }
+
+        showToast("已将「\(title)」移至废纸篓")
+    }
+
+    public func revealSessionInFinder(_ sessionId: String) {
+        guard SessionStore.isValidSessionId(sessionId) else {
+            showToast("无效的会话 ID")
+            return
+        }
+        let dir = store.baseDirectory
+            .appendingPathComponent("sessions", isDirectory: true)
+            .appendingPathComponent(sessionId, isDirectory: true)
+        if FileManager.default.fileExists(atPath: dir.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([dir])
+        } else {
+            showToast("会话目录不存在")
+        }
+    }
+
+    public func revealAllSessionsInFinder() {
+        let dir = store.baseDirectory.appendingPathComponent("sessions", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
+
+}

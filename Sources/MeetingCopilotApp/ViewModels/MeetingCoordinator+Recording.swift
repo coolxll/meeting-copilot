@@ -1,0 +1,1143 @@
+import AppKit
+import AVFoundation
+import Foundation
+import os
+import MeetingCopilotCore
+
+extension MeetingCoordinator {
+    public var resolvedActiveMicrophone: AudioInputDeviceInfo? {
+        let preferred = config.preferredMicrophoneUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !preferred.isEmpty,
+           let match = availableMicrophones.first(where: { $0.uid == preferred }) {
+            return match
+        }
+        return availableMicrophones.first(where: { $0.isDefault })
+    }
+
+    public var activeMicrophoneDisplayName: String {
+        let preferred = config.preferredMicrophoneUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !preferred.isEmpty,
+           let match = availableMicrophones.first(where: { $0.uid == preferred }) {
+            return match.name
+        }
+        if let def = availableMicrophones.first(where: { $0.isDefault }) {
+            return "系统默认（\(def.name)）"
+        }
+        return "系统默认麦克风"
+    }
+
+    public var isMicrophoneReady: Bool {
+        micAuthorizationStatus == .authorized
+    }
+
+    public var isActiveMicrophoneLikelyVirtualOrRemote: Bool {
+        resolvedActiveMicrophone?.isLikelyVirtualOrRemote ?? false
+    }
+
+    // MARK: - Crash Recovery & Session Control
+
+    /// Scans recent/persisted sessions on startup and normalizes any crash-leftover `.recording`
+    /// status on disk to `.ended` via `store.mutateSessionMetadata`.
+    func normalizeCrashLeftoverRecordingSessions() async {
+        guard let sessions = try? await store.listSessions(limit: 0) else { return }
+        let now = Date()
+        for meta in sessions where meta.status == .recording {
+            _ = try? await store.mutateSessionMetadata(sessionId: meta.sessionId) { updated in
+                guard updated.status == .recording else { return }
+                updated.status = .ended
+                updated.endedAt = updated.endedAt ?? now
+            }
+        }
+    }
+
+    public func startNewSession(
+        titleOverride: String? = nil,
+        modeOverride: RecordingMode? = nil,
+        scenarioOverride: ScenarioProfile? = nil
+    ) async {
+        guard !isTransitioningSession else { return }
+        if recordingState == .recording {
+            showToast("当前已在录制中")
+            return
+        }
+        let wasPaused = (recordingState == .paused)
+        pendingStopAfterTransition = false
+        recordingState = .starting
+        if isStandardWindowHidden {
+            isStandardWindowHidden = false
+            onLayoutStateChanged?()
+        }
+
+        await stopMicrophoneTest()
+        if isReplaySimulating {
+            await stopReplaySimulationInternal(showToastMessage: false)
+        }
+
+        if wasPaused {
+            await stopSessionInternal(triggerRetentionScan: false, finalizeToIdle: false)
+        }
+        if pendingStopAfterTransition {
+            pendingStopAfterTransition = false
+            recordingState = .idle
+            return
+        }
+
+        // Session-scoped overrides: apply ONLY to this session's metadata and AudioPipelineConfiguration
+        // without mutating global `config.recordingMode` or `config.defaultScenario`.
+        let effectiveMode = modeOverride ?? config.recordingMode
+        let effectiveScenario = scenarioOverride ?? config.defaultScenario
+
+        let resolvedTitle: String
+        if let titleOverride, !titleOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedTitle = titleOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if !sessionTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && sessionTitleDraft != currentSession?.title {
+            resolvedTitle = sessionTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            resolvedTitle = "\(effectiveScenario.displayName) \(MeetingCoding.formatDateOnly(Date()))"
+        }
+
+        await configureTranscriptionQueue(retryLockedKeychain: true)
+        cancelInFlightSessionTasks()
+
+        let defaultSlowEnabled = config.proactiveRadarEnabled && effectiveScenario.defaultSlowLaneEnabled
+        let defaultPaused = !config.effectiveFastLaneEnabled(for: effectiveScenario)
+            && !defaultSlowEnabled
+
+        var createdMeta: SessionMetadata?
+        do {
+            let meta = try await store.createSession(
+                title: resolvedTitle,
+                scenario: effectiveScenario,
+                audioMode: effectiveMode,
+                captureEngine: config.captureEngine,
+                asrProvider: config.asrProvider,
+                audioRetentionDays: config.audioRetentionDays,
+                preMeetingContext: config.preMeetingContext,
+                boundDirs: config.boundDirs,
+                contextFiles: config.attachedContextFiles,
+                sidebarPaused: defaultPaused,
+                aiEgressDisabled: false
+            )
+            createdMeta = meta
+            currentSession = meta
+            sessionTitleDraft = meta.title
+            replaceTranscriptState(segments: [], bookmarks: [])
+            insightCards = []
+            lastTingwuFinalEndOffsetByTrack = [:]
+            enqueuedBackfillChunkIds = []
+            liveQACard = nil
+            lastQARetryContext = nil
+            selectedProviderTabByCard = [:]
+            unreadCautionCardsCount = 0
+            sessionUsageSummary = .empty
+            lastSummaryResult = nil
+            lastSummarySessionId = nil
+            isSlowLaneEnabled = defaultSlowEnabled
+            isSidebarPaused = defaultPaused
+            aiEgressDisabled = false
+            liveDraftCaptions = [:]
+            isTingwuStreamingActive = false
+            tingwuStatusNotice = nil
+            replayMissingAINotice = nil
+            isChaptersExpanded = false
+            currentSessionHasLocalAudioChunks = false
+            highlightClearTask?.cancel()
+            highlightClearTask = nil
+            highlightedSequenceRange = nil
+            scrollJumpRequest = nil
+            isAutoScrollEnabled = true
+            clearSelection()
+            askSessionHistory.reset(sessionId: meta.sessionId)
+            apiQASentChunkIdsBySession[meta.sessionId] = []
+            apiQASentBookmarkIdsBySession[meta.sessionId] = []
+            clipboard.resetCursor(for: meta.sessionId)
+            accumulatedActiveSeconds = 0
+            elapsedSeconds = 0
+            warningBanner = nil
+            silenceNudgeActive = false
+            reloadContextPack()
+
+            let captureNotice = try await startAudioCapture(for: meta, startingSequence: 1, initialOffsetSec: 0.0)
+            if pendingStopAfterTransition {
+                pendingStopAfterTransition = false
+                recordingState = .stopping
+                await stopSessionInternal(triggerRetentionScan: true)
+                return
+            }
+
+            recordingState = .recording
+            startElapsedTimer()
+            await startSidebarEngineForCurrentSession()
+            await refreshHistoricalRecoverableCount()
+            await refreshSessionHistory()
+            guard recordingState == .recording else { return }
+            if let captureNotice {
+                showToast(captureNotice)
+            } else if isTingwuStreamingActive {
+                showToast("开始录制（云上听悟流式）：\(meta.title)")
+            } else {
+                showToast("开始录制：\(meta.title)")
+            }
+        } catch {
+            await audioPipeline.stop()
+            await stopTingwuStreaming(drainTimeoutSeconds: 0.5)
+            if let created = createdMeta {
+                if let ended = try? await store.endSession(sessionId: created.sessionId),
+                   currentSession?.sessionId == created.sessionId {
+                    currentSession = ended
+                }
+            }
+            pendingStopAfterTransition = false
+            recordingState = .idle
+            await refreshSessionHistory()
+            warningBanner = .captureError(engine: config.captureEngine, message: error.localizedDescription)
+            showToast("启动录制失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func pauseSession() async {
+        guard recordingState == .recording, var meta = currentSession else { return }
+        recordingState = .pausing
+
+        await audioPipeline.stop()
+        await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
+        stopElapsedTimer()
+        if let segStart = currentSegmentStartDate {
+            accumulatedActiveSeconds += Date().timeIntervalSince(segStart)
+            currentSegmentStartDate = nil
+        }
+        elapsedSeconds = accumulatedActiveSeconds
+        remoteLevel = 0
+        meLevel = 0
+        meta.status = .paused
+        currentSession = meta
+        try? await store.updateSessionMetadata(meta)
+        await sidebarEngine.setPaused(true)
+        recordingState = .paused
+
+        if pendingStopAfterTransition {
+            pendingStopAfterTransition = false
+            await stopSession()
+            return
+        }
+        showToast("已暂停录制（系统音频句柄已释放）")
+    }
+
+    public func resumeSession() async {
+        guard recordingState == .paused, var meta = currentSession else { return }
+        recordingState = .starting
+
+        await stopMicrophoneTest()
+        if committedASRTokenLoadFailed
+            || (config.asrStreamingBackend == .tingwuOpenAPI && committedTingwuOfficialJoinURLLoadFailed) {
+            await configureTranscriptionQueue(retryLockedKeychain: true)
+        }
+        let nextSeq = await nextSequenceForSession(meta)
+        let resumeOffset = sessionTimelineOffset(for: meta)
+        do {
+            let captureNotice = try await startAudioCapture(for: meta, startingSequence: nextSeq, initialOffsetSec: resumeOffset)
+            if pendingStopAfterTransition {
+                pendingStopAfterTransition = false
+                recordingState = .stopping
+                await stopSessionInternal(triggerRetentionScan: true)
+                return
+            }
+            meta.status = .recording
+            currentSession = meta
+            try? await store.updateSessionMetadata(meta)
+            recordingState = .recording
+            silenceNudgeActive = false
+            startElapsedTimer()
+            await syncSidebarEngineState()
+            guard recordingState == .recording else { return }
+            if let captureNotice {
+                showToast(captureNotice)
+            } else {
+                showToast("已恢复录制")
+            }
+        } catch {
+            await audioPipeline.stop()
+            await stopTingwuStreaming(drainTimeoutSeconds: 0.5)
+            recordingState = .paused
+            if pendingStopAfterTransition {
+                pendingStopAfterTransition = false
+                await stopSession()
+                return
+            }
+            warningBanner = .captureError(engine: meta.captureEngine, message: error.localizedDescription)
+            showToast("恢复录制失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func stopSession() async {
+        switch recordingState {
+        case .starting, .switching, .pausing:
+            pendingStopAfterTransition = true
+            return
+        case .stopping:
+            return
+        case .idle:
+            guard let meta = currentSession, meta.status != .ended else { return }
+        case .recording, .paused:
+            break
+        }
+        pendingStopAfterTransition = false
+        recordingState = .stopping
+        await stopSessionInternal(triggerRetentionScan: true)
+    }
+
+    func stopSessionInternal(triggerRetentionScan: Bool, finalizeToIdle: Bool = true) async {
+        guard let meta = currentSession else {
+            if finalizeToIdle {
+                recordingState = .idle
+            }
+            return
+        }
+        cancelInFlightSessionTasks()
+        await sidebarEngine.stop()
+        await audioPipeline.stop()
+        await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
+        tingwuStatusNotice = nil
+        stopElapsedTimer()
+        if let segStart = currentSegmentStartDate {
+            accumulatedActiveSeconds += Date().timeIntervalSince(segStart)
+            currentSegmentStartDate = nil
+        }
+        elapsedSeconds = accumulatedActiveSeconds
+        remoteLevel = 0
+        meLevel = 0
+        silenceNudgeActive = false
+
+        if let ended = try? await store.endSession(sessionId: meta.sessionId) {
+            currentSession = ended
+        }
+        if finalizeToIdle {
+            recordingState = .idle
+        }
+        await refreshCurrentSessionLocalChunksFlag()
+        await refreshSessionHistory()
+        if triggerRetentionScan {
+            await refreshExpiredAudioCandidates()
+        }
+        showToast("会话已结束并落盘 transcript.md")
+    }
+
+    public func commitSessionTitle() async {
+        let trimmed = sessionTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var meta = currentSession else {
+            if let existing = currentSession?.title {
+                sessionTitleDraft = existing
+            }
+            return
+        }
+        guard trimmed != meta.title else { return }
+        meta.title = trimmed
+        currentSession = meta
+        try? await store.updateSessionMetadata(meta)
+        await refreshSessionHistory()
+        showToast("已更新会议标题")
+    }
+
+    public func switchToScreenCaptureKit() async {
+        guard !isTransitioningSession else { return }
+        let stateBeforeSwitch = recordingState
+        let previousEngine = (stateBeforeSwitch == .idle) ? config.captureEngine : (currentSession?.captureEngine ?? config.captureEngine)
+        let previousGlobalMode = config.recordingMode
+        let previousSessionMode = activeRecordingMode
+        recordingState = .switching
+
+        config.captureEngine = .screenCaptureKit
+        settingsDraft.syncLiveConfigField(\.captureEngine, newValue: .screenCaptureKit)
+        try? await store.saveConfig(config)
+        warningBanner = nil
+
+        if stateBeforeSwitch == .paused, var pausedMeta = currentSession {
+            pausedMeta.captureEngine = .screenCaptureKit
+            currentSession = pausedMeta
+            try? await store.updateSessionMetadata(pausedMeta)
+            recordingState = .paused
+            if pendingStopAfterTransition {
+                pendingStopAfterTransition = false
+                await stopSession()
+                return
+            }
+            showToast("系统音频引擎已切换为 ScreenCaptureKit（恢复录制后生效）")
+            return
+        }
+
+        guard stateBeforeSwitch == .recording, var meta = currentSession else {
+            recordingState = stateBeforeSwitch
+            if stateBeforeSwitch == .idle {
+                pendingStopAfterTransition = false
+            }
+            showToast("系统音频引擎已切换为 ScreenCaptureKit")
+            return
+        }
+
+        await audioPipeline.stop()
+        await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
+        meta.captureEngine = .screenCaptureKit
+        currentSession = meta
+        try? await store.updateSessionMetadata(meta)
+        let nextSeq = await nextSequenceForSession(meta)
+        let resumeOffset = sessionTimelineOffset(for: meta)
+        do {
+            let captureNotice = try await startAudioCapture(for: meta, startingSequence: nextSeq, initialOffsetSec: resumeOffset)
+            if pendingStopAfterTransition {
+                pendingStopAfterTransition = false
+                recordingState = .stopping
+                await stopSessionInternal(triggerRetentionScan: true)
+                return
+            }
+            recordingState = .recording
+            if let captureNotice {
+                showToast(captureNotice)
+            } else {
+                showToast("已切换至 ScreenCaptureKit 系统音频采集")
+            }
+        } catch let switchError {
+            if await attemptRollbackCapture(
+                meta: meta,
+                preferredEngine: previousEngine,
+                preferredMode: previousSessionMode,
+                preservingGlobalRecordingMode: previousGlobalMode
+            ) {
+                if pendingStopAfterTransition {
+                    pendingStopAfterTransition = false
+                    recordingState = .stopping
+                    await stopSessionInternal(triggerRetentionScan: true)
+                    return
+                }
+                recordingState = .recording
+                warningBanner = .captureError(
+                    engine: .screenCaptureKit,
+                    message: "切换 ScreenCaptureKit 失败，已自动回退继续录制：\(switchError.localizedDescription)"
+                )
+                showToast("切换 SCK 失败，已自动回退继续录制")
+            } else {
+                await transitionToPausedAfterSwitchFailure(
+                    restoringEngine: previousEngine,
+                    restoringSessionMode: previousSessionMode,
+                    restoringGlobalMode: previousGlobalMode,
+                    syncGlobalModeToDraft: false,
+                    meta: meta
+                )
+                if pendingStopAfterTransition {
+                    pendingStopAfterTransition = false
+                    await stopSession()
+                    return
+                }
+                warningBanner = .captureError(
+                    engine: .screenCaptureKit,
+                    message: "切换失败且回退失败，已安全暂停录制：\(switchError.localizedDescription)"
+                )
+                showToast("切换失败，已自动暂停录制")
+            }
+        }
+    }
+
+    public func toggleRecordingMode() async {
+        guard !isTransitioningSession else { return }
+        let stateBeforeSwitch = recordingState
+        let previousEngine = (stateBeforeSwitch == .idle) ? config.captureEngine : (currentSession?.captureEngine ?? config.captureEngine)
+        let previousGlobalMode = config.recordingMode
+        let previousSessionMode = activeRecordingMode
+        recordingState = .switching
+
+        let targetMode: RecordingMode = (previousSessionMode == .dual) ? .micOnly : .dual
+        config.recordingMode = targetMode
+        settingsDraft.syncLiveConfigField(\.recordingMode, newValue: targetMode)
+        try? await store.saveConfig(config)
+
+        if stateBeforeSwitch == .paused, var pausedMeta = currentSession {
+            pausedMeta.audioMode = targetMode
+            currentSession = pausedMeta
+            try? await store.updateSessionMetadata(pausedMeta)
+            recordingState = .paused
+            if pendingStopAfterTransition {
+                pendingStopAfterTransition = false
+                await stopSession()
+                return
+            }
+            showToast("录音模式已切换为\(targetMode.displayName)（恢复录制后生效）")
+            return
+        }
+
+        guard stateBeforeSwitch == .recording, var meta = currentSession else {
+            recordingState = stateBeforeSwitch
+            if stateBeforeSwitch == .idle {
+                pendingStopAfterTransition = false
+            }
+            showToast("录音模式：\(config.recordingMode.displayName)")
+            return
+        }
+
+        await audioPipeline.stop()
+        await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
+        meta.audioMode = targetMode
+        currentSession = meta
+        try? await store.updateSessionMetadata(meta)
+        let nextSeq = await nextSequenceForSession(meta)
+        let resumeOffset = sessionTimelineOffset(for: meta)
+        do {
+            let captureNotice = try await startAudioCapture(for: meta, startingSequence: nextSeq, initialOffsetSec: resumeOffset)
+            if pendingStopAfterTransition {
+                pendingStopAfterTransition = false
+                recordingState = .stopping
+                await stopSessionInternal(triggerRetentionScan: true)
+                return
+            }
+            recordingState = .recording
+            if let captureNotice {
+                showToast(captureNotice)
+            } else {
+                showToast("已切换为\(targetMode.displayName)模式")
+            }
+        } catch let switchError {
+            if await attemptRollbackCapture(
+                meta: meta,
+                preferredEngine: previousEngine,
+                preferredMode: previousSessionMode
+            ) {
+                if pendingStopAfterTransition {
+                    pendingStopAfterTransition = false
+                    recordingState = .stopping
+                    await stopSessionInternal(triggerRetentionScan: true)
+                    return
+                }
+                recordingState = .recording
+                warningBanner = .captureError(
+                    engine: config.captureEngine,
+                    message: "切换\(targetMode.displayName)模式失败，已回退继续录制：\(switchError.localizedDescription)"
+                )
+                showToast("模式切换失败，已回退继续录制")
+            } else {
+                await transitionToPausedAfterSwitchFailure(
+                    restoringEngine: previousEngine,
+                    restoringSessionMode: previousSessionMode,
+                    restoringGlobalMode: previousGlobalMode,
+                    syncGlobalModeToDraft: true,
+                    meta: meta
+                )
+                if pendingStopAfterTransition {
+                    pendingStopAfterTransition = false
+                    await stopSession()
+                    return
+                }
+                warningBanner = .captureError(
+                    engine: previousEngine,
+                    message: "模式切换与回退均失败，已安全暂停录制：\(switchError.localizedDescription)"
+                )
+                showToast("模式切换失败，已自动暂停录制")
+            }
+        }
+    }
+
+    func attemptRollbackCapture(
+        meta: SessionMetadata,
+        preferredEngine: CaptureEngineKind,
+        preferredMode: RecordingMode,
+        preservingGlobalRecordingMode: RecordingMode? = nil
+    ) async -> Bool {
+        var candidates: [(CaptureEngineKind, RecordingMode)] = [(preferredEngine, preferredMode)]
+        if preferredMode == .dual {
+            candidates.append((preferredEngine, .micOnly))
+        }
+
+        for (candidateEngine, candidateMode) in candidates {
+            var candidateMeta = meta
+            candidateMeta.captureEngine = candidateEngine
+            candidateMeta.audioMode = candidateMode
+            let freshSeq = await nextSequenceForSession(candidateMeta)
+            let freshOffset = sessionTimelineOffset(for: candidateMeta)
+            do {
+                try await startAudioCapture(
+                    for: candidateMeta,
+                    startingSequence: freshSeq,
+                    initialOffsetSec: freshOffset
+                )
+                config.captureEngine = candidateEngine
+                settingsDraft.syncLiveConfigField(\.captureEngine, newValue: candidateEngine)
+                if let preservedGlobalMode = preservingGlobalRecordingMode {
+                    config.recordingMode = preservedGlobalMode
+                } else {
+                    config.recordingMode = candidateMode
+                    settingsDraft.syncLiveConfigField(\.recordingMode, newValue: candidateMode)
+                }
+                try? await store.saveConfig(config)
+                currentSession = candidateMeta
+                try? await store.updateSessionMetadata(candidateMeta)
+                return true
+            } catch {
+                await audioPipeline.stop()
+                await stopTingwuStreaming(drainTimeoutSeconds: 0.5)
+            }
+        }
+        return false
+    }
+
+    func nextSequenceForSession(_ meta: SessionMetadata) async -> Int {
+        let chunksDir = await store.chunksDirectory(for: meta.sessionId)
+        let pipelineNext = await audioPipeline.nextAvailableSequence(for: chunksDir)
+        let uiMax = (currentSession?.sessionId == meta.sessionId) ? (segments.map(\.sequence).max() ?? 0) : 0
+        let persistedMax = (try? await store.loadSession(sessionId: meta.sessionId).segments.map(\.sequence).max()) ?? 0
+        return max(1, pipelineNext, uiMax + 1, persistedMax + 1)
+    }
+
+    func sessionTimelineOffset(for meta: SessionMetadata, now: Date = Date()) -> Double {
+        let wallClockOffset: Double
+        if isRecording || isPaused || meta.endedAt == nil {
+            wallClockOffset = max(0.0, now.timeIntervalSince(meta.startedAt))
+        } else if let endedAt = meta.endedAt {
+            wallClockOffset = max(0.0, endedAt.timeIntervalSince(meta.startedAt))
+        } else {
+            wallClockOffset = 0.0
+        }
+        let maxRecordedEnd = (currentSession?.sessionId == meta.sessionId)
+            ? (segments.map(\.endOffsetSec).max() ?? 0.0)
+            : 0.0
+        return max(wallClockOffset, maxRecordedEnd)
+    }
+
+    func transitionToPausedAfterSwitchFailure(
+        restoringEngine: CaptureEngineKind,
+        restoringSessionMode: RecordingMode,
+        restoringGlobalMode: RecordingMode,
+        syncGlobalModeToDraft: Bool,
+        meta: SessionMetadata
+    ) async {
+        await audioPipeline.stop()
+        await stopTingwuStreaming(drainTimeoutSeconds: 1.0)
+        stopElapsedTimer()
+        if let segStart = currentSegmentStartDate {
+            accumulatedActiveSeconds += Date().timeIntervalSince(segStart)
+            currentSegmentStartDate = nil
+        }
+        elapsedSeconds = accumulatedActiveSeconds
+        remoteLevel = 0
+        meLevel = 0
+
+        config.captureEngine = restoringEngine
+        settingsDraft.syncLiveConfigField(\.captureEngine, newValue: restoringEngine)
+        config.recordingMode = restoringGlobalMode
+        if syncGlobalModeToDraft {
+            settingsDraft.syncLiveConfigField(\.recordingMode, newValue: restoringGlobalMode)
+        }
+        try? await store.saveConfig(config)
+
+        var pausedMeta = meta
+        pausedMeta.captureEngine = restoringEngine
+        pausedMeta.audioMode = restoringSessionMode
+        pausedMeta.status = .paused
+        currentSession = pausedMeta
+        recordingState = .paused
+        try? await store.updateSessionMetadata(pausedMeta)
+    }
+
+    public func updateScenario(_ scenario: ScenarioProfile) async {
+        config.defaultScenario = scenario
+        settingsDraft.syncLiveConfigField(\.defaultScenario, newValue: scenario)
+        try? await store.saveConfig(config)
+        if var meta = currentSession {
+            meta.scenario = scenario
+            currentSession = meta
+            try? await store.updateSessionMetadata(meta)
+        }
+        isSlowLaneEnabled = config.proactiveRadarEnabled && scenario.defaultSlowLaneEnabled
+        await syncSidebarEngineState()
+    }
+
+    public func snoozeSilenceNudge() {
+        silenceNudgeActive = false
+        Task { await audioPipeline.snoozeSilenceNudge() }
+        showToast("已继续录制，稍后重新监测静音")
+    }
+
+    public func dismissWarningBanner() {
+        warningBanner = nil
+    }
+
+    @discardableResult
+    func startAudioCapture(
+        for meta: SessionMetadata,
+        startingSequence: Int,
+        initialOffsetSec: Double
+    ) async throws -> String? {
+        await stopTingwuStreaming(drainTimeoutSeconds: 1.0)
+
+        let chunksDir = await store.chunksDirectory(for: meta.sessionId)
+        let pipelineConfig = AudioPipelineConfiguration(
+            recordingMode: meta.audioMode,
+            captureEngine: meta.captureEngine,
+            audioFormat: config.audioFormat,
+            silenceNudgeSeconds: config.silenceNudgeSeconds,
+            preferredMicrophoneUID: config.preferredMicrophoneUID
+        )
+        let sessionId = meta.sessionId
+        let provider = config.asrProvider
+        var fallbackToast: String? = nil
+
+        if config.asrStreamingBackend != .asrHub {
+            if aiEgressDisabled {
+                tingwuStatusNotice = "本场已关闭 AI 外发，录音转写已自动切回自控 asr-hub"
+                fallbackToast = tingwuStatusNotice
+            } else {
+                activeTingwuGeneration &+= 1
+                let generation = activeTingwuGeneration
+                let tingwu = TingwuStreamingSession(
+                    store: store,
+                    ticketProvider: makeQianwenTicketProvider(),
+                    droppedDurationProvider: { [weak pipeline = audioPipeline] track in
+                        guard let pipeline else { return 0 }
+                        return await pipeline.droppedAudioStats().droppedDurationByTrack[track] ?? 0
+                    }
+                )
+                do {
+                    try await tingwu.start(
+                        sessionId: sessionId,
+                        recordingMode: meta.audioMode,
+                        title: meta.title,
+                        backendKind: config.asrStreamingBackend,
+                        officialJoinURL: committedTingwuOfficialJoinURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                        initialOffsetSec: initialOffsetSec,
+                        startingSequence: startingSequence,
+                        echoGuardMode: config.echoGuardMode,
+                        rolloverSeconds: config.tingwuAutoRolloverSeconds,
+                        onDraftUpdate: { [weak self] caption in
+                            await MainActor.run { [weak self] in
+                                guard let self,
+                                      self.isTingwuStreamingActive,
+                                      self.activeTingwuGeneration == generation,
+                                      self.currentSession?.sessionId == sessionId else {
+                                    return
+                                }
+                                if caption.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    self.liveDraftCaptions.removeValue(forKey: caption.track)
+                                } else {
+                                    self.liveDraftCaptions[caption.track] = caption
+                                }
+                            }
+                        },
+                        onFinalSegment: { [weak self] targetSessionId, segment in
+                            await MainActor.run { [weak self] in
+                                guard let self else { return }
+                                if self.currentSession?.sessionId == targetSessionId {
+                                    self.liveDraftCaptions.removeValue(forKey: segment.speaker)
+                                    let prev = self.lastTingwuFinalEndOffsetByTrack[segment.speaker] ?? 0.0
+                                    self.lastTingwuFinalEndOffsetByTrack[segment.speaker] = max(prev, segment.endOffsetSec)
+                                }
+                                self.upsertSegment(segment, sessionId: targetSessionId)
+                            }
+                        },
+                        onStreamError: { [weak self] track, error in
+                            await MainActor.run { [weak self] in
+                                guard let self else { return }
+                                Task { @MainActor [weak self] in
+                                    await self?.handleTingwuStreamError(
+                                        sessionId: sessionId,
+                                        track: track,
+                                        error: error,
+                                        generation: generation
+                                    )
+                                }
+                            }
+                        }
+                    )
+
+                    if aiEgressDisabled || activeTingwuGeneration != generation {
+                        await tingwu.stop(drainTimeoutSeconds: 0.2)
+                        activeTingwuSession = nil
+                        isTingwuStreamingActive = false
+                        activeTingwuForwarderLock.withLock { $0 = nil }
+                        liveDraftCaptions = [:]
+                        if aiEgressDisabled {
+                            tingwuStatusNotice = "本场已关闭 AI 外发，录音转写已自动切回自控 asr-hub"
+                            fallbackToast = tingwuStatusNotice
+                        }
+                    } else {
+                        activeTingwuSession = tingwu
+                        isTingwuStreamingActive = true
+                        activeTingwuForwarderLock.withLock { $0 = tingwu }
+                        tingwuStatusNotice = (config.asrStreamingBackend == .tingwuQianwen)
+                            ? "千问听悟云流式已连接（600ms + 多人声纹）"
+                            : "官方通义听悟云流式已连接（600ms）"
+                    }
+                } catch {
+                    await tingwu.stop(drainTimeoutSeconds: 0.2)
+                    activeTingwuSession = nil
+                    isTingwuStreamingActive = false
+                    activeTingwuForwarderLock.withLock { $0 = nil }
+                    liveDraftCaptions = [:]
+                    tingwuStatusNotice = "听悟不可用，已自动回落 asr-hub"
+                    fallbackToast = "云上听悟启动失败（\(error.localizedDescription)），已自动无缝回落 asr-hub"
+                }
+            }
+        } else {
+            tingwuStatusNotice = nil
+        }
+
+        let forwarderLock = activeTingwuForwarderLock
+        do {
+            try await audioPipeline.start(
+                chunksDirectory: chunksDir,
+                startingSequence: startingSequence,
+                initialOffsetSec: initialOffsetSec,
+                config: pipelineConfig,
+                onChunk: { [weak self] payload in
+                    guard let self else { return }
+                    await self.handleEncodedChunk(payload, sessionId: sessionId, provider: provider)
+                },
+                onMeter: { [weak self] reading in
+                    guard let self else { return }
+                    await MainActor.run {
+                        self.remoteLevel = reading.remoteLevel
+                        self.meLevel = reading.meLevel
+                    }
+                },
+                onWarning: { [weak self] warning in
+                    guard let self else { return }
+                    await MainActor.run {
+                        self.handleAudioWarning(warning)
+                    }
+                },
+                onLivePCM: { track, samples, offset in
+                    guard let tingwu = forwarderLock.withLock({ $0 }) else { return }
+                    await tingwu.ingestPCM(track: track, samples: samples, batchEndOffsetSec: offset)
+                }
+            )
+        } catch {
+            await stopTingwuStreaming(drainTimeoutSeconds: 0.5)
+            throw error
+        }
+
+        return fallbackToast
+    }
+
+    func handleEncodedChunk(_ payload: AudioChunkPayload, sessionId: String, provider: String) async {
+        // Always persist exact chunk track & timeline offsets into `chunks_manifest.jsonl`
+        // so post-meeting offline refinement preserves session timeline even during cloud streaming.
+        try? await store.appendAudioChunkManifest(
+            AudioChunkManifestEntry(payload: payload),
+            sessionId: sessionId
+        )
+        if currentSession?.sessionId == sessionId {
+            currentSessionHasLocalAudioChunks = true
+        }
+        if isTingwuStreamingActive || activeTingwuForwarderLock.withLock({ $0 != nil }) {
+            return
+        }
+        guard let queue = transcriptionQueue else { return }
+        try? await queue.enqueue(chunk: payload, sessionId: sessionId, provider: provider)
+    }
+
+    func handleAudioWarning(_ warning: AudioCaptureWarning) {
+        switch warning {
+        case .silenceDetected:
+            silenceNudgeActive = true
+        case .captureRecovered:
+            if case .systemAudioZeroSignal = warningBanner {
+                warningBanner = nil
+            } else if case .microphoneZeroSignal = warningBanner {
+                warningBanner = nil
+            }
+            showToast(warning.message)
+        case .routeChanged:
+            activeOutputRoute = EchoGuard.detectDefaultOutputRoute()
+            showToast(warning.message)
+        case .microphoneZeroSignal(_, _, let suggestion):
+            warningBanner = warning
+            showToast(suggestion)
+        case .microphoneDeviceChanged(let deviceName):
+            refreshAvailableMicrophones()
+            showToast("麦克风已切换为：\(deviceName)")
+        case .systemAudioZeroSignal, .captureError:
+            warningBanner = warning
+        case .audioFramesDropped(_, _, _):
+            warningBanner = warning
+            showToast(warning.message)
+        }
+    }
+
+    func startElapsedTimer() {
+        stopElapsedTimer()
+        currentSegmentStartDate = Date()
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isRecording, let start = self.currentSegmentStartDate else { return }
+                self.elapsedSeconds = self.accumulatedActiveSeconds + Date().timeIntervalSince(start)
+            }
+        }
+        timer.tolerance = 0.05
+        RunLoop.main.add(timer, forMode: .common)
+        elapsedTimer = timer
+    }
+
+    func stopElapsedTimer() {
+        elapsedTimer?.invalidate()
+        elapsedTimer = nil
+    }
+
+    // MARK: - Microphone Selection & Live Mic Tester (v1.4.1)
+
+    private struct MicTestThrottleState: Sendable {
+        var lastEmitTime: CFAbsoluteTime = 0
+        var pendingPeakLevel: Float = 0
+        var hasConfirmedSignal: Bool = false
+    }
+
+    public func refreshAvailableMicrophones() {
+        availableMicrophones = MicrophoneCapture.availableInputDevices()
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        micAuthorizationStatus = status
+        switch status {
+        case .authorized:
+            micPermissionStatusText = "已授权"
+        case .notDetermined:
+            micPermissionStatusText = "未询问"
+        case .denied:
+            micPermissionStatusText = "已拒绝"
+        case .restricted:
+            micPermissionStatusText = "受限"
+        @unknown default:
+            micPermissionStatusText = "未知"
+        }
+    }
+
+    public func openMicrophonePrivacySystemSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+        }
+        showToast("已打开系统「麦克风」隐私设置，勾选 Meeting Copilot 后返回即可")
+    }
+
+    @discardableResult
+    public func requestMicrophonePermissionDirectly() async -> Bool {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        switch status {
+        case .authorized:
+            refreshAvailableMicrophones()
+            return true
+        case .notDetermined:
+            NSApp.activate(ignoringOtherApps: true)
+            let granted = await withCheckedContinuation { cont in
+                AVCaptureDevice.requestAccess(for: .audio) { allowed in
+                    cont.resume(returning: allowed)
+                }
+            }
+            refreshAvailableMicrophones()
+            if granted {
+                showToast("✅ 麦克风权限已授权")
+                return true
+            } else {
+                showToast("麦克风权限被拒绝，可在系统设置中开启")
+                return false
+            }
+        case .denied, .restricted:
+            openMicrophonePrivacySystemSettings()
+            refreshAvailableMicrophones()
+            return false
+        @unknown default:
+            refreshAvailableMicrophones()
+            return false
+        }
+    }
+
+    public func selectMicrophone(uid: String, commitImmediately: Bool = true) async {
+        let trimmed = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+        refreshAvailableMicrophones()
+
+        if !commitImmediately {
+            settingsDraft.draftConfig.preferredMicrophoneUID = trimmed
+            if isTestingMicrophone {
+                await stopMicrophoneTest()
+                await startMicrophoneTest(preferredUIDOverride: trimmed)
+            }
+            return
+        }
+
+        let changed = (config.preferredMicrophoneUID != trimmed)
+        config.preferredMicrophoneUID = trimmed
+        settingsDraft.syncLiveConfigField(\.preferredMicrophoneUID, newValue: trimmed)
+        try? await store.saveConfig(config)
+
+        if isRecording {
+            do {
+                try await audioPipeline.switchMicrophone(preferredUID: trimmed)
+                showToast("麦克风已切换为：\(activeMicrophoneDisplayName)")
+            } catch {
+                showToast("切换麦克风失败：\(error.localizedDescription)")
+            }
+            return
+        }
+
+        if isTestingMicrophone {
+            await stopMicrophoneTest()
+            await startMicrophoneTest(preferredUIDOverride: trimmed)
+            return
+        }
+
+        if changed {
+            showToast("已选择麦克风：\(activeMicrophoneDisplayName)")
+        }
+    }
+
+    public func toggleMicrophoneTest(preferredUIDOverride: String? = nil) async {
+        if isTestingMicrophone {
+            await stopMicrophoneTest()
+            return
+        }
+        await startMicrophoneTest(preferredUIDOverride: preferredUIDOverride)
+    }
+
+    public func stopMicrophoneTest() async {
+        micTestGeneration &+= 1
+        let capture = micTestCapture
+        micTestCapture = nil
+        isTestingMicrophone = false
+        micTestLevel = 0
+        if let capture {
+            await capture.stop()
+        }
+        if micTestStatusText.hasPrefix("正在监听：") {
+            micTestStatusText = ""
+        }
+    }
+
+    func microphoneDisplayName(forPreferredUID uid: String) -> String {
+        let preferred = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !preferred.isEmpty,
+           let match = availableMicrophones.first(where: { $0.uid == preferred }) {
+            return match.name
+        }
+        if let def = availableMicrophones.first(where: { $0.isDefault }) {
+            return "系统默认（\(def.name)）"
+        }
+        return "系统默认麦克风"
+    }
+
+    func startMicrophoneTest(preferredUIDOverride: String? = nil) async {
+        if isRecording || isTransitioningSession {
+            showToast("当前正在录制中，请直接观察绿色麦克风电平条")
+            return
+        }
+
+        let targetUID = (preferredUIDOverride ?? config.preferredMicrophoneUID)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let authStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        micAuthorizationStatus = authStatus
+        switch authStatus {
+        case .notDetermined:
+            let granted = await requestMicrophonePermissionDirectly()
+            guard granted else {
+                micTestStatusText = "⚠️ 未授予麦克风权限"
+                return
+            }
+        case .denied, .restricted:
+            openMicrophonePrivacySystemSettings()
+            refreshAvailableMicrophones()
+            micTestStatusText = "⚠️ 权限被拒，已为你打开系统「隐私与安全性 → 麦克风」"
+            return
+        case .authorized:
+            break
+        @unknown default:
+            break
+        }
+
+        await stopMicrophoneTest()
+        micTestGeneration &+= 1
+        let generation = micTestGeneration
+        let capture = MicrophoneCapture(watchdogThresholdSec: 5.0)
+        let throttle = OSAllocatedUnfairLock(initialState: MicTestThrottleState())
+
+        micTestCapture = capture
+        isTestingMicrophone = true
+        micTestLevel = 0
+        micTestStatusText = "正在启动麦克风测试…"
+
+        do {
+            try await capture.start(
+                preferredDeviceUID: targetUID,
+                onSamples: { [weak self, weak capture] batch in
+                    let rms = AudioResampler.computeRMS(batch.samples)
+                    let level = min(1.0, max(0.0, rms * 8.0))
+                    let now = CFAbsoluteTimeGetCurrent()
+                    let emission: (level: Float, newlyConfirmed: Bool)? = throttle.withLock { state in
+                        state.pendingPeakLevel = max(state.pendingPeakLevel, level)
+                        guard now - state.lastEmitTime >= 0.05 else { return nil }
+                        let outLevel = state.pendingPeakLevel
+                        state.pendingPeakLevel = 0
+                        state.lastEmitTime = now
+                        let confirmedNow = !state.hasConfirmedSignal && outLevel > 0.04
+                        if confirmedNow {
+                            state.hasConfirmedSignal = true
+                        }
+                        return (outLevel, confirmedNow)
+                    }
+                    guard let emission else { return }
+                    let deviceName = capture?.activeDeviceName ?? ""
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.micTestGeneration == generation,
+                              self.isTestingMicrophone else {
+                            return
+                        }
+                        self.micTestLevel = emission.level
+                        if emission.newlyConfirmed {
+                            let label = deviceName.isEmpty
+                                ? self.microphoneDisplayName(forPreferredUID: targetUID)
+                                : deviceName
+                            self.micTestStatusText = "✅ 收到清晰麦克风信号（\(label)）"
+                        }
+                    }
+                },
+                onWarning: { [weak self] warning in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.micTestGeneration == generation,
+                              self.isTestingMicrophone else {
+                            return
+                        }
+                        switch warning {
+                        case .microphoneZeroSignal:
+                            self.micTestStatusText = "⚠️ 5 秒未收到声音信号，请换麦或检查权限/签名"
+                        case .microphoneDeviceChanged(let deviceName):
+                            self.refreshAvailableMicrophones()
+                            if !self.micTestStatusText.hasPrefix("✅") {
+                                self.micTestStatusText = "正在监听：\(deviceName) · 请说话测试"
+                            }
+                        case .captureError(_, let message):
+                            self.micTestStatusText = "⚠️ 测麦异常：\(message)"
+                        default:
+                            break
+                        }
+                    }
+                }
+            )
+
+            refreshAvailableMicrophones()
+            guard micTestGeneration == generation else {
+                await capture.stop()
+                return
+            }
+            let activeName = capture.activeDeviceName.isEmpty
+                ? microphoneDisplayName(forPreferredUID: targetUID)
+                : capture.activeDeviceName
+            if !micTestStatusText.hasPrefix("✅") && !micTestStatusText.hasPrefix("⚠️") {
+                micTestStatusText = "正在监听：\(activeName) · 请说话测试"
+            }
+        } catch {
+            refreshAvailableMicrophones()
+            if micTestGeneration == generation {
+                micTestCapture = nil
+                isTestingMicrophone = false
+                micTestLevel = 0
+                micTestStatusText = "⚠️ \(error.localizedDescription)"
+                showToast("测试麦克风失败：\(error.localizedDescription)")
+            }
+            await capture.stop()
+        }
+    }
+
+}
