@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Foundation
 import MeetingCopilotCore
 
@@ -132,12 +133,13 @@ extension MeetingCoordinator {
         await refreshMCPAuditLog()
     }
 
-    /// Invoked when Settings window closes; stops mic tester, restores live opacity preview, and discards unsaved draft edits cleanly.
+    /// Invoked when Settings window closes; stops mic tester, cancels hotkey recording, flushes pending live-apply opacity save, and discards unsaved draft edits cleanly.
     public func onSettingsClosed() async {
         settingsDraft.isSettingsWindowOpen = false
         settingsDraft.showSettingsReadinessPopover = false
+        cancelRecordingHotKey()
         await stopMicrophoneTest()
-        restoreCommittedWorkbenchOpacity()
+        await flushPendingWorkbenchOpacitySave()
         healthCheckMessage = nil
         openAIHealthCheckMessage = nil
         localCLIHealthCheckMessage = nil
@@ -157,7 +159,7 @@ extension MeetingCoordinator {
         }
     }
 
-    /// Discards unsaved Settings draft edits back to the live committed config.
+    /// Discards unsaved Settings draft edits back to the live committed config (preserving live-applied UI preferences).
     public func discardSettingsDraft() {
         settingsDraft.snapshot(
             config: config,
@@ -169,7 +171,6 @@ extension MeetingCoordinator {
             tingwuOfficialJoinURLLoadFailed: committedTingwuOfficialJoinURLLoadFailed,
             isLocalCLIAvailable: isLocalCLIAvailable
         )
-        restoreCommittedWorkbenchOpacity()
         healthCheckMessage = nil
         openAIHealthCheckMessage = nil
         localCLIHealthCheckMessage = nil
@@ -194,6 +195,182 @@ extension MeetingCoordinator {
         }
         let suffix = String(currentMCPAuthToken.suffix(4))
         return "••••••••••••\(suffix)"
+    }
+
+    // MARK: - Custom Global HotKeys (Live-Apply)
+
+    public var hasCustomHotKeyBindings: Bool {
+        guard let overrides = config.hotKeyBindings, !overrides.isEmpty else {
+            return false
+        }
+        return HotKeyManager.Action.allCases.contains { action in
+            guard let custom = overrides[action.rawValue] else { return false }
+            return custom != action.defaultBinding
+        }
+    }
+
+    public func effectiveHotKeyBinding(for actionId: String) -> HotKeyBinding {
+        if let custom = config.hotKeyBindings?[actionId] {
+            return custom
+        }
+        if let action = HotKeyManager.Action(rawValue: actionId) {
+            return action.defaultBinding
+        }
+        return HotKeyBinding(keyCode: 0, modifiers: 0, isEnabled: false)
+    }
+
+    public func hotKeyDisplayHint(for actionId: String) -> String {
+        let binding = effectiveHotKeyBinding(for: actionId)
+        guard binding.isEnabled, failedHotKeyByActionId[actionId] == nil else { return "" }
+        return binding.displayString
+    }
+
+    public func formattedHotKeySuffix(for actionId: String) -> String {
+        let hint = hotKeyDisplayHint(for: actionId)
+        return hint.isEmpty ? "" : " (\(hint))"
+    }
+
+    public func applyHotKeyRegistrationResult(_ conflicts: [HotKeyManager.Action: String]) {
+        var byActionId: [String: String] = [:]
+        var descriptions: [String] = []
+        for action in HotKeyManager.Action.allCases {
+            if let display = conflicts[action] {
+                byActionId[action.rawValue] = display
+                descriptions.append(action.conflictDescription(for: display))
+            }
+        }
+        failedHotKeyByActionId = byActionId
+        failedHotKeys = descriptions
+    }
+
+    public func startRecordingHotKey(actionId: String) {
+        if recordingHotKeyActionId == actionId {
+            cancelRecordingHotKey()
+            return
+        }
+        teardownHotKeyRecorderMonitor()
+        recordingHotKeyActionId = actionId
+        hotKeyRecorderWindow = NSApp.keyWindow
+        onSetHotKeySuspended?(true)
+
+        hotKeyRecorderEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let activeActionId = self.recordingHotKeyActionId else {
+                return event
+            }
+            if let targetWindow = self.hotKeyRecorderWindow, event.window !== targetWindow {
+                self.cancelRecordingHotKey()
+                return event
+            }
+            let keyCode = UInt32(event.keyCode)
+            let modifiers = HotKeyManager.carbonModifiers(from: event.modifierFlags)
+
+            // Esc without modifiers cancels recording
+            if keyCode == UInt32(kVK_Escape), modifiers == 0 {
+                self.cancelRecordingHotKey()
+                return nil
+            }
+
+            // Ignore pure modifier presses
+            if HotKeyManager.isModifierOnlyKeyCode(keyCode) {
+                return nil
+            }
+
+            // Require at least one modifier key (⌘ / ⌥ / ⌃ / ⇧)
+            guard modifiers != 0 else {
+                self.showToast("全局热键至少需要包含一个修饰键（⌘ / ⌥ / ⌃ / ⇧）", severity: .warning)
+                return nil
+            }
+
+            let newBinding = HotKeyBinding(keyCode: keyCode, modifiers: modifiers, isEnabled: true)
+            self.teardownHotKeyRecorderMonitor()
+            self.recordingHotKeyActionId = nil
+            self.updateHotKeyBinding(actionId: activeActionId, binding: newBinding)
+            return nil
+        }
+    }
+
+    public func cancelRecordingHotKey() {
+        let wasRecording = recordingHotKeyActionId != nil || hotKeyRecorderEventMonitor != nil
+        teardownHotKeyRecorderMonitor()
+        recordingHotKeyActionId = nil
+        if wasRecording {
+            onSetHotKeySuspended?(false)
+        }
+    }
+
+    private func teardownHotKeyRecorderMonitor() {
+        if let monitor = hotKeyRecorderEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            hotKeyRecorderEventMonitor = nil
+        }
+        hotKeyRecorderWindow = nil
+    }
+
+    public func updateHotKeyBinding(actionId: String, binding: HotKeyBinding) {
+        if recordingHotKeyActionId != nil {
+            teardownHotKeyRecorderMonitor()
+            recordingHotKeyActionId = nil
+        }
+        var next = config.hotKeyBindings ?? [:]
+        if let action = HotKeyManager.Action(rawValue: actionId), binding == action.defaultBinding {
+            next.removeValue(forKey: actionId)
+        } else {
+            next[actionId] = binding
+        }
+        let persisted: [String: HotKeyBinding]? = next.isEmpty ? nil : next
+        commitHotKeyBindings(persisted)
+        if let conflictDisplay = failedHotKeyByActionId[actionId] {
+            showToast("快捷键 \(conflictDisplay) 与系统或其他应用冲突，请更换组合键", severity: .warning)
+        } else if binding.isEnabled {
+            showToast("已更新快捷键为 \(binding.displayString)", severity: .success)
+        } else {
+            showToast("已禁用该全局热键", severity: .info)
+        }
+    }
+
+    public func toggleHotKeyEnabled(actionId: String, isEnabled: Bool) {
+        if recordingHotKeyActionId != nil {
+            cancelRecordingHotKey()
+        }
+        var binding = effectiveHotKeyBinding(for: actionId)
+        guard binding.isEnabled != isEnabled else { return }
+        binding.isEnabled = isEnabled
+        updateHotKeyBinding(actionId: actionId, binding: binding)
+    }
+
+    public func resetHotKeyBinding(actionId: String) {
+        if recordingHotKeyActionId != nil {
+            teardownHotKeyRecorderMonitor()
+            recordingHotKeyActionId = nil
+        }
+        var next = config.hotKeyBindings ?? [:]
+        next.removeValue(forKey: actionId)
+        let persisted: [String: HotKeyBinding]? = next.isEmpty ? nil : next
+        commitHotKeyBindings(persisted)
+        if let action = HotKeyManager.Action(rawValue: actionId) {
+            showToast("已恢复默认快捷键 \(action.defaultBinding.displayString)", severity: .info)
+        }
+    }
+
+    public func resetAllHotKeyBindings() {
+        teardownHotKeyRecorderMonitor()
+        recordingHotKeyActionId = nil
+        commitHotKeyBindings(nil)
+        showToast("已恢复全部默认全局热键", severity: .info)
+    }
+
+    private func commitHotKeyBindings(_ updated: [String: HotKeyBinding]?) {
+        config.hotKeyBindings = updated
+        settingsDraft.syncLiveConfigField(\.hotKeyBindings, newValue: updated, forceUpdateDraft: true)
+        onReloadHotKeys?(updated)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.store.updateConfig { $0.hotKeyBindings = updated }
+            } catch {
+                self.showToast("保存全局热键配置失败：\(error.localizedDescription)", severity: .error)
+            }
+        }
     }
 
     // MARK: - Bridge Pairing Token, Origin Allowlist & Cloud Archive Picker

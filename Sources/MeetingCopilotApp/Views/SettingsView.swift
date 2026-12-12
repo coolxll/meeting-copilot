@@ -121,6 +121,7 @@ public struct SettingsView: View {
         let pendingCount = coordinator.pendingReadinessItems.filter { $0.targetTab == tab }.count
 
         return Button {
+            coordinator.cancelRecordingHotKey()
             coordinator.selectedSettingsTab = tab
             if tab == .workspaceAndAgent {
                 Task { await coordinator.refreshMCPAuditLog() }
@@ -322,12 +323,12 @@ public struct SettingsView: View {
                     .foregroundStyle(Self.toastColor(for: coordinator.toastSeverity))
                     .lineLimit(2)
             } else if hasUnsaved {
-                Text("有未保存的更改，点击「保存设置」或按 ⌘S 生效")
+                Text("有未保存的连接与服务配置更改，点击「保存并应用」或按 ⌘S 生效")
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .lineLimit(1)
             } else {
-                Text("更改将在点击「保存设置」(⌘S) 后写入本机配置与钥匙串；标有「即时生效」的操作除外")
+                Text("连接与服务配置修改后请点击「保存并应用」(⌘S)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -339,12 +340,12 @@ public struct SettingsView: View {
                 }
                 .buttonStyle(.bordered)
             }
-            Button("保存设置") {
+            Button("保存并应用") {
                 Task { await coordinator.saveSettings() }
             }
             .keyboardShortcut("s", modifiers: .command)
             .buttonStyle(.borderedProminent)
-            .help("保存设置 (⌘S)")
+            .help("保存并应用设置 (⌘S)")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -372,7 +373,7 @@ public struct SettingsView: View {
     @ViewBuilder
     private var audioAndASRSections: some View {
         // Section A: Microphone & Screen Recording Permissions, Device Selection & Live Mic Tester
-        Section("麦克风与采集权限") {
+        Section {
             HStack(spacing: 8) {
                 Text("麦克风权限")
                 Spacer()
@@ -417,7 +418,9 @@ public struct SettingsView: View {
                         .controlSize(.small)
                     }
                 }
-                Text("用于系统音频采集（Core Audio / ScreenCaptureKit）与 ⌥⇧S 本地屏幕 OCR；修改系统授权后点「刷新」更新状态。")
+                let ocrHint = coordinator.hotKeyDisplayHint(for: HotKeyManager.Action.captureScreenOCR.rawValue)
+                let ocrLabel = ocrHint.isEmpty ? "本地屏幕 OCR" : "\(ocrHint) 本地屏幕 OCR"
+                Text("用于系统音频采集（Core Audio / ScreenCaptureKit）与 \(ocrLabel)；修改系统授权后点「刷新」更新状态。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -496,10 +499,12 @@ public struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        } header: {
+            sectionHeader("麦克风与采集权限", mode: .saveBuffered)
         }
 
         // Section B: System Audio & Recording Parameters
-        Section("系统音频与录制参数") {
+        Section {
             Picker("系统音频引擎", selection: $settingsDraft.draftConfig.captureEngine) {
                 ForEach(CaptureEngineKind.allCases, id: \.self) { engine in
                     Text(engine.displayName).tag(engine)
@@ -536,10 +541,12 @@ public struct SettingsView: View {
                     in: 1...30
                 )
             }
+        } header: {
+            sectionHeader("系统音频与录制参数", mode: .saveBuffered)
         }
 
         // Section C: Realtime ASR Streaming & ASR Hub
-        Section("实时转写引擎（听悟云流式 / 自控 asr-hub）") {
+        Section {
             Picker("实时语音转写后端", selection: $settingsDraft.draftConfig.asrStreamingBackend) {
                 ForEach(RealtimeASRBackendKind.allCases) { backend in
                     Text(backend.displayName).tag(backend)
@@ -815,6 +822,8 @@ public struct SettingsView: View {
                         .lineLimit(2)
                 }
             }
+        } header: {
+            sectionHeader("实时转写引擎（听悟云流式 / 自控 asr-hub）", mode: .saveBuffered)
         }
     }
 
@@ -823,7 +832,7 @@ public struct SettingsView: View {
     @ViewBuilder
     private var aiSidebarSections: some View {
         // Section A: Lightweight OpenAI-Compatible API
-        Section("轻量 OpenAI-Compatible API") {
+        Section {
             TextField("API 地址", text: $settingsDraft.draftConfig.openAICompatBaseURL, prompt: Text("https://api.deepseek.com/v1"))
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: settingsDraft.draftConfig.openAICompatBaseURL) { _, _ in
@@ -915,10 +924,12 @@ public struct SettingsView: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
             }
+        } header: {
+            sectionHeader("轻量 OpenAI-Compatible API", mode: .saveBuffered)
         }
 
         // Section B: Native Local CLI Engine
-        Section("本地 CLI 引擎（免 Chrome / 免额外 API Key）") {
+        Section {
             Picker(
                 "本地 CLI 工具",
                 selection: Binding(
@@ -994,10 +1005,12 @@ public struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        } header: {
+            sectionHeader("本地 CLI 引擎（免 Chrome / 免额外 API Key）", mode: .saveBuffered)
         }
 
         // Section C: Chrome Companion Plugin
-        Section("Chrome 伴侣插件") {
+        Section {
             Toggle("随主端启动本地桥接服务 (127.0.0.1)", isOn: $settingsDraft.draftConfig.bridgeEnabled)
 
             VStack(alignment: .leading, spacing: 4) {
@@ -1085,10 +1098,12 @@ public struct SettingsView: View {
                 .padding(8)
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
+        } header: {
+            sectionHeader("Chrome 伴侣插件", mode: .saveBuffered)
         }
 
         // Section D: Live In-Meeting AI Advisor Preferences
-        Section("实时会中 AI 参谋（场景 · 立场 · 介入度 · 提问点名）") {
+        Section {
             VStack(alignment: .leading, spacing: 4) {
                 Picker("默认会议场景", selection: $settingsDraft.draftConfig.defaultScenario) {
                     ForEach(ScenarioProfile.allCases) { profile in
@@ -1140,10 +1155,12 @@ public struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        } header: {
+            sectionHeader("实时会中 AI 参谋（场景 · 立场 · 介入度 · 提问点名）", mode: .saveBuffered)
         }
 
         // Section E: Built-in & Custom `/` Tactical Slash Recipes
-        Section("内建 & 自定义 / 参谋快令") {
+        Section {
             VStack(alignment: .leading, spacing: 6) {
                 Text("内建快令（在参谋输入框键入 `/` 即可联想触发）")
                     .font(.caption.weight(.semibold))
@@ -1258,10 +1275,12 @@ public struct SettingsView: View {
                     }
                 }
             }
+        } header: {
+            sectionHeader("内建 & 自定义 / 参谋快令", mode: .saveBuffered)
         }
 
         // Section F: Fast & Slow Dual-Lane Sidebar Strategy
-        Section("快慢双通道侧边栏策略") {
+        Section {
             Toggle("快通道（概念解释 / 延伸扩展 · 20–40s 句末触发）", isOn: $settingsDraft.draftConfig.fastLaneConfig.enabled)
 
             Picker("快通道模型通道", selection: $settingsDraft.draftConfig.fastLaneChannel) {
@@ -1408,6 +1427,8 @@ public struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        } header: {
+            sectionHeader("快慢双通道侧边栏策略", mode: .saveBuffered)
         }
     }
 
@@ -1440,7 +1461,7 @@ public struct SettingsView: View {
     @ViewBuilder
     private var contextAndTermsSections: some View {
         // Section A: Domain Glossary & ASR Homophone Correction
-        Section("领域术语表与谐音纠偏") {
+        Section {
             VStack(alignment: .leading, spacing: 6) {
                 Text("每行一条，支持「术语」或「正确术语（常被误识为 谐音词）」，自动注入快/慢通道与会后纪要，上限 2000 字且不会被长附件截断。")
                     .font(.caption)
@@ -1474,10 +1495,12 @@ public struct SettingsView: View {
                         .fixedSize()
                 }
             }
+        } header: {
+            sectionHeader("领域术语表与谐音纠偏", mode: .saveBuffered)
         }
 
         // Section B: Pre-Meeting Context & Default Mounted Files
-        Section("会前背景与默认挂载文件") {
+        Section {
             VStack(alignment: .leading, spacing: 6) {
                 Text("默认开场背景说明")
                     .font(.subheadline)
@@ -1551,10 +1574,12 @@ public struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+        } header: {
+            sectionHeader("会前背景与默认挂载文件", mode: .saveBuffered)
         }
 
         // Section C: Launch-Time Calendar Prefill
-        Section("日历日程预填（可选）") {
+        Section {
             HStack(spacing: 8) {
                 calendarAccessBadge
                 Spacer()
@@ -1607,10 +1632,12 @@ public struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        } header: {
+            sectionHeader("日历日程预填（可选）", mode: .liveApply)
         }
 
         // Section D: Cross-Meeting Known Terms
-        Section("已掌握术语表（跨会议不再解释）") {
+        Section {
             if coordinator.knownTerms.isEmpty {
                 Text("暂无忽略术语。在右侧栏「概念」卡片点击「不再解释」即可加入此表，后续会议自动跳过。")
                     .font(.caption)
@@ -1660,6 +1687,8 @@ public struct SettingsView: View {
                     }
                 }
             }
+        } header: {
+            sectionHeader("已掌握术语表（跨会议不再解释）", mode: .liveApply)
         }
     }
 
@@ -1668,7 +1697,7 @@ public struct SettingsView: View {
     @ViewBuilder
     private var workspaceAndAgentSections: some View {
         // Section A: Local Workspace & Terminal Agent Handoff
-        Section("本地工作区与终端 Agent 直抛") {
+        Section {
             Picker("默认终端 Agent CLI", selection: $settingsDraft.draftConfig.defaultTerminalAgent) {
                 ForEach(TerminalAgentKind.allCases) { kind in
                     Text(kind.displayName).tag(kind)
@@ -1754,10 +1783,12 @@ public struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+        } header: {
+            sectionHeader("本地工作区与终端 Agent 直抛", mode: .saveBuffered)
         }
 
         // Section B: Recommended Zero-Port stdio MCP ("回眸 MCP")
-        Section("回眸 MCP · 零端口 stdio 接入（推荐）") {
+        Section {
             let helperBinaryPath = coordinator.resolvedMCPHelperBinaryPath
             let selectedTarget = coordinator.selectedMCPClientTarget
             let generatedSnippet = MCPConfigSnippetGenerator.snippet(
@@ -1844,10 +1875,12 @@ public struct SettingsView: View {
                     Spacer()
                 }
             }
+        } header: {
+            sectionHeader("回眸 MCP · 零端口 stdio 接入（推荐）", mode: .liveApply)
         }
 
         // Section C: Optional Local HTTP MCP & URL Scheme
-        Section("可选：本地只读 HTTP MCP 与 URL Scheme") {
+        Section {
             Toggle("随主端启动本地只读 HTTP MCP (127.0.0.1)", isOn: $settingsDraft.draftConfig.mcpEnabled)
 
             Text("可选：仅给需要 HTTP 接入的客户端使用；纯 stdio 用户可关闭此开关，实现零本地端口监听。")
@@ -1922,10 +1955,12 @@ public struct SettingsView: View {
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
+        } header: {
+            sectionHeader("可选：本地只读 HTTP MCP 与 URL Scheme", mode: .saveBuffered)
         }
 
         // Section D: Session-Scoped Second-Screen LAN Teleprompter
-        Section("会话级手机第二屏（局域网提词）") {
+        Section {
             let activePort = coordinator.activeSecondScreenPort ?? coordinator.config.secondScreenPort
             let canStartSecondScreen = coordinator.currentSession != nil
                 && settingsDraft.secondScreenPortValidationError == nil
@@ -2019,10 +2054,12 @@ public struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        } header: {
+            sectionHeader("会话级手机第二屏（局域网提词）", mode: .saveBuffered)
         }
 
         // Section E: Zero-Content MCP Read-Only Access Audit Log
-        Section("近期 MCP 只读访问审计") {
+        Section {
             Text("仅记录访问时间、传输方式与工具名，严格不记录转写正文、检索关键词与 Token（0600 权限，最多保留 100 条）。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -2091,6 +2128,8 @@ public struct SettingsView: View {
                 }
                 .padding(.vertical, 2)
             }
+        } header: {
+            sectionHeader("近期 MCP 只读访问审计", mode: .liveApply)
         }
     }
 
@@ -2099,7 +2138,7 @@ public struct SettingsView: View {
     @ViewBuilder
     private var storageAndPrivacySections: some View {
         // Section A: Obsidian Vault Export
-        Section("Obsidian Vault 归档（音文严格分离）") {
+        Section {
             HStack(spacing: 6) {
                 TextField("Obsidian Vault 目录路径", text: $settingsDraft.draftConfig.obsidianVaultPath, prompt: Text("~/Documents/md_document"))
                     .textFieldStyle(.roundedBorder)
@@ -2127,10 +2166,12 @@ public struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+        } header: {
+            sectionHeader("Obsidian Vault 归档（音文严格分离）", mode: .saveBuffered)
         }
 
         // Section B: Local Audio Retention & Independent Cloud Archive
-        Section("\(coordinator.settingsDraft.draftConfig.audioRetentionDays) 天本机音频留存与独立云归档") {
+        Section {
             HStack {
                 Text("本机音频保留天数（仅会后/设置页提醒，绝不静默删档）")
                 Spacer()
@@ -2204,14 +2245,45 @@ public struct SettingsView: View {
                     .disabled(coordinator.isManagingAudioRetention || coordinator.settingsDraft.draftConfig.cloudAudioArchivePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
+        } header: {
+            sectionHeader("\(coordinator.settingsDraft.draftConfig.audioRetentionDays) 天本机音频留存与独立云归档", mode: .saveBuffered)
         }
 
-        // Section C: Privacy & Workbench Preferences
-        Section("隐私与工作台偏好") {
-            Toggle("屏幕共享时隐藏窗口", isOn: $settingsDraft.draftConfig.hideFromScreenSharing)
-            Toggle("待命时完全隐匿刘海（隐藏两侧微耳，点物理刘海或 ⌥Space 展开）", isOn: $settingsDraft.draftConfig.stealthNotchWhenIdle)
-            Toggle("展开工作台时默认显示右侧 AI 侧边栏", isOn: $settingsDraft.draftConfig.sidebarVisibleByDefault)
-            Toggle("默认使用浮窗模式（刘海胶囊 + 置顶浮窗）", isOn: $settingsDraft.draftConfig.workbenchAlwaysOnTop)
+        // Section C: Privacy & Workbench Preferences (Immediate Live-Apply)
+        Section {
+            let toggleHUDHint = coordinator.hotKeyDisplayHint(for: HotKeyManager.Action.toggleHUD.rawValue)
+            let stealthNotchLabel = toggleHUDHint.isEmpty
+                ? "待命时完全隐匿刘海（隐藏两侧微耳，点物理刘海展开）"
+                : "待命时完全隐匿刘海（隐藏两侧微耳，点物理刘海或 \(toggleHUDHint) 展开）"
+
+            Toggle(
+                "屏幕共享时隐藏窗口",
+                isOn: Binding(
+                    get: { coordinator.config.hideFromScreenSharing },
+                    set: { coordinator.setHideFromScreenSharing($0) }
+                )
+            )
+            Toggle(
+                stealthNotchLabel,
+                isOn: Binding(
+                    get: { coordinator.config.stealthNotchWhenIdle },
+                    set: { coordinator.setStealthNotchWhenIdle($0) }
+                )
+            )
+            Toggle(
+                "展开工作台时默认显示右侧 AI 侧边栏",
+                isOn: Binding(
+                    get: { coordinator.config.sidebarVisibleByDefault },
+                    set: { coordinator.setSidebarVisibleByDefault($0) }
+                )
+            )
+            Toggle(
+                "默认使用浮窗模式（刘海胶囊 + 置顶浮窗）",
+                isOn: Binding(
+                    get: { coordinator.config.workbenchAlwaysOnTop },
+                    set: { coordinator.setWorkbenchAlwaysOnTop($0) }
+                )
+            )
             Text("开启：浮窗模式（顶部刘海胶囊 + 置顶浮窗）；关闭：普通窗口模式（带原生红黄绿关闭/最小化/最大化标题栏，支持 ⌘Tab 与 Dock 最小化）。可随时在工作台右上角或按 ⌘⇧P 无损切换。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -2221,49 +2293,50 @@ public struct SettingsView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("工作台窗口不透明度（实时预览）")
+                    Text("工作台窗口不透明度")
                     Spacer()
-                    Text("\(String(Int((settingsDraft.draftConfig.workbenchOpacity * 100).rounded())))%")
+                    Text("\(String(Int((coordinator.workbenchOpacity * 100).rounded())))%")
                         .font(.caption.monospaced().weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
 
                 Slider(
-                    value: $settingsDraft.draftConfig.workbenchOpacity,
+                    value: Binding(
+                        get: { coordinator.workbenchOpacity },
+                        set: { coordinator.setWorkbenchOpacity($0) }
+                    ),
                     in: AppConfig.workbenchOpacityRange
                 )
-                .onChange(of: settingsDraft.draftConfig.workbenchOpacity) { _, newValue in
-                    coordinator.previewWorkbenchOpacity(newValue)
-                }
 
                 HStack(spacing: 6) {
                     ForEach([0.60, 0.80, 1.0], id: \.self) { preset in
                         let presetPercent = Int((preset * 100).rounded())
-                        let isSelected = abs(settingsDraft.draftConfig.workbenchOpacity - preset) < 0.02
+                        let isSelected = abs(coordinator.workbenchOpacity - preset) < 0.02
                         Button("\(String(presetPercent))%") {
-                            settingsDraft.draftConfig.workbenchOpacity = preset
-                            coordinator.previewWorkbenchOpacity(preset)
+                            coordinator.setWorkbenchOpacity(preset)
                         }
                         .controlSize(.mini)
                         .buttonStyle(.bordered)
                         .tint(isSelected ? .accentColor : .secondary)
                     }
                     Spacer()
-                    Text("支持 45%–100%，点击「保存设置」后持久化；放弃或关闭将恢复原值")
+                    Text("支持 45%–100%，调整后即时生效并自动保存")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
+        } header: {
+            sectionHeader("隐私与工作台偏好", mode: .liveApply)
         }
 
-        // Section D: Hotkeys Reference (Global vs In-Window)
-        Section("快捷键一览") {
+        // Section D: Custom Global HotKeys & In-Window Shortcuts (Immediate Live-Apply)
+        Section {
             if !coordinator.failedHotKeys.isEmpty {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .padding(.top, 1)
-                    Text("以下全局热键在启动时注册冲突：\(coordinator.failedHotKeys.joined(separator: "、"))。可通过菜单栏图标或界面按钮操作。")
+                    Text("以下全局热键存在系统或应用冲突：\(coordinator.failedHotKeys.joined(separator: "、"))。可点击右侧按钮重新录制组合键，或通过菜单栏图标操作。")
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2272,18 +2345,33 @@ public struct SettingsView: View {
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("全局热键（任意应用前台可用）")
+            VStack(alignment: .leading, spacing: 8) {
+                Text("全局热键（任意应用前台可用 · 点击快捷键按钮后按下新组合键）")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                hotkeyReferenceRow(keys: "⌥Space", description: "展开 / 收起工作台与顶部刘海胶囊")
-                hotkeyReferenceRow(keys: "⌥B", description: "快速打红旗微书签")
-                hotkeyReferenceRow(keys: "⌥↩", description: "一键「怎么回」（基于近 90 秒速出 3 条口播提纲）")
-                hotkeyReferenceRow(keys: "⌥/", description: "展开并聚焦参谋输入框（扩写想法或输入 / 快令）")
-                hotkeyReferenceRow(keys: "⌥⇧S", description: "按需抓取当前屏幕本地 OCR 上下文入参")
-                hotkeyReferenceRow(keys: "⌥M", description: "鼠标穿透提词模式（浮窗不挡下方点击）")
+
+                ForEach(HotKeyManager.Action.allCases) { action in
+                    hotKeyRecorderRow(for: action)
+                }
+
+                HStack {
+                    Text("至少需要包含一个修饰键（⌘ / ⌥ / ⌃ / ⇧），按 Esc 取消录制。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("全部恢复默认") {
+                        coordinator.resetAllHotKeyBindings()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .disabled(!coordinator.hasCustomHotKeyBindings)
+                }
+                .padding(.top, 2)
             }
             .padding(.vertical, 2)
+            .onDisappear {
+                coordinator.cancelRecordingHotKey()
+            }
 
             Divider()
 
@@ -2293,12 +2381,126 @@ public struct SettingsView: View {
                     .foregroundStyle(.secondary)
                 hotkeyReferenceRow(keys: "⌘⇧P", description: "置顶浮窗 ↔ 普通窗口切换")
                 hotkeyReferenceRow(keys: "⌘⇧F", description: "工作台 ↔ 沉浸最大化切换")
+                hotkeyReferenceRow(keys: "⌘F", description: "搜索当前会议逐字稿")
                 hotkeyReferenceRow(keys: "⌘N", description: "新建会议草稿")
                 hotkeyReferenceRow(keys: "⌘,", description: "打开偏好设置")
-                hotkeyReferenceRow(keys: "⌘S", description: "保存设置（在偏好设置窗口内）")
+                hotkeyReferenceRow(keys: "⌘S", description: "保存并应用设置（在偏好设置窗口内）")
                 hotkeyReferenceRow(keys: "⌘W", description: "关闭当前窗口")
             }
             .padding(.vertical, 2)
+        } header: {
+            sectionHeader("全局热键与快捷键", mode: .liveApply)
+        }
+    }
+
+    // MARK: - HotKey Recorder Row & Section Header Helpers
+
+    private enum SectionPersistenceMode {
+        case liveApply
+        case saveBuffered
+    }
+
+    private func sectionHeader(_ title: String, mode: SectionPersistenceMode) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+            switch mode {
+            case .liveApply:
+                Text("即时生效")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Color.green.opacity(0.12), in: Capsule())
+            case .saveBuffered:
+                Text("需保存生效")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
+            }
+        }
+    }
+
+    private func hotKeyRecorderRow(for action: HotKeyManager.Action) -> some View {
+        let binding = coordinator.effectiveHotKeyBinding(for: action.rawValue)
+        let isRecording = coordinator.recordingHotKeyActionId == action.rawValue
+        let hasConflict = coordinator.failedHotKeyByActionId[action.rawValue] != nil
+        let isDefault = (binding == action.defaultBinding)
+
+        return HStack(spacing: 8) {
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { binding.isEnabled },
+                    set: { coordinator.toggleHotKeyEnabled(actionId: action.rawValue, isEnabled: $0) }
+                )
+            )
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .labelsHidden()
+            .help(binding.isEnabled ? "点击禁用此全局热键" : "点击启用此全局热键")
+
+            Text(action.displayName)
+                .font(.caption)
+                .foregroundStyle(binding.isEnabled ? .primary : .secondary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            if hasConflict && binding.isEnabled {
+                Text("冲突")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Color.red.opacity(0.14), in: Capsule())
+                    .help("快捷键 \(binding.displayString) 与系统或其他应用冲突，请点击按钮重新录制")
+            }
+
+            Button {
+                coordinator.startRecordingHotKey(actionId: action.rawValue)
+            } label: {
+                Text(
+                    isRecording
+                        ? "按下组合键 (Esc 取消)"
+                        : (binding.isEnabled ? binding.displayString : "已禁用")
+                )
+                .font(.caption.monospaced().weight(.semibold))
+                .foregroundStyle(
+                    isRecording
+                        ? Color.accentColor
+                        : (hasConflict && binding.isEnabled ? Color.red : (binding.isEnabled ? Color.primary : Color.secondary))
+                )
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .frame(minWidth: isRecording ? 132 : 76)
+                .background(
+                    isRecording
+                        ? Color.accentColor.opacity(0.16)
+                        : (hasConflict && binding.isEnabled ? Color.red.opacity(0.10) : Color.secondary.opacity(0.14)),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(
+                            isRecording
+                                ? Color.accentColor
+                                : (hasConflict && binding.isEnabled ? Color.red.opacity(0.65) : Color.clear),
+                            lineWidth: 1
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .help(isRecording ? "按下新组合键完成录制，或按 Esc 取消" : "点击后按下新组合键以自定义快捷键")
+
+            Button("恢复默认") {
+                coordinator.resetHotKeyBinding(actionId: action.rawValue)
+            }
+            .controlSize(.mini)
+            .buttonStyle(.bordered)
+            .disabled(isDefault)
+            .opacity(isDefault ? 0.45 : 1.0)
         }
     }
 

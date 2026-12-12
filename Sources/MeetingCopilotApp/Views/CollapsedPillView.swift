@@ -131,7 +131,7 @@ public struct CollapsedPillView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("点击刘海展开 Meeting Copilot (⌥Space)")
+                .help("点击刘海展开 Meeting Copilot\(coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.toggleHUD.rawValue))")
                 .accessibilityLabel("展开 Meeting Copilot")
                 .accessibilityHint("点击展开 Meeting Copilot 工作台")
                 .accessibilityIdentifier("notch.expand")
@@ -162,7 +162,7 @@ public struct CollapsedPillView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("点击顶部胶囊展开 Meeting Copilot (⌥Space)")
+                .help("点击顶部胶囊展开 Meeting Copilot\(coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.toggleHUD.rawValue))")
                 .accessibilityLabel("展开 Meeting Copilot")
                 .accessibilityHint("点击展开 Meeting Copilot 工作台")
                 .accessibilityIdentifier("notch.expand")
@@ -261,10 +261,11 @@ public struct CollapsedPillView: View {
     }
 
     private var standbyTooltip: String {
+        let suffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.toggleHUD.rawValue)
         if coordinator.aiEgressDisabled {
-            return "Meeting Copilot 在线待命（离线隐私模式）· 点击展开 (⌥Space)"
+            return "Meeting Copilot 在线待命（离线隐私模式）· 点击展开\(suffix)"
         }
-        return "Meeting Copilot 在线待命 · 点击展开 (⌥Space)"
+        return "Meeting Copilot 在线待命 · 点击展开\(suffix)"
     }
 
     private var standbyOnlineDot: some View {
@@ -306,9 +307,10 @@ public struct CollapsedPillView: View {
         let centerGap = geometry.hasHardwareNotch
             ? geometry.notchWidth
             : NotchGeometry.nonNotchedActiveCenterGap
+        let toggleSuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.toggleHUD.rawValue)
         let expandHelp = geometry.hasHardwareNotch
-            ? "点击展开 Meeting Copilot 工作台 (⌥Space)"
-            : "点击展开 Meeting Copilot 工作台 (⌥Space) · 可左右拖动调整位置"
+            ? "点击展开 Meeting Copilot 工作台\(toggleSuffix)"
+            : "点击展开 Meeting Copilot 工作台\(toggleSuffix) · 可左右拖动调整位置"
 
         return ZStack(alignment: .top) {
             // Full-island pure #000000 bezel-fused expand target
@@ -581,10 +583,16 @@ public struct CollapsedPillView: View {
     private var notchContextMenu: some View {
         let hasSession = coordinator.currentSession != nil && coordinator.workbenchSessionMode != .newDraft
 
-        Button("展开工作台 (⌥Space)") {
+        let toggleSuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.toggleHUD.rawValue)
+        let whatToSaySuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.tacticalWhatToSay.rawValue)
+        let focusDockSuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.focusTacticalDock.rawValue)
+        let screenOCRSuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.captureScreenOCR.rawValue)
+        let bookmarkSuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.microBookmark.rawValue)
+
+        Button("展开工作台\(toggleSuffix)") {
             coordinator.toggleExpanded()
         }
-        Button("一键怎么回 (⌥↩)") {
+        Button("一键怎么回\(whatToSaySuffix)") {
             guard hasSession else {
                 coordinator.triggerTacticalChip(.whatToSay)
                 return
@@ -596,11 +604,11 @@ public struct CollapsedPillView: View {
             coordinator.triggerTacticalChip(.whatToSay)
         }
         .disabled(!hasSession)
-        Button("聚焦参谋栏 (⌥/)") {
+        Button("聚焦参谋栏\(focusDockSuffix)") {
             coordinator.focusTacticalInputBar()
         }
         .disabled(!hasSession)
-        Button("读取当前屏幕 (⌥⇧S)") {
+        Button("读取当前屏幕\(screenOCRSuffix)") {
             coordinator.captureScreenContextOnDemandInternal(
                 includeImage: coordinator.includeScreenImageOnNextAsk,
                 focusTacticalDockOnSuccess: true
@@ -627,7 +635,7 @@ public struct CollapsedPillView: View {
                 Task { await coordinator.startNewSession() }
             }
         }
-        Button("添加微书签 (⌥B)") {
+        Button("添加微书签\(bookmarkSuffix)") {
             coordinator.openBookmarkBar()
         }
         .disabled(!hasSession)

@@ -179,22 +179,39 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
                 self.coordinator.toggleClickThroughMode()
             }
         }
-        let failedHotKeys = hk.registerDefaultHotKeys()
         self.hotKeyManager = hk
-        coordinator.failedHotKeys = failedHotKeys
+        coordinator.onReloadHotKeys = { [weak self] overrides in
+            guard let self, let manager = self.hotKeyManager else { return }
+            let resolved = HotKeyManager.resolvedBindings(from: overrides)
+            let conflicts = manager.register(bindings: resolved)
+            self.coordinator.applyHotKeyRegistrationResult(conflicts)
+        }
+        coordinator.onSetHotKeySuspended = { [weak self] suspended in
+            guard let self, let manager = self.hotKeyManager else { return }
+            if suspended {
+                manager.suspendRegistration()
+            } else {
+                let resolved = HotKeyManager.resolvedBindings(from: self.coordinator.config.hotKeyBindings)
+                let conflicts = manager.resumeRegistration(bindings: resolved)
+                self.coordinator.applyHotKeyRegistrationResult(conflicts)
+            }
+        }
 
         Task { @MainActor in
             await coordinator.bootstrap()
             hasBootstrapped = true
+            let resolvedHotKeys = HotKeyManager.resolvedBindings(from: coordinator.config.hotKeyBindings)
+            let hotKeyConflicts = hk.register(bindings: resolvedHotKeys)
+            coordinator.applyHotKeyRegistrationResult(hotKeyConflicts)
             hudPanel?.applyHideFromScreenSharing(coordinator.config.hideFromScreenSharing)
             standardWindow?.applyHideFromScreenSharing(coordinator.config.hideFromScreenSharing)
             settingsWindow?.sharingType = coordinator.config.hideFromScreenSharing ? .none : .readOnly
             if hudPanel?.isVisible != true && standardWindow?.isVisible != true {
                 syncWindowPresentation()
             }
-            if !failedHotKeys.isEmpty {
+            if !coordinator.failedHotKeys.isEmpty {
                 coordinator.showToast(
-                    "全局热键冲突（\(failedHotKeys.joined(separator: "、"))），可通过菜单栏或界面按钮操作",
+                    "全局热键冲突（\(coordinator.failedHotKeys.joined(separator: "、"))），可通过菜单栏或界面按钮操作",
                     severity: .warning
                 )
             }
@@ -212,6 +229,7 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
     }
 
     public func applicationDidResignActive(_ notification: Notification) {
+        coordinator.cancelRecordingHotKey()
         syncSettingsWindowLevel(appIsActive: false)
     }
 
@@ -890,6 +908,14 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         default:
             return false
         }
+    }
+
+    public func windowDidResignKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              window === settingsWindow else {
+            return
+        }
+        coordinator.cancelRecordingHotKey()
     }
 
     public func windowWillClose(_ notification: Notification) {

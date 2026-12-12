@@ -292,8 +292,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             titleText = baseTitleText
         }
 
+        let clickThroughKeyHint = coordinator.hotKeyDisplayHint(for: HotKeyManager.Action.toggleClickThrough.rawValue)
+        let clickThroughTag = clickThroughKeyHint.isEmpty ? "鼠标穿透" : "鼠标穿透(\(clickThroughKeyHint))"
         let effectiveToolTip = coordinator.isClickThroughMode
-            ? "\(baseToolTip) · 鼠标穿透(⌥M)"
+            ? "\(baseToolTip) · \(clickThroughTag)"
             : baseToolTip
 
         let signature = RenderedStatusSignature(
@@ -335,8 +337,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
+        let toggleHUDSuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.toggleHUD.rawValue)
+        let clickThroughSuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.toggleClickThrough.rawValue)
+        let whatToSaySuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.tacticalWhatToSay.rawValue)
+        let focusDockSuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.focusTacticalDock.rawValue)
+        let screenOCRSuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.captureScreenOCR.rawValue)
+        let bookmarkSuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.microBookmark.rawValue)
+
         if coordinator.isClickThroughMode {
-            let escapeItem = makeItem(title: "退出鼠标穿透模式 (⌥M)", action: #selector(handleDisableClickThrough))
+            let escapeItem = makeItem(title: "退出鼠标穿透模式\(clickThroughSuffix)", action: #selector(handleDisableClickThrough))
             if let icon = NSImage(systemSymbolName: "cursorarrow.click.2", accessibilityDescription: nil) {
                 escapeItem.image = icon
             }
@@ -424,22 +433,22 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         let isStandardMiniaturized = isStandardWindowMiniaturized?() ?? false
         if !coordinator.isWindowPinnedOnTop && coordinator.isExpanded && coordinator.isStandardWindowHidden {
-            menu.addItem(makeItem(title: "重新打开工作台窗口 (⌥Space)", action: #selector(handleBringToFront)))
+            menu.addItem(makeItem(title: "重新打开工作台窗口\(toggleHUDSuffix)", action: #selector(handleBringToFront)))
             menu.addItem(makeItem(title: "收起为顶部刘海胶囊", action: #selector(handleCollapseToPill)))
         } else if !coordinator.isWindowPinnedOnTop && coordinator.isExpanded && isStandardMiniaturized {
-            menu.addItem(makeItem(title: "恢复工作台窗口 (⌥Space)", action: #selector(handleToggleHUD)))
+            menu.addItem(makeItem(title: "恢复工作台窗口\(toggleHUDSuffix)", action: #selector(handleToggleHUD)))
             menu.addItem(makeItem(title: "收起为顶部刘海胶囊", action: #selector(handleCollapseToPill)))
         } else if !coordinator.isWindowPinnedOnTop && coordinator.isExpanded {
             if onBringToFront != nil {
                 menu.addItem(makeItem(title: "前置工作台窗口", action: #selector(handleBringToFront)))
             }
-            menu.addItem(makeItem(title: "收起为顶部刘海胶囊 (⌥Space)", action: #selector(handleCollapseToPill)))
+            menu.addItem(makeItem(title: "收起为顶部刘海胶囊\(toggleHUDSuffix)", action: #selector(handleCollapseToPill)))
         } else {
             let toggleTitle: String
             if coordinator.isExpanded {
-                toggleTitle = "收起浮窗 (⌥Space)"
+                toggleTitle = "收起浮窗\(toggleHUDSuffix)"
             } else {
-                toggleTitle = coordinator.isWindowPinnedOnTop ? "展开置顶浮窗 (⌥Space)" : "展开标准窗口 (⌥Space)"
+                toggleTitle = coordinator.isWindowPinnedOnTop ? "展开置顶浮窗\(toggleHUDSuffix)" : "展开标准窗口\(toggleHUDSuffix)"
             }
             menu.addItem(makeItem(title: toggleTitle, action: #selector(handleToggleHUD)))
             if coordinator.isExpanded && !coordinator.isEffectivelyPinnedOnTop, onBringToFront != nil {
@@ -475,7 +484,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         displayStealthSubmenu.addItem(stealthNotchItem)
 
         let clickThroughItem = makeItem(
-            title: "鼠标穿透模式 (⌥M)",
+            title: "鼠标穿透模式\(clickThroughSuffix)",
             action: #selector(handleToggleClickThrough)
         )
         clickThroughItem.state = coordinator.isClickThroughMode ? .on : .off
@@ -503,19 +512,19 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         let hasSession = coordinator.currentSession != nil && coordinator.workbenchSessionMode != .newDraft
 
-        let whatToSayItem = makeItem(title: "一键怎么回 (⌥↩)", action: #selector(handleTacticalWhatToSay))
+        let whatToSayItem = makeItem(title: "一键怎么回\(whatToSaySuffix)", action: #selector(handleTacticalWhatToSay))
         whatToSayItem.isEnabled = hasSession
         menu.addItem(whatToSayItem)
 
-        let focusDockItem = makeItem(title: "聚焦参谋栏 (⌥/)", action: #selector(handleFocusTacticalDock))
+        let focusDockItem = makeItem(title: "聚焦参谋栏\(focusDockSuffix)", action: #selector(handleFocusTacticalDock))
         focusDockItem.isEnabled = hasSession
         menu.addItem(focusDockItem)
 
-        let screenOCRItem = makeItem(title: "读取当前屏幕 (⌥⇧S)", action: #selector(handleCaptureScreenOCR))
+        let screenOCRItem = makeItem(title: "读取当前屏幕\(screenOCRSuffix)", action: #selector(handleCaptureScreenOCR))
         screenOCRItem.isEnabled = hasSession
         menu.addItem(screenOCRItem)
 
-        let bookmarkItem = makeItem(title: "添加微书签 (⌥B)", action: #selector(handleBookmark))
+        let bookmarkItem = makeItem(title: "添加微书签\(bookmarkSuffix)", action: #selector(handleBookmark))
         bookmarkItem.isEnabled = hasSession
         menu.addItem(bookmarkItem)
 

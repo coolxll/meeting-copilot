@@ -304,6 +304,10 @@ public final class MeetingCoordinator {
     public var toastMessage: String?
     public var toastSeverity: ToastSeverity = .info
     public var failedHotKeys: [String] = []
+    public var failedHotKeyByActionId: [String: String] = [:]
+    public var recordingHotKeyActionId: String? = nil
+    @ObservationIgnored var hotKeyRecorderEventMonitor: Any?
+    @ObservationIgnored weak var hotKeyRecorderWindow: NSWindow?
     public var warningBanner: AudioCaptureWarning?
     public var silenceNudgeActive: Bool = false
 
@@ -516,6 +520,8 @@ public final class MeetingCoordinator {
     @ObservationIgnored public var onOpacityChanged: (@MainActor (Double) -> Void)?
     @ObservationIgnored public var onClickThroughChanged: (@MainActor (Bool) -> Void)?
     @ObservationIgnored public var onCollapsedToast: (@MainActor (String, ToastSeverity) -> Void)?
+    @ObservationIgnored public var onReloadHotKeys: (@MainActor ([String: HotKeyBinding]?) -> Void)?
+    @ObservationIgnored public var onSetHotKeySuspended: (@MainActor (Bool) -> Void)?
 
     var activeTingwuSession: TingwuStreamingSession?
     var activeTingwuGeneration: UInt64 = 0
@@ -1227,21 +1233,25 @@ public final class MeetingCoordinator {
     }
 
     public func toggleHideFromScreenSharing() {
-        let next = !config.hideFromScreenSharing
-        config.hideFromScreenSharing = next
-        settingsDraft.syncLiveConfigField(\.hideFromScreenSharing, newValue: next, forceUpdateDraft: true)
-        onSharingTypeChanged?(next)
+        setHideFromScreenSharing(!config.hideFromScreenSharing)
+    }
+
+    public func setHideFromScreenSharing(_ enabled: Bool) {
+        guard config.hideFromScreenSharing != enabled else { return }
+        config.hideFromScreenSharing = enabled
+        settingsDraft.syncLiveConfigField(\.hideFromScreenSharing, newValue: enabled, forceUpdateDraft: true)
+        onSharingTypeChanged?(enabled)
         Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await self.store.updateConfig { $0.hideFromScreenSharing = next }
+                _ = try await self.store.updateConfig { $0.hideFromScreenSharing = enabled }
             } catch {
                 self.showToast("保存屏幕共享隐身设置失败：\(error.localizedDescription)", severity: .error)
             }
         }
         showToast(
-            next ? "已开启屏幕共享隐身" : "已关闭屏幕共享隐身",
-            severity: next ? .success : .info
+            enabled ? "已开启屏幕共享隐身" : "已关闭屏幕共享隐身",
+            severity: enabled ? .success : .info
         )
     }
 
@@ -1259,6 +1269,18 @@ public final class MeetingCoordinator {
         opacitySaveTask = nil
         workbenchOpacity = committed
         onOpacityChanged?(committed)
+    }
+
+    public func flushPendingWorkbenchOpacitySave() async {
+        guard let pending = opacitySaveTask else { return }
+        pending.cancel()
+        opacitySaveTask = nil
+        let committed = AppConfig.clampWorkbenchOpacity(config.workbenchOpacity)
+        do {
+            _ = try await store.updateConfig { $0.workbenchOpacity = committed }
+        } catch {
+            showToast("保存窗口不透明度失败：\(error.localizedDescription)", severity: .error)
+        }
     }
 
     public func setWorkbenchOpacity(_ value: Double) {
@@ -1304,7 +1326,9 @@ public final class MeetingCoordinator {
         renameSpeakerAnchorSegmentId = nil
         renameSpeakerAnchorChipId = nil
         onClickThroughChanged?(true)
-        showToast("已开启鼠标穿透提词模式（按 ⌥M 或点击菜单栏图标退出）", severity: .success)
+        let exitKeyHint = hotKeyDisplayHint(for: HotKeyManager.Action.toggleClickThrough.rawValue)
+        let exitInstruction = exitKeyHint.isEmpty ? "从菜单栏图标退出" : "按 \(exitKeyHint) 或点击菜单栏图标退出"
+        showToast("已开启鼠标穿透提词模式（\(exitInstruction)）", severity: .success)
     }
 
     public func disableClickThroughMode() {
@@ -1333,7 +1357,7 @@ public final class MeetingCoordinator {
         }
         let pinned = isWindowPinnedOnTop
         config.workbenchAlwaysOnTop = pinned
-        settingsDraft.syncLiveConfigField(\.workbenchAlwaysOnTop, newValue: pinned)
+        settingsDraft.syncLiveConfigField(\.workbenchAlwaysOnTop, newValue: pinned, forceUpdateDraft: true)
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -1351,22 +1375,55 @@ public final class MeetingCoordinator {
         )
     }
 
+    public func setWorkbenchAlwaysOnTop(_ pinned: Bool) {
+        guard config.workbenchAlwaysOnTop != pinned || isWindowPinnedOnTop != pinned else { return }
+        isWindowPinnedOnTop = pinned
+        if !pinned {
+            disableClickThroughMode()
+        } else {
+            isStandardWindowHidden = false
+        }
+        config.workbenchAlwaysOnTop = pinned
+        settingsDraft.syncLiveConfigField(\.workbenchAlwaysOnTop, newValue: pinned, forceUpdateDraft: true)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.store.updateConfig { $0.workbenchAlwaysOnTop = pinned }
+            } catch {
+                self.showToast("保存窗口置顶偏好失败：\(error.localizedDescription)", severity: .error)
+            }
+        }
+        onLayoutStateChanged?()
+        showToast(
+            pinned
+                ? "已切换为置顶浮窗模式（刘海胶囊 + 始终浮于最前）"
+                : "已切换为普通窗口模式（带原生红黄绿最小化/最大化栏，支持 ⌘Tab）",
+            severity: .info
+        )
+    }
+
     public func toggleStealthNotchWhenIdle() {
-        let next = !config.stealthNotchWhenIdle
-        config.stealthNotchWhenIdle = next
-        settingsDraft.syncLiveConfigField(\.stealthNotchWhenIdle, newValue: next, forceUpdateDraft: true)
+        setStealthNotchWhenIdle(!config.stealthNotchWhenIdle)
+    }
+
+    public func setStealthNotchWhenIdle(_ enabled: Bool) {
+        guard config.stealthNotchWhenIdle != enabled else { return }
+        config.stealthNotchWhenIdle = enabled
+        settingsDraft.syncLiveConfigField(\.stealthNotchWhenIdle, newValue: enabled, forceUpdateDraft: true)
         onLayoutStateChanged?()
         Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await self.store.updateConfig { $0.stealthNotchWhenIdle = next }
+                _ = try await self.store.updateConfig { $0.stealthNotchWhenIdle = enabled }
             } catch {
                 self.showToast("保存刘海隐匿设置失败：\(error.localizedDescription)", severity: .error)
             }
         }
+        let toggleHint = hotKeyDisplayHint(for: HotKeyManager.Action.toggleHUD.rawValue)
+        let expandTip = toggleHint.isEmpty ? "点刘海展开" : "点刘海或 \(toggleHint) 展开"
         showToast(
-            next
-                ? "已开启待命完全隐匿刘海（点刘海或 ⌥Space 展开）"
+            enabled
+                ? "已开启待命完全隐匿刘海（\(expandTip)）"
                 : "已恢复待命刘海状态微耳",
             severity: .info
         )
@@ -1408,10 +1465,14 @@ public final class MeetingCoordinator {
     }
 
     public func toggleRightSidebarVisible() {
-        isRightSidebarVisible.toggle()
-        let visible = isRightSidebarVisible
+        setSidebarVisibleByDefault(!isRightSidebarVisible)
+    }
+
+    public func setSidebarVisibleByDefault(_ visible: Bool) {
+        guard config.sidebarVisibleByDefault != visible || isRightSidebarVisible != visible else { return }
+        isRightSidebarVisible = visible
         config.sidebarVisibleByDefault = visible
-        settingsDraft.syncLiveConfigField(\.sidebarVisibleByDefault, newValue: visible)
+        settingsDraft.syncLiveConfigField(\.sidebarVisibleByDefault, newValue: visible, forceUpdateDraft: true)
         Task { [weak self] in
             guard let self else { return }
             do {

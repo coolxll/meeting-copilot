@@ -301,16 +301,19 @@ public struct WorkbenchView: View {
                         recordingModeAndMicMenu
                     }
 
-                    // ⌥B Bookmark toggle
+                    // Bookmark toggle
+                    let bookmarkHint = coordinator.hotKeyDisplayHint(for: HotKeyManager.Action.microBookmark.rawValue)
                     Button {
                         coordinator.toggleBookmarkBar()
                     } label: {
                         HStack(spacing: 2) {
                             Image(systemName: "bookmark.fill")
                                 .font(.system(size: 10))
-                            Text("⌥B")
-                                .font(.system(size: 10, weight: .semibold))
-                                .lineLimit(1)
+                            if !bookmarkHint.isEmpty {
+                                Text(bookmarkHint)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .lineLimit(1)
+                            }
                         }
                         .foregroundStyle(.yellow)
                         .padding(.horizontal, 5)
@@ -322,7 +325,7 @@ public struct WorkbenchView: View {
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
-                    .help("添加人工微书签 (⌥B)")
+                    .help("添加人工微书签\(coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.microBookmark.rawValue))")
 
                     aiEgressToggleButton(isNewDraft: false)
                     stealthHUDButton
@@ -442,7 +445,7 @@ public struct WorkbenchView: View {
                     .background(Color.white.opacity(0.08), in: Circle())
             }
             .buttonStyle(.plain)
-            .help("收起到顶部刘海胶囊 (⌥Space)")
+            .help("收起到顶部刘海胶囊\(coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.toggleHUD.rawValue))")
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
@@ -620,7 +623,7 @@ public struct WorkbenchView: View {
                 Button {
                     coordinator.toggleBookmarkBar()
                 } label: {
-                    Label("添加微书签 (⌥B)", systemImage: "bookmark.fill")
+                    Label("添加微书签\(coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.microBookmark.rawValue))", systemImage: "bookmark.fill")
                 }
 
                 Button {
@@ -656,8 +659,9 @@ public struct WorkbenchView: View {
             Button {
                 coordinator.toggleClickThroughMode()
             } label: {
+                let clickThroughSuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.toggleClickThrough.rawValue)
                 Label(
-                    coordinator.isClickThroughMode ? "退出鼠标穿透模式 (⌥M)" : "开启鼠标穿透模式 (⌥M)",
+                    coordinator.isClickThroughMode ? "退出鼠标穿透模式\(clickThroughSuffix)" : "开启鼠标穿透模式\(clickThroughSuffix)",
                     systemImage: "cursorarrow.click.2"
                 )
             }
@@ -723,7 +727,9 @@ public struct WorkbenchView: View {
 
     private var clickThroughBanner: some View {
         HStack(spacing: 6) {
-            Text("👁 鼠标穿透提词模式已开启（点击直接穿透至下方应用 · 按 ⌥M 或从菜单栏恢复操作）")
+            let exitHint = coordinator.hotKeyDisplayHint(for: HotKeyManager.Action.toggleClickThrough.rawValue)
+            let exitCopy = exitHint.isEmpty ? "从菜单栏恢复操作" : "按 \(exitHint) 或从菜单栏恢复操作"
+            Text("👁 鼠标穿透提词模式已开启（点击直接穿透至下方应用 · \(exitCopy)）")
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(.white)
                 .lineLimit(1)
@@ -777,7 +783,7 @@ public struct WorkbenchView: View {
         .popover(isPresented: stealthPopoverIsPresentedBinding, arrowEdge: .bottom) {
             stealthHUDPopoverContent
         }
-        .help("隐身提词：当前不透明度 \(String(opacityPercent))% · 鼠标穿透 (⌥M)")
+        .help("隐身提词：当前不透明度 \(String(opacityPercent))% · 鼠标穿透\(coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.toggleClickThrough.rawValue))")
     }
 
     private var stealthHUDPopoverContent: some View {
@@ -826,8 +832,9 @@ public struct WorkbenchView: View {
                     coordinator.toggleClickThroughMode()
                 } label: {
                     HStack(spacing: 6) {
+                        let clickThroughSuffix = coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.toggleClickThrough.rawValue)
                         Image(systemName: coordinator.isClickThroughMode ? "cursorarrow.click" : "cursorarrow.motionlines")
-                        Text(coordinator.isClickThroughMode ? "退出鼠标穿透提词 (⌥M)" : "开启鼠标穿透提词 (⌥M)")
+                        Text(coordinator.isClickThroughMode ? "退出鼠标穿透提词\(clickThroughSuffix)" : "开启鼠标穿透提词\(clickThroughSuffix)")
                             .font(.system(size: 11.5, weight: .semibold))
                         Spacer()
                     }
@@ -844,7 +851,9 @@ public struct WorkbenchView: View {
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("开启后点击将直接穿透至下方应用；随时按 ⌥M 或从菜单栏恢复操作。")
+                    let exitHint = coordinator.hotKeyDisplayHint(for: HotKeyManager.Action.toggleClickThrough.rawValue)
+                    let exitCopy = exitHint.isEmpty ? "从菜单栏恢复操作" : "按 \(exitHint) 或从菜单栏恢复操作"
+                    Text("开启后点击将直接穿透至下方应用；随时\(exitCopy)。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

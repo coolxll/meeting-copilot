@@ -1506,7 +1506,9 @@ public struct CardStreamView: View {
             }
             return "推荐使用 DeepSeek 等低价 Flash 模型驱动快慢双通道，或在设置中启用本地 CLI 引擎（Codex / Claude / Gemini / agy）免 API Key；也可通过左栏选句直接丢给本地 agy 或剪贴板。"
         }
-        return "开始录制后，快通道每 20–40s 自动提炼「概念/扩展」，慢通道每 2–3 分钟或 ⌥B 书签扫描「注意」风险；点击卡片标题或时间戳即可高亮回跳左栏原话。"
+        let bookmarkKey = coordinator.hotKeyDisplayHint(for: HotKeyManager.Action.microBookmark.rawValue)
+        let bookmarkHint = bookmarkKey.isEmpty ? "微书签" : "\(bookmarkKey) 书签"
+        return "开始录制后，快通道每 20–40s 自动提炼「概念/扩展」，慢通道每 2–3 分钟或\(bookmarkHint)扫描「注意」风险；点击卡片标题或时间戳即可高亮回跳左栏原话。"
     }
 
     private var statusPillDotColor: Color {
@@ -1642,7 +1644,7 @@ public struct CardStreamView: View {
             .fixedSize()
             .disabled(coordinator.aiEgressDisabled || coordinator.isRunningTacticalAsk)
             .opacity(coordinator.aiEgressDisabled ? 0.45 : 1.0)
-            .help(coordinator.aiEgressDisabled ? "本场已关闭 AI 外发" : "针对此提问立刻生成 0.5 秒口播提纲 (⌥↩)")
+            .help(coordinator.aiEgressDisabled ? "本场已关闭 AI 外发" : "针对此提问立刻生成 0.5 秒口播提纲\(coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.tacticalWhatToSay.rawValue))")
 
             Button {
                 coordinator.dismissIncomingQuestion()
@@ -1834,7 +1836,7 @@ public struct CardStreamView: View {
                         title: "💬 怎么回",
                         tint: .cyan,
                         isPrimary: true,
-                        helpText: "基于最近 90 秒给出 3 条口播提纲 (⌥↩)"
+                        helpText: "基于最近 90 秒给出 3 条口播提纲\(coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.tacticalWhatToSay.rawValue))"
                     ) {
                         coordinator.triggerTacticalChip(.whatToSay)
                     }
@@ -1901,7 +1903,7 @@ public struct CardStreamView: View {
                     .buttonStyle(.plain)
                     .fixedSize()
                     .disabled(coordinator.isCapturingScreenContext)
-                    .help("按需抓取当前屏幕本地 OCR 文字入参 (⌥⇧S)")
+                    .help("按需抓取当前屏幕本地 OCR 文字入参\(coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.captureScreenOCR.rawValue))")
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -1992,7 +1994,7 @@ public struct CardStreamView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSubmitTacticalInput)
-                    .help(coordinator.aiEgressDisabled ? "本场已关闭 AI 外发" : "回车扩写为 0.5 秒口播提纲或执行 / 参谋指令 (⌥/)")
+                    .help(coordinator.aiEgressDisabled ? "本场已关闭 AI 外发" : "回车扩写为 0.5 秒口播提纲或执行 / 参谋指令\(coordinator.formattedHotKeySuffix(for: HotKeyManager.Action.focusTacticalDock.rawValue))")
                 }
             }
             .padding(.horizontal, 8)
