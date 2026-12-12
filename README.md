@@ -26,16 +26,26 @@ open dist/MeetingCopilot.app
 # open "meetingcopilot://start?mode=dual&title=TechReview"
 ```
 
-### 左右分栏工作台、三大 AI 引擎与 macOS 体验（v1.3–v1.5）
+### 会中实时 AI 参谋、硬件刘海双模式与局域网第二屏（v1.5–v1.7）
 
-- **三态布局与窗口模式**：支持 **刘海 Pill（`368×40`）↔ 悬浮左右分栏工作台（默认 `900×580`，跨重启记忆）↔ 沉浸最大化（`⌘⇧F`）**，并可一键切换 **`📌 置顶浮窗 ↔ 🪟 普通窗口`（`⌘⇧P`）**（普通窗口支持 `⌘Tab` / Dock / Mission Control）；内置原生 `AppIcon.icns` 与首次启动就绪引导条。
-- **三大一等 AI 引擎**（实时侧边栏 / 划词问答 / 会后终稿纪要统一支持）：
+- **VoiceInk 风格硬件刘海灵动岛 ↔ 标准原生窗口双模式**：
+  - **浮窗模式**：空闲收起时完全贴顶隐身入 MacBook 硬件刘海（`y = 0, statusBar + 3`，零下方遮挡），点击刘海或按 `⌥Space` 弹出；录制/演练/收到 P0 预警或提问时，纯黑 `NotchShape` 沿物理刘海左右两侧无缝延展并闪现单行战术预警；
+  - **标准普通窗口模式（`⌘⇧P`）**：原生 `NSWindow`（红/黄/绿三键：红键藏窗不中断录音、黄键最小化到 Dock、绿键原生最大化/全屏/分屏）；
+  - **隐身提词增强**：支持 `45%–100%` 实时透明度滑块、`⌥M` 鼠标穿透提词模式（`ignoresMouseEvents`，按 `⌥M` 或从菜单栏随时恢复）与防录屏隐藏（`sharingType = .none`）。
+- **会中实时 AI 参谋（v1.6 Live Chief-of-Staff）**：
+  - **常驻两行参谋指令坞（Tactical Dock）**：一键触发 `💬 怎么回`（`⌥↩`）/ `❓ 犀利追问` / `⏪ 近2分速览` / `💡 找更优解`；底部输入框支持敲 **5 字粗想法回车瞬间扩写 3 条口播论点**，或输入 `/` 调出内建与自定义参谋快令（`/架构挑刺`、`/砍需求`、`/压价防守`、`/反问面试官`）；所有回复严格遵循 0.5 秒扫懂提词格式；
+  - **对方提问探测 + 立场/介入度实时切换**：会中可随时切换 5 种参谋立场（`架构评审` / `犀利追问` / `谈判防守` / `面试作答` / `向上汇报`）与 3 档介入强度（`静默手动` / `仅 P0 阻断` / `积极参谋`）；
+  - **按需本机 Apple Vision OCR 抓屏（`⌥⇧S`）**：手动按需抓取屏幕文字（自动排除自身浮窗、默认仅传本地 OCR 文字零图片外发，网页桥模式下可选附带同帧压缩原图）。
+- **深度上下文与零常驻实战工具（v1.7）**：
+  - **会话级纯内存 BM25 知识 RAG**：开会时按需对绑定文档/仓库 Markdown 做标题切片与中英文 BM25 召回，附 `[文件名#标题]` 引用，退出即 0 MB 清零；
+  - **人类钉选锚点（Steering Anchors）& 行内改发言人名**：输入栏一键 `📌` 钉住关注议题让慢通道持续盯防；左栏直接重命名发言人并应用到本场全部及后续实时转写；
+  - **零成本发言占比微条 & 启动时日历预填**：基于双轨 VAD 实时显示 `我 X% · 对方 Y%`（连续独白 ≥90s 轻提醒）；仅在启动/手动刷新时读取 `EventKit` 自动带出当前会议标题与参会人快选；
+  - **会话级局域网手机/iPad 第二屏参谋**：按需生成原生 QR 码与一次性 32 字节随机配对 Token（`HttpOnly; SameSite=Strict` Cookie，会话切换/结束自动吊销，退出即 0 MB 清零），支持线下会议/投屏时在手机端查看实时提词卡与一键触发参谋。
+- **三大一等 AI 引擎**（实时侧边栏 / 战术参谋 / 划词问答 / 会后终稿纪要统一支持）：
   1. **轻量 OpenAI-Compatible API**：支持快/慢通道分别配置模型（如 DeepSeek），快通道（20–40s）提炼「概念 / 扩展」、慢通道（150s 或 `⌥B` 微书签）提炼「注意」；
-  2. **Chrome 伴侣插件网页桥**：复用真实网页订阅（ChatGPT / Gemini / DeepSeek / Kimi），`protocolVersion: 2` + 严格 `chrome-extension://<pairedId>` Origin 校验；
-  3. **原生本地 CLI 引擎（`codex` / `claude` / `gemini` / `agy`）**：基于 `LocalCLICopilotBackend` 直接调用本机已登录 Coding Agent CLI 驱动侧边栏、即时问答、会后终稿纪要与回放 CLI，无需额外 API Key。
-- **高信噪比卡片与领域词表**：支持配置「领域词汇表（Domain Glossary）」及 ASR 同音字容错 Prompt；慢通道输出 **`P0 阻断` / `P1 关注`** 优先级并默认限制每轮最多 **`1`** 张注意卡，点击卡片高亮回跳左栏原话。
-- **跨句选中与三路直抛**：左栏基于增量 `NSTextStorage` 渲染（并隔离 `MeetingClockState` 计时刷新，长会不卡顿），支持「选块模式」与「划词模式」，一键执行 `解释` / `找坑` / `问 AI` / `丢给 agy` / `丢给终端 Agent ▾`（Herdr → `.command` Terminal → 剪贴板）/ `复制带上下文`。
-- **5 标签分类设置、历史管理与内置模拟回放**：设置页按「音频与转写 / AI 引擎与卡片 / 词表与上下文 / 工作区与 Agent / 存储与隐私」5 标签组织并采用隔离的 `SettingsDraftState`；历史抽屉支持 Finder 定位与安全移入废纸篓；支持应用内 `1x–20x` 加速实时回放，以及麦克风输入设备选择器与实时试麦器。
+  2. **Chrome 伴侣插件网页桥**：复用真实网页订阅（ChatGPT / Gemini / DeepSeek / Kimi），`protocolVersion: 2` + 严格 `chrome-extension://<pairedId>` Origin 校验 + 移除宽泛 `"tabs"` 权限；
+  3. **原生本地 CLI 引擎（`codex` / `claude` / `gemini` / `agy`）**：基于 `LocalCLICopilotBackend` 直接调用本机已登录 Coding Agent CLI，无需额外 API Key。
+- **单条 Keychain Vault & 5 标签设置草稿隔离**：全部密钥合并至单条 `secrets_vault_v1` 大幅减少钥匙串授权弹窗；设置页采用 `SettingsDraftState` 支持「放弃更改」；历史抽屉支持 Finder 定位与安全移入废纸篓；支持 `1x–20x` 应用内加速演练回放与麦克风选择器/试麦器。
 
 ### P1B 独立 Chrome 伴侣插件（零额外 API 成本复用网页订阅）
 
@@ -76,12 +86,14 @@ cd companion-extension && npm install && npm run check
   swift run meeting-copilot-replay --audio /path/to/meeting.m4a --long-meeting-bench
   ```
 
-### 连接 `agy` / Claude Desktop / Codex CLI / Gemini CLI（零常驻只读 MCP）
+### 连接 `agy` / Claude Code / Codex CLI / Cursor（零常驻只读「回眸 MCP」）
 
-- **实时 Streamable HTTP MCP**（随 App 运行启停，需 Bearer 鉴权）：`http://127.0.0.1:47821/mcp`
-  - 认证头：`Authorization: Bearer <token>`（Token 存 macOS Keychain，并同步以 `0600` 权限落盘于 `~/Library/Application Support/MeetingCopilot/mcp_token`）；`GET /health` 仅返回服务状态元数据。
-- **无常驻 stdio MCP CLI**（App 退出至 0 MB 后依然可查历史与最新会议）：
+- **首选：无常驻零端口 `stdio` MCP**（App 退出至 0 MB 后依然可跨天按时间范围回溯所有历史会议）：
   - 构建产物：`.build/debug/meeting-copilot-mcp`（打包后位于 `dist/MeetingCopilot.app/Contents/Resources/bin/meeting-copilot-mcp`）
+  - 在设置页「工作区与 Agent」支持 **一键复制 Codex TOML / Claude Code CLI & JSON / Cursor `mcp.json` / 通用 JSON 配置**，并展示 `0600` 权限的零正文访问审计记录（仅记录时间、通道与工具名，绝不记转写原文与 Token）。
+  - 支持 `from_date` / `to_date` / `scenario` / `offset` / `limit` 稳定分页查询。
+- **可选：实时 Streamable HTTP MCP**（随 App 运行启停，需 Bearer 鉴权，纯 `stdio` 用户可直接关闭实现零端口监听）：`http://127.0.0.1:47821/mcp`
+  - 认证头：`Authorization: Bearer <token>`（Token 存单条 Keychain Vault，并同步以 `0600` 权限落盘于 `~/Library/Application Support/MeetingCopilot/mcp_token`）；`GET /health` 仅返回服务状态元数据。
   - 配套 Agent Skill：[skills/meeting-copilot/SKILL.md](./skills/meeting-copilot/SKILL.md)
 
 ## 文档导航

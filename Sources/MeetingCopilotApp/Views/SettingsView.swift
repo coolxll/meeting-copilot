@@ -127,7 +127,7 @@ public struct SettingsView: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let appVersion: String = {
             guard let bundleVersion, !bundleVersion.isEmpty, bundleVersion != "0.1.0", bundleVersion != "__VERSION__" else {
-                return "1.5"
+                return "1.7"
             }
             return bundleVersion
         }()
@@ -1051,6 +1051,7 @@ public struct SettingsView: View {
                 hotkeyReferenceRow(keys: "⌥↩", description: "一键「怎么回」（基于近 90 秒速出 3 条口播提纲）")
                 hotkeyReferenceRow(keys: "⌥/", description: "展开并聚焦参谋输入框（扩写想法或输入 / 快令）")
                 hotkeyReferenceRow(keys: "⌥⇧S", description: "按需抓取当前屏幕本地 OCR 上下文入参")
+                hotkeyReferenceRow(keys: "⌥M", description: "鼠标穿透提词模式（浮窗不挡下方点击）")
                 hotkeyReferenceRow(keys: "⌘⇧P", description: "置顶浮窗 ↔ 标准 macOS 窗口切换")
             }
             .padding(.vertical, 2)
@@ -1195,7 +1196,44 @@ public struct SettingsView: View {
             }
         }
 
-        // Section C: Cross-Meeting Known Terms (`known_terms.json`)
+        // Section C: Zero-Daemon Launch-Time Calendar Prefill (EventKit)
+        Section("启动日历预填（零常驻 EventKit）") {
+            HStack(spacing: 8) {
+                calendarAccessBadge
+                Spacer()
+                Button("授权并刷新当前日程") {
+                    coordinator.refreshCalendarPrefill(requestPermission: true)
+                }
+                .controlSize(.small)
+            }
+
+            if let meeting = coordinator.activeUpcomingCalendarMeeting {
+                HStack(spacing: 8) {
+                    Text("已识别日程：\(meeting.title)")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if !meeting.attendeeNames.isEmpty {
+                        Text("（\(String(meeting.attendeeNames.count)) 位参会人）")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    Button("采用标题") {
+                        coordinator.applyCalendarPrefillTitle()
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            Text("零后台定时器与常驻进程：仅在启动已授权或手动点击刷新时按需读取 macOS 日历，用于一键预填会议标题与发言人改名快选。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        // Section D: Cross-Meeting Known Terms (`known_terms.json`)
         Section("已掌握术语表（known_terms.json · 跨会议不再解释）") {
             if coordinator.knownTerms.isEmpty {
                 Text("暂无忽略术语。在右侧栏「概念」卡片点击「不再解释」即可加入此表，后续会议自动跳过。")
@@ -1487,7 +1525,51 @@ public struct SettingsView: View {
                 .textSelection(.enabled)
         }
 
-        // Section D: Zero-Content MCP Read-Only Access Audit Log
+        // Section D: Session-Scoped Second-Screen LAN Teleprompter (v1.7)
+        Section("会话级手机第二屏（局域网提词）") {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(coordinator.isSecondScreenRunning ? Color.green : Color.gray)
+                    .frame(width: 8, height: 8)
+                Text(
+                    coordinator.isSecondScreenRunning
+                        ? "手机第二屏运行中（端口 \(String(coordinator.config.secondScreenPort))）"
+                        : "手机第二屏未开启（默认端口 \(String(settingsDraft.draftConfig.secondScreenPort))）"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                Spacer()
+                Button(coordinator.isSecondScreenRunning ? "关闭第二屏" : "开启手机第二屏") {
+                    coordinator.toggleSecondScreenServer()
+                }
+                .controlSize(.small)
+                if coordinator.isSecondScreenRunning && !coordinator.secondScreenPairingURL.isEmpty {
+                    Button("复制链接") {
+                        coordinator.copySecondScreenPairingURL()
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            HStack {
+                Text("局域网提词端口")
+                Spacer()
+                TextField(
+                    "47823",
+                    value: $settingsDraft.draftConfig.secondScreenPort,
+                    format: .number.grouping(.never)
+                )
+                .frame(width: 90)
+                .textFieldStyle(.roundedBorder)
+            }
+
+            Text("仅限可信局域网明文 HTTP 传输（无 HTTPS 加密），使用一次性随机令牌，关闭会话或退出 App 即销毁（0 MB 常驻）。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        // Section E: Zero-Content MCP Read-Only Access Audit Log
         Section("近期 MCP 只读访问审计") {
             Text("仅记录访问时间、传输方式与工具名，严格不记录转写正文、检索关键词与 Token（0600 权限，最多保留 100 条）。")
                 .font(.caption)
@@ -1669,10 +1751,71 @@ public struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("工作台窗口不透明度（实时预览）")
+                    Spacer()
+                    Text("\(String(Int((settingsDraft.draftConfig.workbenchOpacity * 100).rounded())))%")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+
+                Slider(
+                    value: $settingsDraft.draftConfig.workbenchOpacity,
+                    in: AppConfig.workbenchOpacityRange
+                )
+                .onChange(of: settingsDraft.draftConfig.workbenchOpacity) { _, newValue in
+                    if abs(coordinator.workbenchOpacity - newValue) > 0.001 {
+                        coordinator.setWorkbenchOpacity(newValue)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    ForEach([0.60, 0.80, 1.0], id: \.self) { preset in
+                        let presetPercent = Int((preset * 100).rounded())
+                        let isSelected = abs(settingsDraft.draftConfig.workbenchOpacity - preset) < 0.02
+                        Button("\(String(presetPercent))%") {
+                            settingsDraft.draftConfig.workbenchOpacity = preset
+                            coordinator.setWorkbenchOpacity(preset)
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .tint(isSelected ? .accentColor : .secondary)
+                    }
+                    Spacer()
+                    Text("支持 45%–100%，可搭配 ⌥M 鼠标穿透提词")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
     // MARK: - Helpers
+
+    private var calendarAccessBadge: some View {
+        let (label, color, icon): (String, Color, String) = {
+            switch coordinator.calendarAccessState {
+            case .authorized:
+                return ("日历权限：已授权", .green, "checkmark.circle.fill")
+            case .notDetermined:
+                return ("日历权限：未询问", .orange, "questionmark.circle.fill")
+            case .denied:
+                return ("日历权限：已拒绝 / 受限", .red, "xmark.circle.fill")
+            }
+        }()
+
+        return HStack(spacing: 5) {
+            Image(systemName: icon)
+                .foregroundStyle(color)
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(color)
+        }
+    }
 
     private var micPermissionBadge: some View {
         let (label, color, icon): (String, Color, String) = {

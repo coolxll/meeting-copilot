@@ -93,12 +93,16 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             toolTip = "Meeting Copilot · 待命"
         }
 
+        let effectiveToolTip = coordinator.isClickThroughMode
+            ? "\(toolTip) · 鼠标穿透(⌥M)"
+            : toolTip
+
         let signature = RenderedStatusSignature(
             symbolName: symbolName,
             isRecording: isRecording,
             isActiveTint: isActiveTint,
             titleText: titleText,
-            toolTip: toolTip
+            toolTip: effectiveToolTip
         )
         guard signature != lastRenderedStatus else { return }
 
@@ -124,8 +128,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         if lastRenderedStatus?.titleText != titleText {
             button.title = titleText
         }
-        if lastRenderedStatus?.toolTip != toolTip {
-            button.toolTip = toolTip
+        if lastRenderedStatus?.toolTip != effectiveToolTip {
+            button.toolTip = effectiveToolTip
         }
         lastRenderedStatus = signature
     }
@@ -138,6 +142,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+
+        if coordinator.isClickThroughMode {
+            let escapeItem = makeItem(title: "退出鼠标穿透模式 (⌥M)", action: #selector(handleDisableClickThrough))
+            if let icon = NSImage(systemSymbolName: "cursorarrow.click.2", accessibilityDescription: nil) {
+                escapeItem.image = icon
+            }
+            menu.addItem(escapeItem)
+            menu.addItem(.separator())
+        }
 
         let headerTitle: String
         if let session = coordinator.currentSession {
@@ -193,6 +206,12 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                 : (coordinator.isMaximized ? "还原浮窗 · 退出沉浸最大化 (⌘⇧F)" : "沉浸最大化 / 还原浮窗 (⌘⇧F)"),
             action: #selector(handleToggleMaximize)
         ))
+        let secondScreenItem = makeItem(
+            title: coordinator.isSecondScreenRunning ? "手机第二屏参谋（关闭）" : "手机第二屏参谋（开启）",
+            action: #selector(handleToggleSecondScreen)
+        )
+        secondScreenItem.state = coordinator.isSecondScreenRunning ? .on : .off
+        menu.addItem(secondScreenItem)
         menu.addItem(makeItem(title: "添加微书签 (⌥B)", action: #selector(handleBookmark)))
         menu.addItem(makeItem(title: "复制新增逐字稿（增量）", action: #selector(handleCopyDelta)))
         menu.addItem(makeItem(title: "导出至 Obsidian Vault", action: #selector(handleExportObsidian)))
@@ -248,6 +267,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func handleCollapseToPill() {
         coordinator.collapseToPill()
+    }
+
+    @objc private func handleDisableClickThrough() {
+        coordinator.disableClickThroughMode()
+        coordinator.showToast("已退出鼠标穿透提词模式")
+    }
+
+    @objc private func handleToggleSecondScreen() {
+        coordinator.toggleSecondScreenServer()
     }
 
     @objc private func handleBookmark() {

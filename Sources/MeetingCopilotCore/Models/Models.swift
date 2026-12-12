@@ -182,6 +182,40 @@ public struct MeetingChapter: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public struct SteeringAnchor: Codable, Sendable, Equatable, Identifiable, Hashable {
+    public let id: String
+    public var text: String
+    public let createdAt: Date
+    public var resolved: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case text
+        case createdAt
+        case resolved
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        self.text = try container.decode(String.self, forKey: .text)
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.resolved = try container.decodeIfPresent(Bool.self, forKey: .resolved) ?? false
+    }
+
+    public init(
+        id: String = UUID().uuidString,
+        text: String,
+        createdAt: Date = Date(),
+        resolved: Bool = false
+    ) {
+        self.id = id
+        self.text = text
+        self.createdAt = createdAt
+        self.resolved = resolved
+    }
+}
+
 public struct SessionMetadata: Codable, Sendable, Equatable, Identifiable {
     public let sessionId: String
     public var title: String
@@ -203,6 +237,8 @@ public struct SessionMetadata: Codable, Sendable, Equatable, Identifiable {
     public var chapters: [MeetingChapter]
     public var offlineRefinedAt: Date?
     public var pendingRefinementMinutesId: String?
+    public var steeringAnchors: [SteeringAnchor]
+    public var speakerAliases: [String: String]
 
     public var id: String { sessionId }
     public var primaryBoundDir: String? { boundDirs.first }
@@ -228,6 +264,8 @@ public struct SessionMetadata: Codable, Sendable, Equatable, Identifiable {
         case chapters
         case offlineRefinedAt
         case pendingRefinementMinutesId
+        case steeringAnchors
+        case speakerAliases
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -266,6 +304,8 @@ public struct SessionMetadata: Codable, Sendable, Equatable, Identifiable {
         self.chapters = try container.decodeIfPresent([MeetingChapter].self, forKey: .chapters) ?? []
         self.offlineRefinedAt = try container.decodeIfPresent(Date.self, forKey: .offlineRefinedAt)
         self.pendingRefinementMinutesId = try container.decodeIfPresent(String.self, forKey: .pendingRefinementMinutesId)
+        self.steeringAnchors = try container.decodeIfPresent([SteeringAnchor].self, forKey: .steeringAnchors) ?? []
+        self.speakerAliases = try container.decodeIfPresent([String: String].self, forKey: .speakerAliases) ?? [:]
     }
 
     public init(
@@ -288,7 +328,9 @@ public struct SessionMetadata: Codable, Sendable, Equatable, Identifiable {
         audioCleanedAt: Date? = nil,
         chapters: [MeetingChapter] = [],
         offlineRefinedAt: Date? = nil,
-        pendingRefinementMinutesId: String? = nil
+        pendingRefinementMinutesId: String? = nil,
+        steeringAnchors: [SteeringAnchor] = [],
+        speakerAliases: [String: String] = [:]
     ) {
         self.sessionId = sessionId
         self.title = title
@@ -310,6 +352,8 @@ public struct SessionMetadata: Codable, Sendable, Equatable, Identifiable {
         self.chapters = chapters
         self.offlineRefinedAt = offlineRefinedAt
         self.pendingRefinementMinutesId = pendingRefinementMinutesId
+        self.steeringAnchors = steeringAnchors
+        self.speakerAliases = speakerAliases
     }
 
     public static func normalizePathList(_ paths: [String]) -> [String] {
@@ -1040,7 +1084,13 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var incomingQuestionKeywords: String
     public var customTacticalRecipes: [TacticalRecipe]
 
+    // v1.7 Stealth Opacity & Second-Screen LAN Mirror
+    public var workbenchOpacity: Double
+    public var secondScreenEnabled: Bool
+    public var secondScreenPort: Int
+
     public static let localCLITimeoutRange: ClosedRange<TimeInterval> = 15...600
+    public static let workbenchOpacityRange: ClosedRange<Double> = 0.45...1.0
 
     public static let availableASRProviders: [String] = [
         "auto", "doubao", "wetype", "qwen", "local_whisper"
@@ -1049,6 +1099,11 @@ public struct AppConfig: Codable, Sendable, Equatable {
     private static func clampLocalCLITimeout(_ value: TimeInterval) -> TimeInterval {
         guard !value.isNaN else { return 120 }
         return min(localCLITimeoutRange.upperBound, max(localCLITimeoutRange.lowerBound, value))
+    }
+
+    public static func clampWorkbenchOpacity(_ value: Double) -> Double {
+        guard !value.isNaN, value.isFinite else { return 1.0 }
+        return min(workbenchOpacityRange.upperBound, max(workbenchOpacityRange.lowerBound, value))
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1103,6 +1158,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
         case advisorInterventionLevel
         case incomingQuestionKeywords
         case customTacticalRecipes
+        case workbenchOpacity
+        case secondScreenEnabled
+        case secondScreenPort
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -1176,6 +1234,10 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.advisorInterventionLevel = try container.decodeIfPresent(AdvisorInterventionLevel.self, forKey: .advisorInterventionLevel) ?? defaults.advisorInterventionLevel
         self.incomingQuestionKeywords = try container.decodeIfPresent(String.self, forKey: .incomingQuestionKeywords) ?? defaults.incomingQuestionKeywords
         self.customTacticalRecipes = try container.decodeIfPresent([TacticalRecipe].self, forKey: .customTacticalRecipes) ?? defaults.customTacticalRecipes
+        let decodedOpacity = try container.decodeIfPresent(Double.self, forKey: .workbenchOpacity) ?? defaults.workbenchOpacity
+        self.workbenchOpacity = Self.clampWorkbenchOpacity(decodedOpacity)
+        self.secondScreenEnabled = try container.decodeIfPresent(Bool.self, forKey: .secondScreenEnabled) ?? defaults.secondScreenEnabled
+        self.secondScreenPort = try container.decodeIfPresent(Int.self, forKey: .secondScreenPort) ?? defaults.secondScreenPort
     }
 
     public init(
@@ -1229,7 +1291,10 @@ public struct AppConfig: Codable, Sendable, Equatable {
         defaultAdvisorStance: AdvisorStance = .architectReview,
         advisorInterventionLevel: AdvisorInterventionLevel = .p0Only,
         incomingQuestionKeywords: String = "",
-        customTacticalRecipes: [TacticalRecipe] = []
+        customTacticalRecipes: [TacticalRecipe] = [],
+        workbenchOpacity: Double = 1.0,
+        secondScreenEnabled: Bool = false,
+        secondScreenPort: Int = 47823
     ) {
         self.asrBaseURL = asrBaseURL
         self.asrProvider = asrProvider
@@ -1282,6 +1347,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.advisorInterventionLevel = advisorInterventionLevel
         self.incomingQuestionKeywords = incomingQuestionKeywords
         self.customTacticalRecipes = customTacticalRecipes
+        self.workbenchOpacity = Self.clampWorkbenchOpacity(workbenchOpacity)
+        self.secondScreenEnabled = secondScreenEnabled
+        self.secondScreenPort = secondScreenPort
     }
 
     /// Merges built-in recipes with user custom recipes, deduplicated by normalized slash command

@@ -137,10 +137,10 @@ public actor TranscriptionQueue {
             errorMessage: nil,
             updatedAt: Date()
         )
-        try await store.appendSegment(initialSegment, sessionId: sessionId)
-        await notifyUpdate(sessionId: sessionId, segment: initialSegment)
+        let persistedInitial = try await store.appendSegment(initialSegment, sessionId: sessionId)
+        await notifyUpdate(sessionId: sessionId, segment: persistedInitial)
 
-        let job = Job(sessionId: sessionId, segment: initialSegment, fileURL: chunk.fileURL, provider: provider, attemptIndex: 0)
+        let job = Job(sessionId: sessionId, segment: persistedInitial, fileURL: chunk.fileURL, provider: provider, attemptIndex: 0)
         enqueued = true
         enqueueJobInternal(job)
     }
@@ -187,10 +187,10 @@ public actor TranscriptionQueue {
             seg.status = .pending
             seg.errorMessage = nil
             seg.updatedAt = Date()
-            try await store.appendSegment(seg, sessionId: sessionId)
-            await notifyUpdate(sessionId: sessionId, segment: seg)
+            let persisted = try await store.updateSegment(seg, sessionId: sessionId)
+            await notifyUpdate(sessionId: sessionId, segment: persisted)
             enqueuedKeys.insert(candidate.key)
-            enqueueJobInternal(Job(sessionId: sessionId, segment: seg, fileURL: candidate.fileURL, provider: provider, attemptIndex: 0))
+            enqueueJobInternal(Job(sessionId: sessionId, segment: persisted, fileURL: candidate.fileURL, provider: provider, attemptIndex: 0))
             count += 1
         }
         return count
@@ -220,10 +220,10 @@ public actor TranscriptionQueue {
         seg.errorMessage = nil
         seg.updatedAt = Date()
         removeCachedSegment(chunkId: chunkId, sessionId: sessionId)
-        try await store.appendSegment(seg, sessionId: sessionId)
-        await notifyUpdate(sessionId: sessionId, segment: seg)
+        let persisted = try await store.updateSegment(seg, sessionId: sessionId)
+        await notifyUpdate(sessionId: sessionId, segment: persisted)
         enqueued = true
-        enqueueJobInternal(Job(sessionId: sessionId, segment: seg, fileURL: fileURL, provider: provider, attemptIndex: 0))
+        enqueueJobInternal(Job(sessionId: sessionId, segment: persisted, fileURL: fileURL, provider: provider, attemptIndex: 0))
     }
 
     public func waitUntilIdle() async {
@@ -268,7 +268,7 @@ public actor TranscriptionQueue {
         current.status = .transcribing
         current.errorMessage = nil
         current.updatedAt = Date()
-        try? await store.appendSegment(current, sessionId: job.sessionId)
+        current = (try? await store.updateSegment(current, sessionId: job.sessionId)) ?? current
         await notifyUpdate(sessionId: job.sessionId, segment: current)
 
         do {
@@ -290,15 +290,15 @@ public actor TranscriptionQueue {
                 finalSegment = await applyEchoGuardIfNeeded(segment: current, sessionId: job.sessionId)
             }
 
-            try? await store.appendSegment(finalSegment, sessionId: job.sessionId)
-            if finalSegment.status == .done {
-                recordCompletedSegment(finalSegment, sessionId: job.sessionId)
+            let persistedFinal = (try? await store.updateSegment(finalSegment, sessionId: job.sessionId)) ?? finalSegment
+            if persistedFinal.status == .done {
+                recordCompletedSegment(persistedFinal, sessionId: job.sessionId)
             }
-            await notifyUpdate(sessionId: job.sessionId, segment: finalSegment)
+            await notifyUpdate(sessionId: job.sessionId, segment: persistedFinal)
 
             // Retroactive echo check: if a remote segment finished slightly after a mic segment, suppress the echo mic segment.
-            if finalSegment.status == .done && finalSegment.speaker == .remote {
-                await retroactivelySuppressEchoes(forRemoteSegment: finalSegment, sessionId: job.sessionId)
+            if persistedFinal.status == .done && persistedFinal.speaker == .remote {
+                await retroactivelySuppressEchoes(forRemoteSegment: persistedFinal, sessionId: job.sessionId)
             }
 
             finishWorkerSlot(releasingKey: key)
@@ -315,7 +315,7 @@ public actor TranscriptionQueue {
                 current.status = .pending
                 current.errorMessage = error.localizedDescription
                 current.updatedAt = Date()
-                try? await store.appendSegment(current, sessionId: job.sessionId)
+                current = (try? await store.updateSegment(current, sessionId: job.sessionId)) ?? current
                 await notifyUpdate(sessionId: job.sessionId, segment: current)
 
                 var nextJob = job
@@ -345,7 +345,7 @@ public actor TranscriptionQueue {
             current.status = .failed
             current.errorMessage = error.localizedDescription
             current.updatedAt = Date()
-            try? await store.appendSegment(current, sessionId: job.sessionId)
+            current = (try? await store.updateSegment(current, sessionId: job.sessionId)) ?? current
             await notifyUpdate(sessionId: job.sessionId, segment: current)
 
             finishWorkerSlot(releasingKey: key)
@@ -432,9 +432,9 @@ public actor TranscriptionQueue {
             if echoGuard.isEchoOfRemote(candidate: meSeg, remoteSegments: allRemote) {
                 meSeg.echoSuppressed = true
                 meSeg.updatedAt = Date()
-                try? await store.appendSegment(meSeg, sessionId: sessionId)
-                recordCompletedSegment(meSeg, sessionId: sessionId)
-                await notifyUpdate(sessionId: sessionId, segment: meSeg)
+                let persistedMe = (try? await store.updateSegment(meSeg, sessionId: sessionId)) ?? meSeg
+                recordCompletedSegment(persistedMe, sessionId: sessionId)
+                await notifyUpdate(sessionId: sessionId, segment: persistedMe)
             }
         }
     }

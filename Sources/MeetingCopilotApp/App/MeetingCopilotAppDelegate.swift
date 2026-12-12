@@ -77,6 +77,15 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
             self?.settingsWindow?.sharingType = hide ? .none : .readOnly
         }
 
+        coordinator.onOpacityChanged = { [weak self] opacity in
+            self?.hudPanel?.applyOpacity(opacity)
+            self?.standardWindow?.applyOpacity(opacity)
+        }
+
+        coordinator.onClickThroughChanged = { [weak self] enabled in
+            self?.hudPanel?.applyClickThrough(enabled)
+        }
+
         coordinator.onRequestKeyWindowFocus = { [weak self] deferToNextRunLoop in
             guard let self else { return }
             if deferToNextRunLoop {
@@ -126,6 +135,8 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
                     includeImage: self.coordinator.includeScreenImageOnNextAsk,
                     focusTacticalDockOnSuccess: true
                 )
+            case .toggleClickThrough:
+                self.coordinator.toggleClickThroughMode()
             }
         }
         let failedHotKeys = hk.registerDefaultHotKeys()
@@ -241,6 +252,7 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         }
         let window = StandardWorkbenchWindow()
         window.applyHideFromScreenSharing(coordinator.config.hideFromScreenSharing)
+        window.applyOpacity(coordinator.workbenchOpacity)
         window.onDidHideByCloseButton = { [weak self] in
             guard let self else { return }
             self.coordinator.isStandardWindowHidden = true
@@ -433,6 +445,9 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
 
     private func activateActiveWorkbenchWindowForKeyInput() {
         guard coordinator.isExpanded, !coordinator.isStandardWindowHidden else { return }
+        if coordinator.isClickThroughMode {
+            coordinator.disableClickThroughMode()
+        }
         if !coordinator.isWindowPinnedOnTop {
             let window = ensureStandardWindow()
             if window.isMiniaturized {
@@ -604,6 +619,7 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
     }
 
     public func openSettingsWindow() {
+        coordinator.disableClickThroughMode()
         let targetSharingType: NSWindow.SharingType = coordinator.config.hideFromScreenSharing ? .none : .readOnly
         if let existing = settingsWindow {
             let wasVisible = existing.isVisible

@@ -94,6 +94,8 @@ extension MeetingCoordinator {
 
     /// Invoked whenever Settings opens (both initial open and subsequent reopen).
     public func onSettingsOpened() async {
+        disableClickThroughMode()
+        calendarAccessState = calendarService.currentAuthorizationState()
         await loadOrMigrateTingwuOfficialJoinURL()
         rebuildLocalCLIBackend()
         settingsDraft.snapshot(
@@ -302,8 +304,17 @@ extension MeetingCoordinator {
             showToast("保存失败：伴侣插件 Bridge 端口须在 1024–65535 之间")
             return
         }
+        guard candidate.secondScreenPort >= 1024 && candidate.secondScreenPort <= 65535 else {
+            showToast("保存失败：手机第二屏服务端口须在 1024–65535 之间")
+            return
+        }
         if candidate.mcpEnabled && candidate.bridgeEnabled && candidate.mcpPort == candidate.bridgePort {
             showToast("保存失败：HTTP MCP 端口与伴侣插件 Bridge 端口不能相同")
+            return
+        }
+        if (candidate.mcpEnabled && candidate.secondScreenPort == candidate.mcpPort)
+            || (candidate.bridgeEnabled && candidate.secondScreenPort == candidate.bridgePort) {
+            showToast("保存失败：手机第二屏服务端口不能与 HTTP MCP 或伴侣 Bridge 端口冲突")
             return
         }
         let trimmedASRURL = candidate.asrBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -332,6 +343,7 @@ extension MeetingCoordinator {
         candidate.cloudAudioArchivePath = candidate.cloudAudioArchivePath.trimmingCharacters(in: .whitespacesAndNewlines)
         candidate.preferredMicrophoneUID = candidate.preferredMicrophoneUID.trimmingCharacters(in: .whitespacesAndNewlines)
         candidate.incomingQuestionKeywords = candidate.incomingQuestionKeywords.trimmingCharacters(in: .whitespacesAndNewlines)
+        candidate.workbenchOpacity = AppConfig.clampWorkbenchOpacity(candidate.workbenchOpacity)
         candidate.customTacticalRecipes = candidate.customTacticalRecipes
             .map { recipe in
                 TacticalRecipe(
@@ -486,8 +498,12 @@ extension MeetingCoordinator {
         }
 
         do {
+            opacitySaveTask?.cancel()
+            opacitySaveTask = nil
             try await store.saveConfig(candidate)
             config = candidate
+            workbenchOpacity = AppConfig.clampWorkbenchOpacity(config.workbenchOpacity)
+            onOpacityChanged?(workbenchOpacity)
             activeAdvisorStance = config.defaultAdvisorStance
             activeInterventionLevel = config.advisorInterventionLevel
             if activeInterventionLevel != .activeAdvisor {
@@ -512,6 +528,11 @@ extension MeetingCoordinator {
                 lastRejectedExtensionId = nil
             }
             reloadContextPack()
+            let knowledgeSourcesChanged = (previousConfig.boundDirs != config.boundDirs)
+                || (previousConfig.attachedContextFiles != config.attachedContextFiles)
+            if knowledgeSourcesChanged {
+                rebuildSessionKnowledgeIndex()
+            }
             rebuildOpenAIBackend()
             rebuildLocalCLIBackend()
             settingsDraft.isDraftLocalCLIAvailable = isLocalCLIAvailable
@@ -545,6 +566,9 @@ extension MeetingCoordinator {
             await refreshExpiredAudioCandidates()
             let pinPreferenceChanged = isWindowPinnedOnTop != config.workbenchAlwaysOnTop
             isWindowPinnedOnTop = config.workbenchAlwaysOnTop
+            if !isWindowPinnedOnTop {
+                disableClickThroughMode()
+            }
             if pinPreferenceChanged {
                 if isWindowPinnedOnTop {
                     isStandardWindowHidden = false
@@ -552,6 +576,10 @@ extension MeetingCoordinator {
                 onLayoutStateChanged?()
             }
             onSharingTypeChanged?(config.hideFromScreenSharing)
+
+            if isSecondScreenRunning && previousConfig.secondScreenPort != config.secondScreenPort {
+                await restartRunningSecondScreenServer()
+            }
 
             var failedLocalServices: [String] = []
             if config.mcpEnabled && !mcpServerRunning {
@@ -732,6 +760,398 @@ extension MeetingCoordinator {
         alert.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)
         return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    // MARK: - v1.7 Launch-Time EventKit Calendar Prefill
+
+    public func refreshCalendarPrefill(requestPermission: Bool) {
+        let service = calendarService
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let meeting = await service.fetchActiveOrUpcomingMeeting(
+                withinMinutes: 30,
+                requestPermissionIfNeeded: requestPermission
+            )
+            let updatedState = service.currentAuthorizationState()
+            self.calendarAccessState = updatedState
+            self.upcomingCalendarMeeting = meeting
+
+            if updatedState == .denied {
+                self.showToast("日历访问权限被拒绝，可在「系统设置 → 隐私与安全性 → 日历」中开启")
+            } else if let meeting {
+                self.showToast("📅 已读取日程：\(meeting.title)")
+            } else if updatedState == .authorized {
+                self.showToast("未来 30 分钟内暂无进行中或即将开始的日程")
+            } else if requestPermission {
+                self.showToast("未授予日历访问权限")
+            }
+        }
+    }
+
+    public func applyCalendarPrefillTitle() {
+        guard let meeting = activeUpcomingCalendarMeeting else {
+            showToast("当前没有可套用的日程标题")
+            return
+        }
+        let trimmed = meeting.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if isSessionActive, var meta = currentSession {
+            meta.title = trimmed
+            currentSession = meta
+            sessionTitleDraft = trimmed
+            pendingCalendarTitle = nil
+            Task {
+                try? await store.updateSessionMetadata(meta)
+                await refreshSessionHistory()
+            }
+            showToast("📅 已套用日程标题：\(trimmed)")
+        } else {
+            pendingCalendarTitle = trimmed
+            sessionTitleDraft = trimmed
+            showToast("📅 已预填下场会议标题：\(trimmed)")
+        }
+    }
+
+    // MARK: - v1.7 Session-Scoped Local-LAN Second-Screen Advisor
+
+    @MainActor
+    private static let secondScreenISOFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    public func toggleSecondScreenServer() {
+        secondScreenLifecycleGeneration &+= 1
+        let generation = secondScreenLifecycleGeneration
+
+        if isSecondScreenRunning || secondScreenServer != nil || secondScreenBoundSessionId != nil {
+            let existing = secondScreenServer
+            secondScreenServer = nil
+            secondScreenBoundSessionId = nil
+            isSecondScreenRunning = false
+            secondScreenPairingURL = ""
+            showSecondScreenPopover = false
+            Task {
+                await existing?.stop()
+            }
+            showToast("已关闭手机第二屏参谋")
+            return
+        }
+
+        guard let boundId = currentSession?.sessionId else {
+            showToast("请先开始或选择一场会议，再开启手机第二屏")
+            return
+        }
+
+        secondScreenBoundSessionId = boundId
+        let server = makeSecondScreenServer(port: config.secondScreenPort, boundSessionId: boundId)
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.secondScreenLifecycleGeneration == generation,
+                  self.currentSession?.sessionId == boundId,
+                  self.secondScreenBoundSessionId == boundId else {
+                await server.stop()
+                return
+            }
+            do {
+                try await server.start()
+                guard self.secondScreenLifecycleGeneration == generation,
+                      self.currentSession?.sessionId == boundId,
+                      self.secondScreenBoundSessionId == boundId else {
+                    await server.stop()
+                    return
+                }
+                self.secondScreenServer = server
+                self.isSecondScreenRunning = true
+                self.secondScreenPairingURL = await server.pairingURL
+                self.showSecondScreenPopover = true
+                self.showToast("📱 第二屏已启动，手机扫码即可同步查看")
+            } catch {
+                await server.stop()
+                guard self.secondScreenLifecycleGeneration == generation else { return }
+                self.secondScreenServer = nil
+                self.secondScreenBoundSessionId = nil
+                self.isSecondScreenRunning = false
+                self.secondScreenPairingURL = ""
+                self.showToast("启动手机第二屏失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func stopSecondScreenServerForSessionBoundary(reason: String? = nil) async {
+        secondScreenLifecycleGeneration &+= 1
+        let existing = secondScreenServer
+        let wasActive = isSecondScreenRunning || existing != nil || secondScreenBoundSessionId != nil
+        secondScreenServer = nil
+        secondScreenBoundSessionId = nil
+        isSecondScreenRunning = false
+        secondScreenPairingURL = ""
+        showSecondScreenPopover = false
+        await existing?.stop()
+        if wasActive, let reason, !reason.isEmpty {
+            showToast(reason)
+        }
+    }
+
+    public func regenerateSecondScreenToken() {
+        guard let server = secondScreenServer, isSecondScreenRunning else {
+            showToast("手机第二屏参谋尚未启动")
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self, self.secondScreenServer === server else { return }
+            _ = await server.regenerateToken()
+            self.secondScreenPairingURL = await server.pairingURL
+            self.showToast("已刷新第二屏配对口令，旧手机连接已失效")
+        }
+    }
+
+    public func copySecondScreenPairingURL() {
+        let url = secondScreenPairingURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else {
+            showToast("手机第二屏尚未启动")
+            return
+        }
+        writeToPasteboard(url)
+        showToast("已复制手机第二屏访问链接")
+    }
+
+    func restartRunningSecondScreenServer() async {
+        guard isSecondScreenRunning || secondScreenServer != nil else { return }
+        guard let boundId = secondScreenBoundSessionId ?? currentSession?.sessionId,
+              currentSession?.sessionId == boundId else {
+            await stopSecondScreenServerForSessionBoundary()
+            return
+        }
+        secondScreenLifecycleGeneration &+= 1
+        let generation = secondScreenLifecycleGeneration
+        let oldServer = secondScreenServer
+        secondScreenServer = nil
+        isSecondScreenRunning = false
+        secondScreenPairingURL = ""
+        await oldServer?.stop()
+
+        guard secondScreenLifecycleGeneration == generation,
+              currentSession?.sessionId == boundId else {
+            if secondScreenLifecycleGeneration == generation {
+                secondScreenBoundSessionId = nil
+            }
+            return
+        }
+        secondScreenBoundSessionId = boundId
+        let server = makeSecondScreenServer(port: config.secondScreenPort, boundSessionId: boundId)
+        do {
+            try await server.start()
+            guard secondScreenLifecycleGeneration == generation,
+                  currentSession?.sessionId == boundId,
+                  secondScreenBoundSessionId == boundId else {
+                await server.stop()
+                return
+            }
+            secondScreenServer = server
+            isSecondScreenRunning = true
+            secondScreenPairingURL = await server.pairingURL
+        } catch {
+            await server.stop()
+            guard secondScreenLifecycleGeneration == generation else { return }
+            secondScreenServer = nil
+            secondScreenBoundSessionId = nil
+            isSecondScreenRunning = false
+            secondScreenPairingURL = ""
+            showToast("按新端口重启手机第二屏失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func makeSecondScreenServer(port: Int, boundSessionId: String) -> LocalSecondScreenServer {
+        LocalSecondScreenServer(
+            port: port,
+            bindLocalhostOnly: false,
+            stateProvider: { [weak self] in
+                await MainActor.run {
+                    let endedSnapshot = SecondScreenStateSnapshot(
+                        sessionTitle: "会话已结束",
+                        isRecording: false,
+                        isPaused: false,
+                        isReplaySimulating: false,
+                        aiEgressDisabled: true,
+                        elapsedTime: "00:00:00",
+                        stanceLabel: "",
+                        interventionLabel: "",
+                        meTalkPercent: 0,
+                        remoteTalkPercent: 0,
+                        shouldNudgeMonologue: false,
+                        pendingQuestion: nil,
+                        isRunningTacticalAsk: false,
+                        steeringAnchors: [],
+                        cards: [],
+                        recentSegments: []
+                    )
+                    guard let self,
+                          self.currentSession?.sessionId == boundSessionId,
+                          self.secondScreenBoundSessionId == boundSessionId else {
+                        return endedSnapshot
+                    }
+                    return self.buildSecondScreenSnapshot()
+                }
+            },
+            actionHandler: { [weak self] action, text in
+                guard let self else {
+                    return (ok: false, message: "主应用已退出")
+                }
+                return await self.handleSecondScreenAction(action, text: text, boundSessionId: boundSessionId)
+            }
+        )
+    }
+
+    func buildSecondScreenSnapshot() -> SecondScreenStateSnapshot {
+        let isoFormatter = Self.secondScreenISOFormatter
+        var cardDTOs: [SecondScreenCardDTO] = []
+        cardDTOs.reserveCapacity(12)
+
+        if let live = liveQACard {
+            let preferredProvider = selectedProviderTabByCard[live.id] ?? live.providers.first
+            let activeResponse = preferredProvider.flatMap { live.responses[$0] } ?? live.responses.values.first
+            let isStreaming = activeResponse?.isStreaming == true
+            let rawBody = activeResponse?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let errorBody = activeResponse?.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let displayBody: String
+            if !rawBody.isEmpty {
+                displayBody = rawBody
+            } else if isStreaming {
+                displayBody = "正在生成参谋建议…"
+            } else if !errorBody.isEmpty {
+                displayBody = "⚠️ \(errorBody)"
+            } else {
+                displayBody = ""
+            }
+            if isStreaming || !displayBody.isEmpty {
+                cardDTOs.append(
+                    SecondScreenCardDTO(
+                        id: "live_\(live.id)",
+                        kind: InsightCard.Kind.qa.rawValue,
+                        priority: nil,
+                        title: isStreaming ? "⚡ \(live.title)（生成中…）" : live.title,
+                        body: displayBody,
+                        createdAtISO: isoFormatter.string(from: live.timestamp)
+                    )
+                )
+            }
+        }
+
+        let newestPersisted = cachedNonDownvotedInsightCards.sorted { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt {
+                return lhs.createdAt > rhs.createdAt
+            }
+            return lhs.id > rhs.id
+        }
+        let remainingBudget = max(0, 12 - cardDTOs.count)
+        for card in newestPersisted.prefix(remainingBudget) {
+            cardDTOs.append(
+                SecondScreenCardDTO(
+                    id: card.id,
+                    kind: card.kind.rawValue,
+                    priority: card.priority?.rawValue,
+                    title: card.title,
+                    body: card.body,
+                    createdAtISO: isoFormatter.string(from: card.createdAt)
+                )
+            )
+        }
+
+        let segmentDTOs = visibleSegments.suffix(8).map { seg in
+            SecondScreenSegmentDTO(
+                sequence: seg.sequence,
+                speakerLabel: seg.effectiveSpeakerDisplayName,
+                text: seg.text,
+                timestampText: MeetingCoding.formatOffset(seg.startOffsetSec)
+            )
+        }
+
+        return SecondScreenStateSnapshot(
+            sessionTitle: currentSession?.title ?? "待命",
+            isRecording: isRecording,
+            isPaused: isPaused,
+            isReplaySimulating: isReplaySimulating,
+            aiEgressDisabled: aiEgressDisabled,
+            elapsedTime: formattedElapsedTime,
+            stanceLabel: activeAdvisorStance.shortLabel,
+            interventionLabel: activeInterventionLevel.shortLabel,
+            meTalkPercent: talkRatioSnapshot.mePercent,
+            remoteTalkPercent: talkRatioSnapshot.remotePercent,
+            shouldNudgeMonologue: talkRatioSnapshot.shouldNudgeMonologue,
+            pendingQuestion: pendingIncomingQuestion?.questionText,
+            isRunningTacticalAsk: isRunningTacticalAsk,
+            steeringAnchors: unresolvedSteeringAnchorTexts,
+            cards: cardDTOs,
+            recentSegments: segmentDTOs
+        )
+    }
+
+    func handleSecondScreenAction(
+        _ action: SecondScreenAction,
+        text: String?,
+        boundSessionId: String
+    ) async -> (ok: Bool, message: String) {
+        guard currentSession?.sessionId == boundSessionId,
+              secondScreenBoundSessionId == boundSessionId else {
+            return (ok: false, message: "绑定会话已结束或已切换，请重新扫码配对")
+        }
+        if action.requiresAIEgress && aiEgressDisabled {
+            return (ok: false, message: "本场已关闭 AI 外发")
+        }
+
+        switch action {
+        case .whatToSay:
+            guard !isRunningTacticalAsk && !isCopilotRequestInFlight else {
+                return (ok: false, message: "当前已有 AI 请求在进行中，请稍候")
+            }
+            triggerTacticalChip(.whatToSay)
+            return (ok: true, message: "已触发「怎么回」")
+        case .sharpFollowUp:
+            guard !isRunningTacticalAsk && !isCopilotRequestInFlight else {
+                return (ok: false, message: "当前已有 AI 请求在进行中，请稍候")
+            }
+            triggerTacticalChip(.sharpFollowUp)
+            return (ok: true, message: "已触发「犀利追问」")
+        case .recap2Min:
+            guard !isRunningTacticalAsk && !isCopilotRequestInFlight else {
+                return (ok: false, message: "当前已有 AI 请求在进行中，请稍候")
+            }
+            triggerTacticalChip(.recapLast2Min)
+            return (ok: true, message: "已触发「近2分速览」")
+        case .betterSolution:
+            guard !isRunningTacticalAsk && !isCopilotRequestInFlight else {
+                return (ok: false, message: "当前已有 AI 请求在进行中，请稍候")
+            }
+            triggerTacticalChip(.betterSolution)
+            return (ok: true, message: "已触发「找更优解」")
+        case .expandThought:
+            guard !isRunningTacticalAsk && !isCopilotRequestInFlight else {
+                return (ok: false, message: "当前已有 AI 请求在进行中，请稍候")
+            }
+            let trimmed = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return (ok: false, message: "请先输入想扩写的论点")
+            }
+            tacticalInputText = trimmed
+            triggerTacticalChip(.expandRoughThought)
+            return (ok: true, message: "已触发「扩写论点」")
+        case .addAnchor:
+            let trimmed = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard addSteeringAnchor(trimmed) else {
+                return (ok: false, message: "请先输入关注锚点内容")
+            }
+            return (ok: true, message: "📌 已钉为本场关注锚点")
+        case .addBookmark:
+            guard currentSession != nil else {
+                return (ok: false, message: "请先开始一场会议录制")
+            }
+            let trimmed = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            await submitBookmark(noteOverride: trimmed)
+            return (ok: true, message: trimmed.isEmpty ? "🔖 已打微书签" : "🔖 已打微书签：\(trimmed)")
+        }
     }
 
     private enum VaultWriteGuardError: LocalizedError {

@@ -31,6 +31,11 @@ public struct CardStreamView: View {
                 Divider().overlay(Color.white.opacity(0.08))
             }
 
+            if !coordinator.steeringAnchors.isEmpty {
+                steeringAnchorsStrip
+                Divider().overlay(Color.white.opacity(0.08))
+            }
+
             cardListScrollView
 
             if let incomingQuestion = coordinator.pendingIncomingQuestion {
@@ -61,6 +66,7 @@ public struct CardStreamView: View {
         .animation(.easeInOut(duration: 0.16), value: coordinator.pendingIncomingQuestion?.id)
         .animation(.easeInOut(duration: 0.16), value: coordinator.pendingScreenSnapshot?.capturedAt)
         .animation(.easeInOut(duration: 0.14), value: shouldShowSlashRecipeAutocomplete)
+        .animation(.easeInOut(duration: 0.14), value: coordinator.steeringAnchors)
         .onAppear {
             consumePendingTacticalInputFocusIfNeeded()
         }
@@ -389,6 +395,71 @@ public struct CardStreamView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
+    }
+
+    // MARK: - v1.7 Pinned Steering Anchors Strip
+
+    private var steeringAnchorsStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(coordinator.steeringAnchors) { anchor in
+                    steeringAnchorPill(anchor)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+        }
+        .background(Color.orange.opacity(0.045))
+    }
+
+    private func steeringAnchorPill(_ anchor: SteeringAnchor) -> some View {
+        HStack(spacing: 5) {
+            Button {
+                coordinator.toggleSteeringAnchorResolved(anchor.id)
+            } label: {
+                HStack(spacing: 3.5) {
+                    Text("📌")
+                        .font(.system(size: 9.5))
+                        .opacity(anchor.resolved ? 0.5 : 1.0)
+                    Text(anchor.text)
+                        .font(.system(size: 10, weight: anchor.resolved ? .regular : .semibold))
+                        .strikethrough(anchor.resolved)
+                        .foregroundStyle(anchor.resolved ? .white.opacity(0.42) : .white.opacity(0.92))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 190, alignment: .leading)
+                }
+            }
+            .buttonStyle(.plain)
+            .help(
+                anchor.resolved
+                    ? "已解决（点击重新标记为盯防中）：\(anchor.text)"
+                    : "点击标记已解决（慢通道持续盯防）：\(anchor.text)"
+            )
+
+            Button {
+                coordinator.removeSteeringAnchor(anchor.id)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.white.opacity(anchor.resolved ? 0.38 : 0.6))
+            }
+            .buttonStyle(.plain)
+            .help("移除关注锚点")
+        }
+        .padding(.horizontal, 7.5)
+        .padding(.vertical, 3.5)
+        .background(
+            anchor.resolved ? Color.white.opacity(0.05) : Color.orange.opacity(0.15),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    anchor.resolved ? Color.white.opacity(0.12) : Color.orange.opacity(0.45),
+                    lineWidth: 0.7
+                )
+        )
     }
 
     // MARK: - Card Stream
@@ -1213,6 +1284,28 @@ public struct CardStreamView: View {
                         coordinator.submitTacticalInput()
                     }
 
+                let canPinAnchor = !coordinator.tacticalInputText
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty
+                Button {
+                    let draft = coordinator.tacticalInputText
+                    if coordinator.addSteeringAnchor(draft) {
+                        coordinator.tacticalInputText = ""
+                    }
+                } label: {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(canPinAnchor ? .orange : .white.opacity(0.24))
+                        .frame(width: 22, height: 22)
+                        .background(
+                            canPinAnchor ? Color.orange.opacity(0.15) : Color.clear,
+                            in: Circle()
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!canPinAnchor)
+                .help("将当前输入钉为本场关注锚点，让慢通道持续盯防是否解决")
+
                 if coordinator.isRunningTacticalAsk {
                     ProgressView()
                         .controlSize(.mini)
@@ -1310,6 +1403,26 @@ public struct CardStreamView: View {
             }
 
             Spacer(minLength: 4)
+
+            if coordinator.knowledgeIndexedChunkCount > 0 {
+                Button {
+                    coordinator.rebuildSessionKnowledgeIndex()
+                } label: {
+                    Text("📚 RAG \(String(coordinator.knowledgeIndexedChunkCount))段")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.cyan.opacity(0.92))
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.cyan.opacity(0.14), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.cyan.opacity(0.32), lineWidth: 0.6)
+                        )
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help("已按需内存索引 \(String(coordinator.knowledgeIndexedFileCount)) 份绑定文档，提问时自动 BM25 召回引用")
+            }
 
             let usage = coordinator.sessionUsageSummary
             if usage.callCount > 0 {

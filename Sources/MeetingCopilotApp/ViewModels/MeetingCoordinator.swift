@@ -134,6 +134,9 @@ public final class MeetingCoordinator {
     var clipboard = SmartDeltaClipboard()
     var askSessionHistory = AskSessionHistory()
     let exporter = ObsidianExporter()
+    let knowledgeIndex = SessionKnowledgeIndex()
+    let calendarService: any CalendarPrefillProviding
+    var secondScreenServer: LocalSecondScreenServer?
     @ObservationIgnored public var screenCaptureService: any ScreenContextCapturing
     @ObservationIgnored var incomingQuestionDetector = IncomingQuestionDetector()
 
@@ -351,10 +354,29 @@ public final class MeetingCoordinator {
     public var isRunningTacticalAsk: Bool = false
     @ObservationIgnored var isActiveTacticalAskAutoTriggered: Bool = false
 
+    // v1.7 Stealth Opacity, Click-Through Teleprompter, BM25 RAG, Steering Anchors,
+    // Inline Speaker Rename, Zero-Cost Talk-Ratio, Launch Calendar Prefill & Local Second Screen
+    public var workbenchOpacity: Double = 1.0
+    public var isClickThroughMode: Bool = false
+    public var steeringAnchors: [SteeringAnchor] = []
+    public var talkRatioSnapshot: TalkRatioSnapshot = .empty
+    public var knowledgeIndexedChunkCount: Int = 0
+    public var knowledgeIndexedFileCount: Int = 0
+    public var upcomingCalendarMeeting: UpcomingCalendarMeeting? = nil
+    public var calendarAccessState: CalendarAccessState = .notDetermined
+    public var isSecondScreenRunning: Bool = false
+    public var secondScreenPairingURL: String = ""
+    public var showSecondScreenPopover: Bool = false
+    public var showSpeakerRenamePopover: Bool = false
+    public var renameSpeakerTargetLabel: String = ""
+    public var renameSpeakerDraftName: String = ""
+
     // Callbacks for AppKit panel sync
     public var onLayoutStateChanged: (@MainActor () -> Void)?
     public var onSharingTypeChanged: (@MainActor (Bool) -> Void)?
     @ObservationIgnored public var onRequestKeyWindowFocus: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored public var onOpacityChanged: (@MainActor (Double) -> Void)?
+    @ObservationIgnored public var onClickThroughChanged: (@MainActor (Bool) -> Void)?
 
     var activeTingwuSession: TingwuStreamingSession?
     var activeTingwuGeneration: UInt64 = 0
@@ -386,6 +408,14 @@ public final class MeetingCoordinator {
     var tacticalFocusRetryTask: Task<Void, Never>?
     var activeScreenCaptureTask: Task<Void, Never>?
     var activeScreenCaptureGeneration: UInt64 = 0
+    @ObservationIgnored var knowledgeRebuildTask: Task<Void, Never>?
+    @ObservationIgnored var knowledgeIndexGeneration: UInt64 = 0
+    @ObservationIgnored var knowledgeIndexSessionId: String? = nil
+    @ObservationIgnored var opacitySaveTask: Task<Void, Never>?
+    @ObservationIgnored var secondScreenLifecycleGeneration: UInt64 = 0
+    @ObservationIgnored var secondScreenBoundSessionId: String? = nil
+    @ObservationIgnored var hasStandbyAnchorsPending: Bool = false
+    @ObservationIgnored var pendingCalendarTitle: String? = nil
     var apiQASentChunkIdsBySession: [String: Set<String>] = [:]
     var apiQASentBookmarkIdsBySession: [String: Set<String>] = [:]
     var accumulatedActiveSeconds: TimeInterval = 0
@@ -398,11 +428,13 @@ public final class MeetingCoordinator {
     public init(
         store: SessionStore = SessionStore(),
         keychain: KeychainStore = KeychainStore(),
-        screenCaptureService: any ScreenContextCapturing = NativeScreenContextCaptureService()
+        screenCaptureService: any ScreenContextCapturing = NativeScreenContextCaptureService(),
+        calendarService: any CalendarPrefillProviding = EventKitCalendarPrefillService()
     ) {
         self.store = store
         self.keychain = keychain
         self.screenCaptureService = screenCaptureService
+        self.calendarService = calendarService
         self.secretsVault = KeychainSecretsVault(service: keychain.service)
         self.audioPipeline = AudioPipeline()
         self.mcpHandler = MCPProtocolHandler(store: store)
@@ -434,6 +466,7 @@ public final class MeetingCoordinator {
 
         isRightSidebarVisible = config.sidebarVisibleByDefault
         isWindowPinnedOnTop = config.workbenchAlwaysOnTop
+        workbenchOpacity = AppConfig.clampWorkbenchOpacity(config.workbenchOpacity)
         activeAdvisorStance = config.defaultAdvisorStance
         activeInterventionLevel = config.advisorInterventionLevel
 
@@ -590,6 +623,8 @@ public final class MeetingCoordinator {
         activeOutputRoute = EchoGuard.detectDefaultOutputRoute()
         refreshAvailableMicrophones()
         onSharingTypeChanged?(config.hideFromScreenSharing)
+        onOpacityChanged?(workbenchOpacity)
+        onClickThroughChanged?(isClickThroughMode)
 
         // Normalize any crash-leftover `.recording` sessions on disk before loading latest session / history.
         await normalizeCrashLeftoverRecordingSessions()
@@ -605,23 +640,51 @@ public final class MeetingCoordinator {
             isChaptersExpanded = !latest.metadata.chapters.isEmpty
             await loadSessionCardsAndUsage(sessionId: latest.metadata.sessionId)
             await refreshCurrentSessionLocalChunksFlag()
+        } else {
+            talkRatioSnapshot = .empty
         }
         await refreshSessionHistory()
 
         reloadContextPack()
+        await syncSessionAnchorsAndKnowledge(for: currentSession)
         await loadKnownTerms()
         await configureTranscriptionQueue()
         await recoverIncompleteChunksAcrossSessions()
         await restartLocalMCPServerIfNeeded()
         await restartLocalBridgeServerIfNeeded()
+
+        // Silent launch-time calendar prefill (zero permission dialog & zero background daemon).
+        calendarAccessState = calendarService.currentAuthorizationState()
+        if calendarAccessState == .authorized {
+            upcomingCalendarMeeting = await calendarService.fetchActiveOrUpcomingMeeting(
+                withinMinutes: 30,
+                requestPermissionIfNeeded: false
+            )
+        } else {
+            upcomingCalendarMeeting = nil
+        }
         // NOTE (v1.3): Audio retention scan is intentionally NOT run in bootstrap()
         // so 1-second cold-launch-to-record never prompts or blocks.
     }
 
     public func shutdown() async {
+        disableClickThroughMode()
+        if let pendingOpacitySave = opacitySaveTask {
+            pendingOpacitySave.cancel()
+            opacitySaveTask = nil
+            let pendingOpacity = workbenchOpacity
+            _ = try? await store.updateConfig { $0.workbenchOpacity = pendingOpacity }
+        }
         stopElapsedTimer()
         historicalRecoverableDebounceTask?.cancel()
         historicalRecoverableDebounceTask = nil
+        knowledgeIndexGeneration &+= 1
+        knowledgeIndexSessionId = nil
+        knowledgeRebuildTask?.cancel()
+        knowledgeRebuildTask = nil
+        await knowledgeIndex.clear()
+        knowledgeIndexedChunkCount = 0
+        knowledgeIndexedFileCount = 0
         await stopMicrophoneTest()
         await stopReplaySimulationInternal(showToastMessage: false)
         cancelInFlightSessionTasks()
@@ -657,10 +720,18 @@ public final class MeetingCoordinator {
             bridgeServerRunning = false
             bridgeStatus = .disconnected
         }
+        await stopSecondScreenServerForSessionBoundary()
     }
 
 
     // MARK: - Derived Properties
+
+    public var activeUpcomingCalendarMeeting: UpcomingCalendarMeeting? {
+        guard let meeting = upcomingCalendarMeeting, meeting.endDate > Date() else {
+            return nil
+        }
+        return meeting
+    }
 
     public var elapsedSeconds: TimeInterval {
         get { clockState.elapsedSeconds }
@@ -787,17 +858,67 @@ public final class MeetingCoordinator {
 
     public func collapseToPill() {
         guard isExpanded || isMaximized || isStandardWindowHidden else { return }
+        disableClickThroughMode()
         isExpanded = false
         isMaximized = false
         isStandardWindowHidden = false
         showBookmarkBar = false
         showContextFilesPopover = false
         showBoundDirsPopover = false
+        showSecondScreenPopover = false
+        showSpeakerRenamePopover = false
         onLayoutStateChanged?()
     }
 
     public var isEffectivelyPinnedOnTop: Bool {
         !isExpanded || (isWindowPinnedOnTop && !isMaximized)
+    }
+
+    public func setWorkbenchOpacity(_ value: Double) {
+        let clamped = AppConfig.clampWorkbenchOpacity(value)
+        let changed = abs(workbenchOpacity - clamped) > 0.0001 || abs(config.workbenchOpacity - clamped) > 0.0001
+        workbenchOpacity = clamped
+        config.workbenchOpacity = clamped
+        settingsDraft.syncLiveConfigField(\.workbenchOpacity, newValue: clamped, forceUpdateDraft: true)
+        onOpacityChanged?(clamped)
+        guard changed else { return }
+        opacitySaveTask?.cancel()
+        opacitySaveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled, let self else { return }
+            _ = try? await self.store.updateConfig { $0.workbenchOpacity = clamped }
+            await MainActor.run { [weak self] in
+                self?.opacitySaveTask = nil
+            }
+        }
+    }
+
+    public func toggleClickThroughMode() {
+        if isClickThroughMode {
+            disableClickThroughMode()
+            showToast("已退出鼠标穿透提词模式")
+            return
+        }
+        guard isExpanded && isWindowPinnedOnTop && !isMaximized else {
+            isClickThroughMode = false
+            onClickThroughChanged?(false)
+            showToast("鼠标穿透提词仅在置顶浮窗工作台可用")
+            return
+        }
+        isClickThroughMode = true
+        showBookmarkBar = false
+        showContextFilesPopover = false
+        showBoundDirsPopover = false
+        showSecondScreenPopover = false
+        showSpeakerRenamePopover = false
+        onClickThroughChanged?(true)
+        showToast("已开启鼠标穿透提词模式（按 ⌥M 或点击菜单栏图标退出）")
+    }
+
+    public func disableClickThroughMode() {
+        guard isClickThroughMode else { return }
+        isClickThroughMode = false
+        onClickThroughChanged?(false)
     }
 
     public func toggleWindowPinnedOnTop() {
@@ -815,9 +936,13 @@ public final class MeetingCoordinator {
             isStandardWindowHidden = false
             isWindowPinnedOnTop.toggle()
         }
-        config.workbenchAlwaysOnTop = isWindowPinnedOnTop
-        settingsDraft.syncLiveConfigField(\.workbenchAlwaysOnTop, newValue: isWindowPinnedOnTop)
-        Task { try? await store.saveConfig(config) }
+        if !isWindowPinnedOnTop {
+            disableClickThroughMode()
+        }
+        let pinned = isWindowPinnedOnTop
+        config.workbenchAlwaysOnTop = pinned
+        settingsDraft.syncLiveConfigField(\.workbenchAlwaysOnTop, newValue: pinned)
+        Task { _ = try? await store.updateConfig { $0.workbenchAlwaysOnTop = pinned } }
         onLayoutStateChanged?()
         showToast(
             isWindowPinnedOnTop
@@ -828,6 +953,7 @@ public final class MeetingCoordinator {
 
     public func toggleMaximized() {
         if !isWindowPinnedOnTop {
+            disableClickThroughMode()
             // Standard macOS Window Mode: delegate ⌘⇧F to native NSWindow zoom / exit fullscreen.
             let wasCollapsedOrHidden = !isExpanded || isStandardWindowHidden
             isExpanded = true
@@ -854,14 +980,18 @@ public final class MeetingCoordinator {
         } else {
             isMaximized.toggle()
         }
+        if isMaximized {
+            disableClickThroughMode()
+        }
         onLayoutStateChanged?()
     }
 
     public func toggleRightSidebarVisible() {
         isRightSidebarVisible.toggle()
-        config.sidebarVisibleByDefault = isRightSidebarVisible
-        settingsDraft.syncLiveConfigField(\.sidebarVisibleByDefault, newValue: isRightSidebarVisible)
-        Task { try? await store.saveConfig(config) }
+        let visible = isRightSidebarVisible
+        config.sidebarVisibleByDefault = visible
+        settingsDraft.syncLiveConfigField(\.sidebarVisibleByDefault, newValue: visible)
+        Task { _ = try? await store.updateConfig { $0.sidebarVisibleByDefault = visible } }
     }
 
     func buildCurrentLoadedSession() -> LoadedSession? {

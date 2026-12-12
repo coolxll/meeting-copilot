@@ -107,7 +107,8 @@ public enum SidebarInsightParser {
         existingCautionTitles: [String],
         glossary: String? = nil,
         maxCardsPerRound: Int = 1,
-        advisorStance: AdvisorStance? = nil
+        advisorStance: AdvisorStance? = nil,
+        steeringAnchors: [String] = []
     ) -> (system: String, user: String) {
         let meta = session.metadata
         let effectiveMax = max(1, min(3, maxCardsPerRound))
@@ -152,6 +153,18 @@ public enum SidebarInsightParser {
                 let note = bm.note.trimmingCharacters(in: .whitespacesAndNewlines)
                 userLines.append("- 🔖 [\(clock)] \(note.isEmpty ? "重点标记" : note)")
             }
+        }
+        let cleanedAnchors = steeringAnchors
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !cleanedAnchors.isEmpty {
+            userLines.append("")
+            userLines.append("【用户钉选的重点关切（最高优先追踪：判断讨论是否已回应、遗漏或刻意绕开以下问题）】")
+            userLines.append("<steering_anchors_data>")
+            for (idx, anchor) in cleanedAnchors.prefix(12).enumerated() {
+                userLines.append("\(idx + 1). \(TacticalPromptBuilder.sanitizeUntrustedContent(anchor))")
+            }
+            userLines.append("</steering_anchors_data>")
         }
         userLines.append("")
         userLines.append("【近期逐字稿窗口（3–5 分钟）】")
@@ -321,6 +334,7 @@ public actor SidebarInsightEngine {
     private var isEgressDisabled: Bool = false
     private var advisorStance: AdvisorStance
     private var interventionLevel: AdvisorInterventionLevel
+    private var steeringAnchorsOverride: [String]? = nil
     private var fastInFlight: Bool = false
     private var slowInFlight: Bool = false
     private var sessionGeneration: Int = 0
@@ -396,6 +410,7 @@ public actor SidebarInsightEngine {
     public var egressDisabled: Bool { isEgressDisabled }
     public var currentAdvisorStance: AdvisorStance { advisorStance }
     public var currentInterventionLevel: AdvisorInterventionLevel { interventionLevel }
+    public var currentSteeringAnchors: [String] { steeringAnchorsOverride ?? [] }
     public var status: SidebarEngineStatus { currentStatus }
     public var isFastInFlight: Bool { fastInFlight }
     public var isSlowInFlight: Bool { slowInFlight }
@@ -481,6 +496,12 @@ public actor SidebarInsightEngine {
         self.interventionLevel = level
     }
 
+    public func setSteeringAnchors(_ anchors: [String]) {
+        self.steeringAnchorsOverride = anchors
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     public func setPaused(_ paused: Bool) {
         self.isPaused = paused
         if isEgressDisabled {
@@ -545,6 +566,7 @@ public actor SidebarInsightEngine {
         seenTerms.removeAll()
         seenDisplayTerms.removeAll()
         existingCautionTitles.removeAll()
+        steeringAnchorsOverride = nil
         webConsecutiveFailures.removeAll()
         webFallenBackToAPI.removeAll()
         consecutiveErrors = 0
@@ -970,6 +992,16 @@ public actor SidebarInsightEngine {
             bm.offsetSec >= windowCutoff || newBookmarks.contains(where: { $0.id == bm.id })
         }
 
+        let activeSteeringAnchors: [String]
+        if let overrideAnchors = steeringAnchorsOverride {
+            activeSteeringAnchors = overrideAnchors
+        } else {
+            activeSteeringAnchors = session.metadata.steeringAnchors
+                .filter { !$0.resolved }
+                .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+
         let prompts = SidebarInsightParser.buildSlowLanePrompt(
             session: session,
             windowSegments: windowSegments,
@@ -978,7 +1010,8 @@ public actor SidebarInsightEngine {
             existingCautionTitles: existingCautionTitles,
             glossary: glossary,
             maxCardsPerRound: slowConfig.maxCardsPerRound,
-            advisorStance: advisorStance
+            advisorStance: advisorStance,
+            steeringAnchors: activeSteeringAnchors
         )
 
         let effectiveModel = modelOverride ?? slowModelOverride

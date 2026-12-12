@@ -113,7 +113,7 @@ struct TacticalAdvisorV16Tests {
         let configured = AppConfig(
             defaultAdvisorStance: .negotiationDefense,
             advisorInterventionLevel: .manualOnly,
-            incomingQuestionKeywords: "Lynn, 林总，支付网关",
+            incomingQuestionKeywords: "Alex, 林总，支付网关",
             customTacticalRecipes: [overrideRecipe, extraRecipe, blankCommandRecipe]
         )
         let encoded = try MeetingCoding.makeEncoder().encode(configured)
@@ -121,7 +121,7 @@ struct TacticalAdvisorV16Tests {
 
         #expect(roundTripped.defaultAdvisorStance == .negotiationDefense)
         #expect(roundTripped.advisorInterventionLevel == .manualOnly)
-        #expect(roundTripped.incomingQuestionKeywords == "Lynn, 林总，支付网关")
+        #expect(roundTripped.incomingQuestionKeywords == "Alex, 林总，支付网关")
         #expect(roundTripped.allTacticalRecipes.count == 5)
         #expect(roundTripped.allTacticalRecipes[0].slashCommand == "/架构挑刺")
         #expect(roundTripped.allTacticalRecipes[0].title == "自定义架构深挖")
@@ -291,12 +291,12 @@ struct TacticalAdvisorV16Tests {
     @Test("IncomingQuestionDetector detects Chinese/English questions & trigger keywords while filtering .me, echo, short noise, cooldown & dedup")
     func incomingQuestionDetectorFullLifecycle() {
         #expect(
-            IncomingQuestionDetector.parseTriggerKeywords("Lynn, 林总，支付网关\n  lynn  ; 性能 ") ==
-                ["Lynn", "林总", "支付网关", "性能"]
+            IncomingQuestionDetector.parseTriggerKeywords("Alex, 林总，支付网关\n  alex  ; 性能 ") ==
+                ["Alex", "林总", "支付网关", "性能"]
         )
 
         var detector = IncomingQuestionDetector(cooldownSeconds: 18.0)
-        let keywords = IncomingQuestionDetector.parseTriggerKeywords("Lynn, 支付网关")
+        let keywords = IncomingQuestionDetector.parseTriggerKeywords("Alex, 支付网关")
         let t0 = Date(timeIntervalSince1970: 1_765_601_000)
 
         // Ignored: .me track
@@ -316,7 +316,7 @@ struct TacticalAdvisorV16Tests {
         #expect(detector.evaluate(segment: shortSeg, triggerKeywords: keywords, now: t0) == nil)
 
         // Ignored: casual statement mentioning keyword without question/request cue or direct address
-        let casualSeg = makeSegment(id: "casual1", seq: 5, speaker: .remote, start: 15, end: 20, text: "昨天下午 Lynn 已经把压测报告归档到文档库了。")
+        let casualSeg = makeSegment(id: "casual1", seq: 5, speaker: .remote, start: 15, end: 20, text: "昨天下午 Alex 已经把压测报告归档到文档库了。")
         #expect(detector.evaluate(segment: casualSeg, triggerKeywords: keywords, now: t0) == nil)
 
         // Matched: Chinese strong interrogative phrase (even without question mark)
@@ -352,10 +352,10 @@ struct TacticalAdvisorV16Tests {
         #expect(hit2b?.matchedReason.contains("what do you think") == true)
 
         // After cooldown: User-configured trigger keyword (case-insensitive) + direct address / request cue matches
-        let kwSeg = makeSegment(id: "q3", seq: 9, speaker: .remote, start: 60, end: 68, text: "lynn，请同步一下支付网关目前的限流阈值")
+        let kwSeg = makeSegment(id: "q3", seq: 9, speaker: .remote, start: 60, end: 68, text: "alex，请同步一下支付网关目前的限流阈值")
         let hit3 = detector.evaluate(segment: kwSeg, triggerKeywords: keywords, now: t0.addingTimeInterval(65))
         #expect(hit3 != nil)
-        #expect(hit3?.matchedReason.contains("Lynn") == true)
+        #expect(hit3?.matchedReason.contains("Alex") == true)
 
         // Reset clears cooldown and dedup memory
         detector.reset()

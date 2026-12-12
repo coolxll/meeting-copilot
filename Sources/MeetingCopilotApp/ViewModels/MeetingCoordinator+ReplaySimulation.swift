@@ -41,6 +41,9 @@ extension MeetingCoordinator {
         replayTask = nil
         let wasSimulating = isReplaySimulating
         let wasUsingSidebar = isReplayUsingLiveSidebar
+        if wasSimulating {
+            await stopSecondScreenServerForSessionBoundary()
+        }
         isReplaySimulating = false
         isReplayPaused = false
         isReplayUsingLiveSidebar = false
@@ -260,6 +263,7 @@ extension MeetingCoordinator {
             chapters: chapters,
             scheduledCards: scheduledCards,
             useLiveSidebarEngine: false,
+            clearForIsolatedReplay: true,
             startNotice: "已启动快速演练（\(Int(replaySpeed))x），可收起至 Pill 体验 💡 提醒",
             completionToast: "演练回放完成，可体验点击卡片回跳、划句问 AI、导出或删除"
         )
@@ -385,9 +389,12 @@ extension MeetingCoordinator {
         chapters: [MeetingChapter],
         scheduledCards: [ReplayScheduledCard],
         useLiveSidebarEngine: Bool,
+        clearForIsolatedReplay: Bool = false,
         startNotice: String,
         completionToast: String
     ) async {
+        guard !isSessionActive else { return }
+        await stopSecondScreenServerForSessionBoundary()
         guard !isSessionActive else { return }
         cancelInFlightSessionTasks()
         highlightClearTask?.cancel()
@@ -408,9 +415,9 @@ extension MeetingCoordinator {
                 captureEngine: config.captureEngine,
                 asrProvider: "replay-sim",
                 audioRetentionDays: config.audioRetentionDays,
-                preMeetingContext: config.preMeetingContext,
-                boundDirs: config.boundDirs,
-                contextFiles: config.attachedContextFiles,
+                preMeetingContext: clearForIsolatedReplay ? nil : config.preMeetingContext,
+                boundDirs: clearForIsolatedReplay ? [] : config.boundDirs,
+                contextFiles: clearForIsolatedReplay ? [] : config.attachedContextFiles,
                 sidebarPaused: useLiveSidebarEngine ? defaultPaused : false,
                 aiEgressDisabled: false
             )
@@ -458,6 +465,10 @@ extension MeetingCoordinator {
         apiQASentBookmarkIdsBySession[meta.sessionId] = []
         clipboard.resetCursor(for: meta.sessionId)
         reloadContextPack()
+        await syncSessionAnchorsAndKnowledge(
+            for: meta,
+            clearForIsolatedReplay: clearForIsolatedReplay
+        )
 
         replayGeneration &+= 1
         let generation = replayGeneration
@@ -534,8 +545,8 @@ extension MeetingCoordinator {
                     echoSuppressed: false,
                     speakerLabel: step.speakerLabel
                 )
-                try? await self.store.appendSegment(seg, sessionId: sessionId)
-                self.upsertSegment(seg, sessionId: sessionId)
+                let persistedSeg = (try? await self.store.appendSegment(seg, sessionId: sessionId)) ?? seg
+                self.upsertSegment(persistedSeg, sessionId: sessionId)
                 self.elapsedSeconds = max(self.elapsedSeconds, step.endOffsetSec)
                 self.accumulatedActiveSeconds = self.elapsedSeconds
                 self.replayProgressText = "\(idx + 1)/\(steps.count)"
@@ -589,6 +600,7 @@ extension MeetingCoordinator {
                self.currentSession?.sessionId == sessionId {
                 self.currentSession = ended
             }
+            await self.stopSecondScreenServerForSessionBoundary()
 
             self.isReplaySimulating = false
             self.isReplayPaused = false

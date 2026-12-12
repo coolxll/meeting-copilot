@@ -19,6 +19,7 @@ public final class HotKeyManager {
         case tacticalWhatToSay = 3   // ⌥↩ (NEVER hijack ⌘Enter)
         case focusTacticalDock = 4   // ⌥/
         case captureScreenOCR = 5    // ⌥⇧S
+        case toggleClickThrough = 6  // ⌥M
 
         public var keyDisplay: String {
             switch self {
@@ -32,6 +33,8 @@ public final class HotKeyManager {
                 return "⌥/"
             case .captureScreenOCR:
                 return "⌥⇧S"
+            case .toggleClickThrough:
+                return "⌥M"
             }
         }
 
@@ -47,6 +50,8 @@ public final class HotKeyManager {
                 return "⌥/（聚焦战术输入）"
             case .captureScreenOCR:
                 return "⌥⇧S（读取当前屏幕）"
+            case .toggleClickThrough:
+                return "⌥M（鼠标穿透提词模式）"
             }
         }
     }
@@ -114,7 +119,8 @@ public final class HotKeyManager {
             (UInt32(kVK_ANSI_B), UInt32(optionKey), .microBookmark),
             (UInt32(kVK_Return), UInt32(optionKey), .tacticalWhatToSay),
             (UInt32(kVK_ANSI_Slash), UInt32(optionKey), .focusTacticalDock),
-            (UInt32(kVK_ANSI_S), UInt32(optionKey | shiftKey), .captureScreenOCR)
+            (UInt32(kVK_ANSI_S), UInt32(optionKey | shiftKey), .captureScreenOCR),
+            (UInt32(kVK_ANSI_M), UInt32(optionKey), .toggleClickThrough)
         ]
 
         var eventType = EventTypeSpec(

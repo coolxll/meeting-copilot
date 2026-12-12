@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import MeetingCopilotCore
 
 public struct NotchGeometry: Equatable, Sendable {
     public let hasHardwareNotch: Bool
@@ -216,9 +217,11 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
     private var isTransitioningLayout: Bool = false
     private var layoutTransitionGeneration: Int = 0
     private var needsFrameRefreshOnShow: Bool = false
+    private var preferredExpandedOpacity: Double = 1.0
+    private var clickThroughEnabled: Bool = false
 
     public override var canBecomeKey: Bool {
-        allowsKeyInput || isExpandedMode
+        !ignoresMouseEvents && (allowsKeyInput || isExpandedMode)
     }
 
     public override var canBecomeMain: Bool {
@@ -369,7 +372,7 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
                     .ignoresCycle
                 ]
                 self.isMovableByWindowBackground = true
-                self.ignoresMouseEvents = false
+                self.ignoresMouseEvents = clickThroughEnabled
                 self.hasShadow = true
                 if NSApp.activationPolicy() != .accessory {
                     NSApp.setActivationPolicy(.accessory)
@@ -391,6 +394,10 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
             self.isOpaque = false
             self.backgroundColor = .clear
         }
+
+        let effectiveClickThrough = (isExpandedMode && isPinnedOnTop && !isMaximizedMode) ? clickThroughEnabled : false
+        self.ignoresMouseEvents = effectiveClickThrough
+        self.alphaValue = isExpandedMode ? CGFloat(preferredExpandedOpacity) : 1.0
 
         if geometryChanged {
             layoutTransitionGeneration &+= 1
@@ -431,6 +438,8 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
                         self.isTransitioningLayout = false
                         if !self.isExpandedMode {
                             self.level = Self.collapsedNotchWindowLevel
+                            self.alphaValue = 1.0
+                            self.ignoresMouseEvents = false
                         } else if self.isVisible && !self.isMaximizedMode {
                             self.persistExpandedWorkbenchFrameIfValid()
                         }
@@ -447,7 +456,12 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
             }
         }
 
-        if allowsKeyInput {
+        if effectiveClickThrough {
+            if self.isKeyWindow {
+                self.resignKey()
+            }
+            self.orderFrontRegardless()
+        } else if allowsKeyInput {
             NSApp.activate(ignoringOtherApps: true)
             self.makeKeyAndOrderFront(nil)
         } else if !targetEffectivePinned {
@@ -463,6 +477,20 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
                 self.level = Self.collapsedNotchWindowLevel
             }
             self.orderFrontRegardless()
+        }
+    }
+
+    public func applyOpacity(_ opacity: Double) {
+        preferredExpandedOpacity = AppConfig.clampWorkbenchOpacity(opacity)
+        self.alphaValue = isExpandedMode ? CGFloat(preferredExpandedOpacity) : 1.0
+    }
+
+    public func applyClickThrough(_ enabled: Bool) {
+        clickThroughEnabled = enabled
+        let effective = (isExpandedMode && isPinnedOnTop && !isMaximizedMode) ? enabled : false
+        self.ignoresMouseEvents = effective
+        if effective && self.isKeyWindow {
+            self.resignKey()
         }
     }
 
@@ -484,12 +512,15 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         let frame: NSRect
         if expanded {
             frame = WorkbenchFrameStore.topCenterFrame(for: Self.defaultExpandedSize, on: targetScreen)
+            self.alphaValue = CGFloat(preferredExpandedOpacity)
         } else {
             let showEars = activeNotchEars ?? isActiveNotchEarsMode
             isActiveNotchEarsMode = showEars
             self.level = Self.collapsedNotchWindowLevel
             self.hasShadow = false
             self.isMovableByWindowBackground = false
+            self.ignoresMouseEvents = false
+            self.alphaValue = 1.0
             frame = geometry.collapsedFrame(activeEars: showEars)
         }
 

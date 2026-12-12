@@ -53,6 +53,7 @@ extension MeetingCoordinator {
     }
 
     public func openBookmarkBar() {
+        disableClickThroughMode()
         if !isExpanded {
             isExpanded = true
         }
@@ -63,11 +64,15 @@ extension MeetingCoordinator {
 
     public func toggleBookmarkBar() {
         if !isExpanded || isStandardWindowHidden {
+            disableClickThroughMode()
             isExpanded = true
             isStandardWindowHidden = false
             showBookmarkBar = true
         } else {
             showBookmarkBar.toggle()
+            if showBookmarkBar {
+                disableClickThroughMode()
+            }
         }
         onLayoutStateChanged?()
     }
@@ -90,8 +95,10 @@ extension MeetingCoordinator {
             try await store.appendBookmark(bm, sessionId: session.sessionId)
             appendBookmarkInMemory(bm)
             bookmarkDraft = ""
-            showBookmarkBar = false
-            onLayoutStateChanged?()
+            if showBookmarkBar {
+                showBookmarkBar = false
+                onLayoutStateChanged?()
+            }
             showToast("🔖 已打微书签：\(bm.note)")
 
             // Immediately nudge Slow Lane on new ⌥B bookmark when sidebar slow lane is active.
@@ -310,6 +317,7 @@ extension MeetingCoordinator {
         }
         Task { try? await store.saveConfig(config) }
         reloadContextPack()
+        rebuildSessionKnowledgeIndex()
     }
 
     public func pickContextFiles() {
@@ -345,6 +353,7 @@ extension MeetingCoordinator {
         }
         Task { try? await store.saveConfig(config) }
         reloadContextPack()
+        rebuildSessionKnowledgeIndex()
     }
 
     public func reloadContextPack() {
@@ -355,12 +364,36 @@ extension MeetingCoordinator {
         )
     }
 
-    func upsertSegment(_ segment: TranscriptSegment, sessionId: String) {
+    func upsertSegment(_ incomingSegment: TranscriptSegment, sessionId: String) {
         guard currentSession?.sessionId == sessionId else {
-            if segment.status == .done || segment.status == .failed || segment.status == .skippedEmpty {
+            if incomingSegment.status == .done || incomingSegment.status == .failed || incomingSegment.status == .skippedEmpty {
                 scheduleRefreshHistoricalRecoverableCount()
             }
             return
+        }
+
+        var segment = incomingSegment
+        var aliasApplied = false
+        if let aliases = currentSession?.speakerAliases, !aliases.isEmpty {
+            if let rawLabel = segment.speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawLabel.isEmpty,
+               let mapped = aliases[rawLabel],
+               !mapped.isEmpty,
+               mapped != rawLabel {
+                segment.speakerLabel = mapped
+                aliasApplied = true
+            } else if let mapped = aliases[segment.effectiveSpeakerDisplayName],
+                      !mapped.isEmpty,
+                      mapped != segment.effectiveSpeakerDisplayName {
+                segment.speakerLabel = mapped
+                aliasApplied = true
+            }
+        }
+        if aliasApplied && segment.status == .done {
+            let aliasedForDisk = segment
+            Task {
+                _ = try? await store.updateSegment(aliasedForDisk, sessionId: sessionId)
+            }
         }
 
         if let existingIdx = segmentIndexByChunkId[segment.chunkId],
@@ -371,6 +404,7 @@ extension MeetingCoordinator {
                 return
             }
 
+            let affectsTalkRatio = previous.isVisibleInTranscript || segment.isVisibleInTranscript
             let prevOrderOk = (existingIdx == 0) || !Self.segmentComesBefore(segment, segments[existingIdx - 1])
             let nextOrderOk = (existingIdx + 1 >= segments.count) || !Self.segmentComesBefore(segments[existingIdx + 1], segment)
             if prevOrderOk && nextOrderOk {
@@ -378,6 +412,9 @@ extension MeetingCoordinator {
                 applySegmentCounterDelta(removing: previous, adding: segment)
                 updateVisibleSegmentInPlace(previous: previous, updated: segment)
                 updateTimelineSegmentInPlace(previous: previous, updated: segment)
+                if affectsTalkRatio {
+                    recomputeTalkRatio()
+                }
                 transcriptRevision &+= 1
                 evaluateIncomingQuestionIfNeeded(segment)
                 return
@@ -389,6 +426,9 @@ extension MeetingCoordinator {
             segments.insert(segment, at: insertIdx)
             rebuildSegmentIndexMap(from: min(existingIdx, insertIdx))
             rebuildTranscriptCaches()
+            if affectsTalkRatio {
+                recomputeTalkRatio()
+            }
             transcriptRevision &+= 1
             evaluateIncomingQuestionIfNeeded(segment)
             return
@@ -423,8 +463,82 @@ extension MeetingCoordinator {
                 }
             }
         }
+        if segment.isVisibleInTranscript {
+            recomputeTalkRatio()
+        }
         transcriptRevision &+= 1
         evaluateIncomingQuestionIfNeeded(segment)
+    }
+
+    // MARK: - Zero-Cost Talk Ratio & Inline Speaker Rename (v1.7)
+
+    func recomputeTalkRatio() {
+        let snapshot = TalkRatioCalculator.compute(segments: segments)
+        if snapshot != talkRatioSnapshot {
+            talkRatioSnapshot = snapshot
+        }
+    }
+
+    public func beginSpeakerRename(forLabel label: String) {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        renameSpeakerTargetLabel = trimmed
+        renameSpeakerDraftName = trimmed
+        showSpeakerRenamePopover = true
+    }
+
+    public func commitSpeakerRename() {
+        let from = renameSpeakerTargetLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let to = renameSpeakerDraftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !from.isEmpty, !to.isEmpty else {
+            showToast("说话人名称不能为空")
+            return
+        }
+        guard from != to else {
+            showSpeakerRenamePopover = false
+            return
+        }
+        guard let sessionId = currentSession?.sessionId else {
+            showSpeakerRenamePopover = false
+            showToast("当前没有可重命名的会话")
+            return
+        }
+
+        showSpeakerRenamePopover = false
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.store.renameSpeaker(
+                    sessionId: sessionId,
+                    fromLabel: from,
+                    toName: to
+                )
+                guard self.currentSession?.sessionId == sessionId else { return }
+                self.currentSession = result.metadata
+
+                var mergedByChunkId: [String: TranscriptSegment] = [:]
+                mergedByChunkId.reserveCapacity(max(result.updatedSegments.count, self.segments.count))
+                for seg in result.updatedSegments {
+                    mergedByChunkId[seg.chunkId] = seg
+                }
+                for existing in self.segments where mergedByChunkId[existing.chunkId] == nil {
+                    var copy = existing
+                    let rawLabel = copy.speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if copy.effectiveSpeakerDisplayName == from || rawLabel == from {
+                        copy.speakerLabel = to
+                    }
+                    mergedByChunkId[copy.chunkId] = copy
+                }
+
+                self.replaceTranscriptState(
+                    segments: Array(mergedByChunkId.values),
+                    bookmarks: self.bookmarks
+                )
+                self.showToast("已将「\(from)」重命名为「\(to)」")
+            } catch {
+                self.showToast("重命名说话人失败：\(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - Indexed Transcript & Card Caches
@@ -499,6 +613,7 @@ extension MeetingCoordinator {
         bookmarks = sortedBookmarks
         rebuildSegmentIndexMap(from: 0)
         rebuildTranscriptCaches()
+        recomputeTalkRatio()
         transcriptRevision &+= 1
     }
 
@@ -750,6 +865,12 @@ extension MeetingCoordinator {
             guard !isSessionActive && !isReplaySimulating else {
                 return
             }
+            if secondScreenBoundSessionId != loaded.metadata.sessionId {
+                await stopSecondScreenServerForSessionBoundary(reason: "已切换会议，手机第二屏已自动断开")
+            }
+            guard !isSessionActive && !isReplaySimulating else {
+                return
+            }
             cancelInFlightSessionTasks()
             resetIncomingQuestionDetectorState()
             clearNotchTacticalTicker()
@@ -760,6 +881,7 @@ extension MeetingCoordinator {
             clearSelection()
 
             currentSession = loaded.metadata
+            showSpeakerRenamePopover = false
             replaceTranscriptState(segments: loaded.segments, bookmarks: loaded.bookmarks)
             lastTingwuFinalEndOffsetByTrack = [:]
             enqueuedBackfillChunkIds = []
@@ -798,6 +920,7 @@ extension MeetingCoordinator {
             await loadSessionCardsAndUsage(sessionId: loaded.metadata.sessionId)
             await refreshCurrentSessionLocalChunksFlag()
             reloadContextPack()
+            await syncSessionAnchorsAndKnowledge(for: loaded.metadata)
         } catch {
             showToast("加载历史会议失败：\(error.localizedDescription)")
         }
@@ -821,6 +944,9 @@ extension MeetingCoordinator {
         }
 
         let wasCurrent = (currentSession?.sessionId == sessionId)
+        if secondScreenBoundSessionId == sessionId {
+            await stopSecondScreenServerForSessionBoundary()
+        }
         confirmDeleteSessionId = nil
         await refreshSessionHistory()
 
@@ -837,6 +963,7 @@ extension MeetingCoordinator {
                 scrollJumpRequest = nil
                 clearSelection()
                 currentSession = nil
+                showSpeakerRenamePopover = false
                 replaceTranscriptState(segments: [], bookmarks: [])
                 insightCards = []
                 lastTingwuFinalEndOffsetByTrack = [:]
@@ -856,6 +983,7 @@ extension MeetingCoordinator {
                 silenceNudgeActive = false
                 tingwuStatusNotice = nil
                 reloadContextPack()
+                await syncSessionAnchorsAndKnowledge(for: nil)
             }
         }
 

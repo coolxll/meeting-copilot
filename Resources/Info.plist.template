@@ -32,6 +32,10 @@
     <string>Meeting Copilot 需要访问麦克风以采集「我」的会议发言音轨并进行本地切片与转写。</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>Meeting Copilot 使用 macOS Core Audio Process Tap 仅采集系统音频（「对方」音轨），不会采集或录制屏幕画面。</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Meeting Copilot 仅在您手动授权或启动时按需读取近期日程标题与参会人，用于预填会议标题，无常驻后台扫描。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Meeting Copilot 仅在您主动开启「手机第二屏参谋」时，在本地局域网内监听临时配对端口供手机浏览器同步查看参谋卡片。</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

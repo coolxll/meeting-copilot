@@ -1051,7 +1051,7 @@ public actor TingwuStreamingSession {
             }
 
             let targetSessionId = self.sessionId
-            try? await store.appendSegment(segment, sessionId: targetSessionId)
+            segment = (try? await store.appendSegment(segment, sessionId: targetSessionId)) ?? segment
             if let onFinalSegment {
                 await onFinalSegment(targetSessionId, segment)
             }
@@ -1062,9 +1062,9 @@ public actor TingwuStreamingSession {
                     var suppressed = segment
                     suppressed.echoSuppressed = true
                     suppressed.updatedAt = Date()
-                    try? await store.appendSegment(suppressed, sessionId: targetSessionId)
+                    let persistedSuppressed = (try? await store.updateSegment(suppressed, sessionId: targetSessionId)) ?? suppressed
                     if let onFinalSegment {
-                        await onFinalSegment(targetSessionId, suppressed)
+                        await onFinalSegment(targetSessionId, persistedSuppressed)
                     }
                 } else {
                     recentMeSegments.append(segment)
@@ -1102,9 +1102,9 @@ public actor TingwuStreamingSession {
                 recentMeSegments = remainingMe
 
                 for suppressed in retroactivelySuppressed {
-                    try? await store.appendSegment(suppressed, sessionId: targetSessionId)
+                    let persistedSuppressed = (try? await store.updateSegment(suppressed, sessionId: targetSessionId)) ?? suppressed
                     if let onFinalSegment {
-                        await onFinalSegment(targetSessionId, suppressed)
+                        await onFinalSegment(targetSessionId, persistedSuppressed)
                     }
                 }
             }

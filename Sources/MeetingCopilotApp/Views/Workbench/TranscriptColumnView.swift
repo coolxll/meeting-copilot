@@ -14,6 +14,7 @@ public struct TranscriptColumnView: View {
     let onOpenSettings: () -> Void
 
     @FocusState private var isBookmarkFocused: Bool
+    @FocusState private var isSpeakerRenameFocused: Bool
 
     public init(coordinator: MeetingCoordinator, onOpenSettings: @escaping () -> Void) {
         self.coordinator = coordinator
@@ -32,7 +33,7 @@ public struct TranscriptColumnView: View {
                 expiredAudioRetentionBanner
             }
 
-            columnHeader
+            headerWithSpeakerChips
             Divider().overlay(Color.white.opacity(0.08))
 
             if let notice = coordinator.tingwuStatusNotice,
@@ -110,6 +111,17 @@ public struct TranscriptColumnView: View {
         .onChange(of: coordinator.hasSelection) { _, hasSel in
             if hasSel {
                 Task { await coordinator.refreshHerdrAgents(forceProbe: false) }
+            }
+        }
+        .onChange(of: coordinator.showSpeakerRenamePopover) { _, shown in
+            if shown {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    if coordinator.showSpeakerRenamePopover {
+                        isSpeakerRenameFocused = true
+                    }
+                }
+            } else {
+                isSpeakerRenameFocused = false
             }
         }
     }
@@ -207,6 +219,159 @@ public struct TranscriptColumnView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
+    }
+
+    private struct SpeakerChipItem: Identifiable {
+        let displayName: String
+        let track: SpeakerTrack
+        let rawSpeakerLabel: String?
+        var id: String { displayName }
+    }
+
+    private var distinctSpeakerChips: [SpeakerChipItem] {
+        var seen: Set<String> = []
+        var items: [SpeakerChipItem] = []
+        for seg in coordinator.visibleSegments {
+            let displayName = seg.effectiveSpeakerDisplayName
+            guard seen.insert(displayName).inserted else { continue }
+            items.append(
+                SpeakerChipItem(
+                    displayName: displayName,
+                    track: seg.speaker,
+                    rawSpeakerLabel: seg.speakerLabel
+                )
+            )
+        }
+        return items
+    }
+
+    private var headerWithSpeakerChips: some View {
+        let chips = distinctSpeakerChips
+        let showChips = chips.count > 1 || chips.contains(where: { $0.track == .remote })
+        return VStack(spacing: 0) {
+            columnHeader
+            if showChips {
+                Divider().overlay(Color.white.opacity(0.06))
+                speakerChipsBar(chips)
+            }
+        }
+        .popover(isPresented: $coordinator.showSpeakerRenamePopover, arrowEdge: .bottom) {
+            speakerRenamePopoverContent
+        }
+    }
+
+    private func speakerChipsBar(_ chips: [SpeakerChipItem]) -> some View {
+        HStack(spacing: 6) {
+            Text("发言人")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.5))
+                .fixedSize()
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(chips) { chip in
+                        let chipColor = SpeakerVisualStyle.swiftUIColor(
+                            track: chip.track,
+                            speakerLabel: chip.rawSpeakerLabel
+                        )
+                        Button {
+                            coordinator.beginSpeakerRename(forLabel: chip.displayName)
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Text(chip.displayName)
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 8))
+                                    .opacity(0.75)
+                            }
+                            .foregroundStyle(chipColor)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(chipColor.opacity(0.15), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(chipColor.opacity(0.38), lineWidth: 0.65)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击重命名「\(chip.displayName)」并应用到本场全部")
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4.5)
+        .background(Color.white.opacity(0.02))
+    }
+
+    private var speakerRenamePopoverContent: some View {
+        let canCommit = !coordinator.renameSpeakerDraftName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("重命名「\(coordinator.renameSpeakerTargetLabel)」并应用到本场全部")
+                .font(.system(size: 12, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+
+            TextField("输入真实姓名（如 张总 / 架构师）", text: $coordinator.renameSpeakerDraftName)
+                .textFieldStyle(.roundedBorder)
+                .focused($isSpeakerRenameFocused)
+                .onSubmit {
+                    guard canCommit else { return }
+                    coordinator.commitSpeakerRename()
+                }
+
+            if let meeting = coordinator.activeUpcomingCalendarMeeting,
+               meeting.endDate > Date(),
+               !meeting.attendeeNames.isEmpty {
+                let attendees = meeting.attendeeNames
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("日程参会人快选：")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(attendees, id: \.self) { attendee in
+                                let isSelected = coordinator.renameSpeakerDraftName == attendee
+                                Button {
+                                    coordinator.renameSpeakerDraftName = attendee
+                                } label: {
+                                    Text(attendee)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                                        .padding(.horizontal, 7.5)
+                                        .padding(.vertical, 3)
+                                        .background(
+                                            isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.14),
+                                            in: Capsule()
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Spacer()
+                Button("取消") {
+                    coordinator.showSpeakerRenamePopover = false
+                }
+                .controlSize(.small)
+
+                Button("应用到全部") {
+                    coordinator.commitSpeakerRename()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .disabled(!canCommit)
+            }
+        }
+        .padding(14)
+        .frame(width: 310)
     }
 
     // MARK: - Block-Selectable Chronological Transcript (`LazyVStack` + `ScrollViewReader`)
@@ -330,12 +495,18 @@ public struct TranscriptColumnView: View {
                 .frame(width: 34, alignment: .leading)
                 .padding(.top, 1.5)
 
-            Text(seg.effectiveSpeakerDisplayName)
-                .font(.system(size: 9.5, weight: .bold))
-                .foregroundStyle(speakerColor)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1.5)
-                .background(speakerColor.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            Button {
+                coordinator.beginSpeakerRename(forLabel: seg.effectiveSpeakerDisplayName)
+            } label: {
+                Text(seg.effectiveSpeakerDisplayName)
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(speakerColor)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(speakerColor.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("点击重命名「\(seg.effectiveSpeakerDisplayName)」并应用到本场全部")
 
             if seg.status == .failed {
                 HStack(spacing: 6) {
@@ -406,6 +577,13 @@ public struct TranscriptColumnView: View {
                 isShift: flags.contains(.shift),
                 isCommand: flags.contains(.command)
             )
+        }
+        .contextMenu {
+            Button {
+                coordinator.beginSpeakerRename(forLabel: seg.effectiveSpeakerDisplayName)
+            } label: {
+                Label("重命名发言人「\(seg.effectiveSpeakerDisplayName)」…", systemImage: "person.text.rectangle")
+            }
         }
         .animation(.easeInOut(duration: 0.2), value: isJumpHighlighted)
         .animation(.easeInOut(duration: 0.12), value: isSelected)

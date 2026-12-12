@@ -1,6 +1,47 @@
+import AppKit
 import AVFoundation
+import CoreImage
+import CoreImage.CIFilterBuiltins
+import Observation
 import SwiftUI
 import MeetingCopilotCore
+
+@Observable
+@MainActor
+private final class StealthHUDPopoverState {
+    static let shared = StealthHUDPopoverState()
+    var isPresented: Bool = false
+
+    private init() {}
+}
+
+enum QRCodeImageHelper {
+    @MainActor
+    private static let context = CIContext()
+
+    @MainActor
+    static func makeNSImage(from string: String, size: CGFloat = 168) -> NSImage? {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return nil }
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = data
+        filter.correctionLevel = "M"
+        guard let outputImage = filter.outputImage else { return nil }
+        let extent = outputImage.extent
+        guard extent.width > 0, extent.height > 0 else { return nil }
+        let targetPixels = max(1, size * 2)
+        let scale = max(1, ceil(targetPixels / max(extent.width, extent.height)))
+        let scaledImage = outputImage
+            .samplingNearest()
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let cgImage = context.createCGImage(scaledImage, from: scaledImage.extent) else {
+            return nil
+        }
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: size, height: size))
+        image.isTemplate = false
+        return image
+    }
+}
 
 /// Resizable Split-Pane Workbench (v1.3):
 /// - Top Bar: editable meeting title, scenario badge, recording controls, elapsed timer, `⌥B` bookmark toggle,
@@ -21,8 +62,18 @@ public struct WorkbenchView: View {
         let outerCornerRadius: CGFloat = isStandardWindow ? 0 : (coordinator.isMaximized ? 6 : 14)
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
+                if coordinator.isClickThroughMode {
+                    clickThroughBanner
+                    Divider().overlay(Color.orange.opacity(0.45))
+                }
+
                 topControlBar
                 Divider().overlay(Color.white.opacity(0.09))
+
+                if shouldShowTalkRatioOrCalendarStrip {
+                    talkRatioAndCalendarStrip
+                    Divider().overlay(Color.white.opacity(0.08))
+                }
 
                 if coordinator.shouldShowReadinessGuide {
                     readinessGuideStrip
@@ -69,12 +120,18 @@ public struct WorkbenchView: View {
             }
         }
         .animation(.easeInOut(duration: 0.16), value: coordinator.toastMessage)
+        .animation(.easeInOut(duration: 0.15), value: coordinator.isClickThroughMode)
+        .onChange(of: coordinator.isClickThroughMode) { _, active in
+            if active {
+                StealthHUDPopoverState.shared.isPresented = false
+            }
+        }
     }
 
     // MARK: - Top Control Bar
 
     private var topControlBar: some View {
-        HStack(spacing: 4.5) {
+        HStack(spacing: 4) {
             Circle()
                 .fill(
                     coordinator.isRecording
@@ -122,7 +179,7 @@ public struct WorkbenchView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(minWidth: 48, maxWidth: 130)
+                .frame(minWidth: 44, maxWidth: 120)
                 .onSubmit {
                     Task { await coordinator.commitSessionTitle() }
                 }
@@ -401,6 +458,12 @@ public struct WorkbenchView: View {
             .fixedSize()
             .help("本场关闭 AI 外发：暂停右侧栏与远端问答，仅保留录字与本地 Agent 交接")
 
+            // Stealth Opacity & Click-Through Teleprompter Popover (v1.7)
+            stealthHUDButton
+
+            // Second-Screen LAN Teleprompter QR Popover (v1.7)
+            secondScreenButton
+
             // Collapse / Expand Right Sidebar toggle
             Button {
                 coordinator.toggleRightSidebarVisible()
@@ -502,7 +565,7 @@ public struct WorkbenchView: View {
             .buttonStyle(.plain)
             .help("收起到顶部刘海胶囊 (⌥Space)")
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .padding(.vertical, 8)
         .background {
             Color.clear
@@ -535,6 +598,360 @@ public struct WorkbenchView: View {
         case .p0Only: return .orange
         case .activeAdvisor: return .mint
         }
+    }
+
+    // MARK: - v1.7 Stealth Opacity, Click-Through, Second-Screen QR, Talk Ratio & Calendar Prefill
+
+    private var clickThroughBanner: some View {
+        HStack(spacing: 6) {
+            Text("👁 鼠标穿透提词模式已开启（点击直接穿透至下方应用 · 按 ⌥M 或从菜单栏恢复操作）")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Color.orange.opacity(0.32))
+    }
+
+    private var stealthPopoverIsPresentedBinding: Binding<Bool> {
+        Binding(
+            get: { StealthHUDPopoverState.shared.isPresented },
+            set: { StealthHUDPopoverState.shared.isPresented = $0 }
+        )
+    }
+
+    private var stealthHUDButton: some View {
+        let _ = StealthHUDPopoverState.shared.isPresented
+        let isStealthActive = coordinator.workbenchOpacity < 0.99 || coordinator.isClickThroughMode
+        let opacityPercent = Int((coordinator.workbenchOpacity * 100).rounded())
+        let iconName: String = {
+            if coordinator.isClickThroughMode {
+                return "eye.slash.fill"
+            }
+            if coordinator.workbenchOpacity < 0.99 {
+                return "circle.lefthalf.filled"
+            }
+            return "eye"
+        }()
+
+        return Button {
+            StealthHUDPopoverState.shared.isPresented.toggle()
+        } label: {
+            Image(systemName: iconName)
+                .font(.system(size: 11, weight: isStealthActive ? .semibold : .regular))
+                .foregroundStyle(isStealthActive ? Color.orange : Color.white.opacity(0.75))
+                .frame(width: 24, height: 22)
+                .background(
+                    isStealthActive ? Color.orange.opacity(0.20) : Color.white.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(isStealthActive ? Color.orange.opacity(0.65) : Color.clear, lineWidth: 0.7)
+                )
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: stealthPopoverIsPresentedBinding, arrowEdge: .bottom) {
+            stealthHUDPopoverContent
+        }
+        .help("隐身提词：当前不透明度 \(String(opacityPercent))% · 鼠标穿透 (⌥M)")
+    }
+
+    private var stealthHUDPopoverContent: some View {
+        let opacityPercent = Int((coordinator.workbenchOpacity * 100).rounded())
+        let opacityBinding = Binding<Double>(
+            get: { coordinator.workbenchOpacity },
+            set: { coordinator.setWorkbenchOpacity($0) }
+        )
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("隐身提词控制", systemImage: "eye")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text("\(String(opacityPercent))%")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(coordinator.workbenchOpacity < 0.99 ? .orange : .secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Slider(value: opacityBinding, in: AppConfig.workbenchOpacityRange)
+
+                HStack(spacing: 6) {
+                    ForEach([0.60, 0.80, 1.0], id: \.self) { preset in
+                        let presetPercent = Int((preset * 100).rounded())
+                        let isSelected = abs(coordinator.workbenchOpacity - preset) < 0.02
+                        Button("\(String(presetPercent))%") {
+                            coordinator.setWorkbenchOpacity(preset)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .tint(isSelected ? .orange : .secondary)
+                    }
+                    Spacer()
+                    Text("45%–100%")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 5) {
+                Button {
+                    StealthHUDPopoverState.shared.isPresented = false
+                    coordinator.toggleClickThroughMode()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: coordinator.isClickThroughMode ? "cursorarrow.click" : "cursorarrow.motionlines")
+                        Text(coordinator.isClickThroughMode ? "退出鼠标穿透提词 (⌥M)" : "开启鼠标穿透提词 (⌥M)")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(coordinator.isClickThroughMode ? .orange : .accentColor)
+                .controlSize(.small)
+                .disabled(!coordinator.isWindowPinnedOnTop)
+
+                if !coordinator.isWindowPinnedOnTop {
+                    Text("仅置顶浮窗模式可用（点击右上角「📌 浮窗」或按 ⌘⇧P 切回浮窗）")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("开启后点击将直接穿透至下方应用；随时按 ⌥M 或从菜单栏恢复操作。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 268)
+    }
+
+    private var secondScreenButton: some View {
+        Button {
+            coordinator.showSecondScreenPopover.toggle()
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "iphone.radiowaves.left.and.right")
+                    .font(.system(size: 11))
+                    .foregroundStyle(coordinator.isSecondScreenRunning ? .green : .white.opacity(0.75))
+                    .frame(width: 24, height: 22)
+                    .background(
+                        coordinator.isSecondScreenRunning ? Color.green.opacity(0.16) : Color.white.opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(
+                                coordinator.isSecondScreenRunning ? Color.green.opacity(0.55) : Color.clear,
+                                lineWidth: 0.7
+                            )
+                    )
+
+                if coordinator.isSecondScreenRunning {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 6, height: 6)
+                        .overlay(Circle().stroke(Color.black.opacity(0.7), lineWidth: 0.8))
+                        .offset(x: 1.5, y: -1.5)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $coordinator.showSecondScreenPopover, arrowEdge: .bottom) {
+            secondScreenPopoverContent
+        }
+        .help(coordinator.isSecondScreenRunning ? "手机第二屏运行中（点击扫码或复制一次性配对链接）" : "手机第二屏提词（局域网一次性令牌，默认关闭）")
+    }
+
+    private var secondScreenPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(coordinator.isSecondScreenRunning ? Color.green : Color.gray)
+                    .frame(width: 7, height: 7)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("手机第二屏提词")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(coordinator.isSecondScreenRunning ? "同局域网已开启" : "未开启（0 MB 常驻）")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 6)
+                Button(coordinator.isSecondScreenRunning ? "关闭第二屏" : "开启手机第二屏") {
+                    coordinator.toggleSecondScreenServer()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(coordinator.isSecondScreenRunning ? .red : .accentColor)
+            }
+
+            if coordinator.isSecondScreenRunning && !coordinator.secondScreenPairingURL.isEmpty {
+                if let qrImage = QRCodeImageHelper.makeNSImage(from: coordinator.secondScreenPairingURL) {
+                    HStack {
+                        Spacer()
+                        Image(nsImage: qrImage)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 168, height: 168)
+                            .padding(12)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .shadow(color: Color.black.opacity(0.16), radius: 4, y: 1)
+                        Spacer()
+                    }
+                }
+
+                Text(coordinator.secondScreenPairingURL)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                HStack(spacing: 8) {
+                    Button("复制链接") {
+                        coordinator.copySecondScreenPairingURL()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+
+                    Button("刷新一次性 Token") {
+                        coordinator.regenerateSecondScreenToken()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+
+                    Spacer()
+                }
+            } else {
+                Text("开启后将在本机局域网临时生成二维码，手机/iPad 扫码即可同步查看实时提词卡片与字幕。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            Text("仅限可信局域网明文 HTTP 传输（无 HTTPS 加密），使用一次性随机令牌，关闭会话或退出 App 即销毁（0 MB 常驻）。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(width: 296)
+    }
+
+    private var visibleCalendarMeetingForStrip: UpcomingCalendarMeeting? {
+        guard !coordinator.isRecording else { return nil }
+        guard let meeting = coordinator.activeUpcomingCalendarMeeting,
+              meeting.endDate > Date() else {
+            return nil
+        }
+        return meeting
+    }
+
+    private var shouldShowTalkRatioOrCalendarStrip: Bool {
+        coordinator.talkRatioSnapshot.hasSpeech || visibleCalendarMeetingForStrip != nil
+    }
+
+    private var talkRatioAndCalendarStrip: some View {
+        let snapshot = coordinator.talkRatioSnapshot
+        let meFraction = CGFloat(min(100, max(0, snapshot.mePercent))) / 100.0
+
+        return HStack(spacing: 8) {
+            if snapshot.hasSpeech {
+                HStack(spacing: 6) {
+                    GeometryReader { geo in
+                        let meWidth = max(0, geo.size.width * meFraction)
+                        HStack(spacing: 0) {
+                            Rectangle()
+                                .fill(snapshot.shouldNudgeMonologue ? Color.orange : Color.green.opacity(0.85))
+                                .frame(width: meWidth)
+                            Rectangle()
+                                .fill(Color.blue.opacity(0.82))
+                        }
+                    }
+                    .frame(width: 68, height: 5.5)
+                    .clipShape(Capsule())
+                    .background(Color.white.opacity(0.1), in: Capsule())
+
+                    Text("我 \(String(snapshot.mePercent))% · 对方 \(String(snapshot.remotePercent))%")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(snapshot.shouldNudgeMonologue ? .orange : .white.opacity(0.82))
+                        .fixedSize()
+
+                    if snapshot.shouldNudgeMonologue {
+                        HStack(spacing: 3) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 8.5))
+                            Text("独白已超 90s，可抛反问交互")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.18), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.orange.opacity(0.5), lineWidth: 0.7)
+                        )
+                        .fixedSize()
+                    }
+                }
+                .help(
+                    "实时发言占比：我方 \(String(Int(snapshot.meSeconds.rounded())))s · 对方 \(String(Int(snapshot.remoteSeconds.rounded())))s · 连续独白 \(String(Int(snapshot.consecutiveMeMonologueSec.rounded())))s"
+                )
+            }
+
+            Spacer(minLength: 6)
+
+            if let meeting = visibleCalendarMeetingForStrip {
+                HStack(spacing: 6) {
+                    Text("📅 即将开始：\(meeting.title)")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.cyan.opacity(0.92))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Button("采用标题") {
+                        coordinator.applyCalendarPrefillTitle()
+                    }
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.cyan.opacity(0.28), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.cyan.opacity(0.6), lineWidth: 0.7)
+                    )
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("一键将日程标题「\(meeting.title)」填入当前会议标题")
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4.5)
+        .background(
+            snapshot.shouldNudgeMonologue
+                ? Color.orange.opacity(0.08)
+                : Color.white.opacity(0.025)
+        )
     }
 
     // MARK: - First-Run Setup Readiness Guide Strip
@@ -1030,6 +1447,17 @@ public struct WorkbenchView: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.orange)
                     }
+                    Spacer()
+                    if coordinator.knowledgeIndexedChunkCount > 0 {
+                        Text("RAG \(String(coordinator.knowledgeIndexedChunkCount))段")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.cyan)
+                    }
+                    Button("重建索引") {
+                        coordinator.rebuildSessionKnowledgeIndex()
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
                 }
             }
 

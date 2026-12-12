@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_CONFIG="release"
-APP_VERSION="${APP_VERSION:-1.6.0}"
+APP_VERSION="${APP_VERSION:-1.7.0}"
 APP_BUILD="${APP_BUILD:-1}"
 CERT_NAME="${SIGN_IDENTITY:-MeetingCopilot Dev}"
 

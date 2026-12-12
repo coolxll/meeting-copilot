@@ -227,6 +227,19 @@ public actor SessionStore {
         try atomicWrite(data: data, to: configFileURL)
     }
 
+    /// Atomically reloads the latest on-disk `config.json` (or default `AppConfig()`),
+    /// applies a field-level mutation inside the `SessionStore` actor, saves atomically,
+    /// and returns the updated configuration so concurrent field saves never clobber each other.
+    @discardableResult
+    public func updateConfig(
+        _ mutate: @Sendable (inout AppConfig) -> Void
+    ) async throws -> AppConfig {
+        var cfg = (try? loadConfig()) ?? AppConfig()
+        mutate(&cfg)
+        try saveConfig(cfg)
+        return cfg
+    }
+
     // MARK: - Session Lifecycle
 
     public func createSession(
@@ -351,6 +364,105 @@ public actor SessionStore {
         return metadata
     }
 
+    /// Atomically persists per-session Steering Anchors in `meta.json` and updates active cache.
+    @discardableResult
+    public func updateSteeringAnchors(
+        sessionId: String,
+        anchors: [SteeringAnchor]
+    ) async throws -> SessionMetadata {
+        try mutateSessionMetadata(sessionId: sessionId) { meta in
+            meta.steeringAnchors = anchors
+        }
+    }
+
+    /// Renames every segment in `sessionId` matching `fromLabel` (via `effectiveSpeakerDisplayName`
+    /// or `speakerLabel`) to `toName`, updates `meta.speakerAliases`, rewrites `transcript.jsonl`,
+    /// refreshes the active in-memory cache, and immediately flushes `transcript.md`.
+    public func renameSpeaker(
+        sessionId: String,
+        fromLabel: String,
+        toName: String
+    ) async throws -> (metadata: SessionMetadata, updatedSegments: [TranscriptSegment]) {
+        let trimmedFrom = fromLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTo = toName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedFrom.isEmpty, !trimmedTo.isEmpty else {
+            throw SessionStoreError.ioFailure("说话人原始标签与目标名称均不能为空")
+        }
+        guard Self.isValidSessionId(sessionId) else {
+            throw SessionStoreError.sessionNotFound(sessionId)
+        }
+        let dir = sessionDirectory(for: sessionId)
+        guard fm.fileExists(atPath: dir.path) else {
+            throw SessionStoreError.sessionNotFound(sessionId)
+        }
+
+        cancelMarkdownFlushTask(for: sessionId)
+
+        var loaded = try Self.loadSessionFromDisk(
+            sessionsDirectory: sessionsDirectory,
+            sessionId: sessionId,
+            fileManager: fm
+        )
+
+        for (existingKey, existingValue) in loaded.metadata.speakerAliases where existingValue == trimmedFrom {
+            loaded.metadata.speakerAliases[existingKey] = trimmedTo
+        }
+        loaded.metadata.speakerAliases[trimmedFrom] = trimmedTo
+
+        var updatedSegments: [TranscriptSegment] = []
+        updatedSegments.reserveCapacity(loaded.segments.count)
+        for var seg in loaded.segments {
+            let rawLabel = seg.speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if seg.effectiveSpeakerDisplayName == trimmedFrom || rawLabel == trimmedFrom {
+                seg.speakerLabel = trimmedTo
+            }
+            updatedSegments.append(seg)
+        }
+
+        let sortedSegments = updatedSegments.sorted(by: Self.segmentComesBefore)
+        var dedupedByChunkId: [String: TranscriptSegment] = [:]
+        dedupedByChunkId.reserveCapacity(sortedSegments.count)
+        for seg in sortedSegments {
+            dedupedByChunkId[seg.chunkId] = seg
+        }
+
+        let encoder = MeetingCoding.makeEncoder(prettyPrinted: false)
+        var jsonlData = Data()
+        for seg in sortedSegments {
+            let line = try encoder.encode(seg)
+            jsonlData.append(line)
+            jsonlData.append(0x0A)
+        }
+
+        try atomicWrite(data: jsonlData, to: dir.appendingPathComponent("transcript.jsonl"))
+        try writeMetadata(loaded.metadata, in: dir)
+        try renderAndWriteTranscriptMarkdown(
+            metadata: loaded.metadata,
+            segments: sortedSegments,
+            bookmarks: loaded.bookmarks,
+            in: dir
+        )
+
+        var bookmarksById: [String: Bookmark] = [:]
+        bookmarksById.reserveCapacity(loaded.bookmarks.count)
+        for bm in loaded.bookmarks {
+            bookmarksById[bm.id] = bm
+        }
+
+        sessionCache[sessionId] = CachedSessionData(
+            metadata: loaded.metadata,
+            segmentsByChunkId: dedupedByChunkId,
+            segments: sortedSegments,
+            bookmarksById: bookmarksById,
+            bookmarks: loaded.bookmarks,
+            markdownDirty: false,
+            lastAccessAt: Date()
+        )
+        evictCacheIfNeeded(keeping: sessionId)
+
+        return (metadata: loaded.metadata, updatedSegments: sortedSegments)
+    }
+
     public func endSession(sessionId: String, endedAt: Date = Date()) throws -> SessionMetadata {
         guard Self.isValidSessionId(sessionId) else {
             throw SessionStoreError.sessionNotFound(sessionId)
@@ -417,7 +529,33 @@ public actor SessionStore {
 
     // MARK: - Append-Only Transcript & Bookmarks
 
-    public func appendSegment(_ segment: TranscriptSegment, sessionId: String) throws {
+    private static func applySpeakerAliasIfPresent(
+        to segment: TranscriptSegment,
+        aliases: [String: String]
+    ) -> TranscriptSegment {
+        guard !aliases.isEmpty else { return segment }
+        var updated = segment
+
+        let rawLabel = segment.speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidates: [String]
+        if let rawLabel, !rawLabel.isEmpty {
+            candidates = [rawLabel, segment.effectiveSpeakerDisplayName]
+        } else {
+            candidates = [segment.effectiveSpeakerDisplayName, segment.speaker.displayName]
+        }
+
+        for key in candidates {
+            if let alias = aliases[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !alias.isEmpty {
+                updated.speakerLabel = alias
+                return updated
+            }
+        }
+        return updated
+    }
+
+    @discardableResult
+    public func appendSegment(_ segment: TranscriptSegment, sessionId: String) throws -> TranscriptSegment {
         guard Self.isValidSessionId(sessionId) else {
             throw SessionStoreError.sessionNotFound(sessionId)
         }
@@ -427,21 +565,23 @@ public actor SessionStore {
         }
 
         try warmCacheIfNeeded(sessionId: sessionId)
+        let aliases = sessionCache[sessionId]?.metadata.speakerAliases ?? [:]
+        let resolvedSegment = Self.applySpeakerAliasIfPresent(to: segment, aliases: aliases)
 
         let jsonlURL = dir.appendingPathComponent("transcript.jsonl")
-        let lineData = try MeetingCoding.makeEncoder(prettyPrinted: false).encode(segment)
+        let lineData = try MeetingCoding.makeEncoder(prettyPrinted: false).encode(resolvedSegment)
         try appendJSONLine(lineData, to: jsonlURL)
 
-        var shouldRefreshMarkdown = segment.status == .done || segment.echoSuppressed
+        var shouldRefreshMarkdown = resolvedSegment.status == .done || resolvedSegment.echoSuppressed
         if var cached = sessionCache[sessionId] {
-            let previous = cached.segmentsByChunkId[segment.chunkId]
+            let previous = cached.segmentsByChunkId[resolvedSegment.chunkId]
             let wasVisible = previous?.isVisibleInTranscript ?? false
-            let isNowVisible = segment.isVisibleInTranscript
+            let isNowVisible = resolvedSegment.isVisibleInTranscript
             if wasVisible != isNowVisible {
                 shouldRefreshMarkdown = true
             }
-            Self.upsertSegment(segment, previous: previous, into: &cached.segments)
-            cached.segmentsByChunkId[segment.chunkId] = segment
+            Self.upsertSegment(resolvedSegment, previous: previous, into: &cached.segments)
+            cached.segmentsByChunkId[resolvedSegment.chunkId] = resolvedSegment
             if shouldRefreshMarkdown {
                 cached.markdownDirty = true
             }
@@ -453,6 +593,13 @@ public actor SessionStore {
         if shouldRefreshMarkdown {
             try scheduleOrFlushTranscriptMarkdown(sessionId: sessionId)
         }
+
+        return resolvedSegment
+    }
+
+    @discardableResult
+    public func updateSegment(_ segment: TranscriptSegment, sessionId: String) throws -> TranscriptSegment {
+        try appendSegment(segment, sessionId: sessionId)
     }
 
     public func appendBookmark(_ bookmark: Bookmark, sessionId: String) throws {

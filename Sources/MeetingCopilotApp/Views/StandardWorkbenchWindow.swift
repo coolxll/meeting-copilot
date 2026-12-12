@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import MeetingCopilotCore
 
 /// Dedicated native macOS Standard Window (`NSWindow`) for Normal Window Mode.
 /// Provides real Red (Close/Hide without terminating), Yellow (Minimize to Dock),
@@ -18,6 +19,7 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
     private var pendingAfterExitFullScreen: (@MainActor () -> Void)?
     private var hasMountedWorkbenchContent: Bool = false
     private var lastAppliedSharingType: NSWindow.SharingType = .readOnly
+    private var preferredOpacity: Double = 1.0
 
     public init() {
         let initialFrame = WorkbenchFrameStore.resolveRestoredExpandedFrame(
@@ -94,6 +96,7 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
             self.deminiaturize(nil)
         }
         self.sharingType = lastAppliedSharingType
+        self.alphaValue = CGFloat(preferredOpacity)
 
         if activateAndFocus {
             NSApp.activate(ignoringOtherApps: true)
@@ -120,6 +123,7 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
             self.deminiaturize(nil)
         }
         self.sharingType = lastAppliedSharingType
+        self.alphaValue = CGFloat(preferredOpacity)
         NSApp.activate(ignoringOtherApps: true)
         self.makeKeyAndOrderFront(nil)
     }
@@ -158,6 +162,12 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
         let target: NSWindow.SharingType = hide ? .none : .readOnly
         lastAppliedSharingType = target
         self.sharingType = target
+    }
+
+    public func applyOpacity(_ opacity: Double) {
+        let clamped = AppConfig.clampWorkbenchOpacity(opacity)
+        preferredOpacity = clamped
+        self.alphaValue = CGFloat(clamped)
     }
 
     public func reanchorForScreenChange() {

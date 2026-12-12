@@ -2049,6 +2049,7 @@ extension MeetingCoordinator {
             advisorStance: activeAdvisorStance,
             interventionLevel: activeInterventionLevel
         )
+        await sidebarEngine.setSteeringAnchors(unresolvedSteeringAnchorTexts)
         await sidebarEngine.setChannelNoticeHandler(onChannelNotice)
 
         await sidebarEngine.start(
@@ -2609,22 +2610,11 @@ extension MeetingCoordinator {
         let targetSessionId = currentSession?.sessionId
         let stance = activeAdvisorStance
         let scenario = activeScenario
-
-        let promptInput = TacticalPromptInput(
-            action: action,
-            stance: stance,
-            scenario: scenario,
-            recentSegments: recentSegs,
-            sessionTitle: currentSession?.title ?? "",
-            domainGlossary: config.domainGlossary,
-            preMeetingContext: config.preMeetingContext,
-            roughThought: roughThought,
-            recipe: recipe,
-            screenOCRText: consumedSnapshot?.ocrText,
-            detectedQuestion: effectiveQuestion?.questionText
-        )
-        let built = TacticalPromptBuilder.build(input: promptInput)
-        let cardTitle = "[\(stance.shortLabel)] \(built.title)"
+        let sessionTitleSnapshot = currentSession?.title ?? ""
+        let domainGlossarySnapshot = config.domainGlossary
+        let preMeetingContextSnapshot = (currentSession != nil)
+            ? (currentSession?.preMeetingContext ?? "")
+            : config.preMeetingContext
 
         let anchor: InsightCard.Anchor
         if let q = effectiveQuestion {
@@ -2659,18 +2649,6 @@ extension MeetingCoordinator {
         let fallbackCLI = activeLocalCLIBackend
         let textOnlyImageDroppedToast = "当前通道仅支持纯文本，已发送本地 OCR 文字（未附带截图原图）"
 
-        guard bridge != nil || preferredCLI != nil || openAI != nil || fallbackCLI != nil else {
-            if !isAutoTriggered {
-                writeToPasteboard("\(built.systemPrompt)\n\n\(built.userPrompt)")
-                if sendImage {
-                    showToast(textOnlyImageDroppedToast)
-                } else {
-                    showToast("未配置可用 AI 引擎（API / 本地 CLI / 伴侣插件），已复制参谋提示词到剪贴板")
-                }
-            }
-            return
-        }
-
         activeQAGeneration &+= 1
         let generation = activeQAGeneration
         isCopilotRequestInFlight = true
@@ -2690,6 +2668,74 @@ extension MeetingCoordinator {
                     self.activeOpenAIRequestId = nil
                     self.activeBridgeRequestId = nil
                 }
+            }
+
+            // Retrieve grounded per-session BM25 knowledge chunks (in-memory, zero persistence).
+            var ragQueryParts: [String] = []
+            if let thought = roughThought?.trimmingCharacters(in: .whitespacesAndNewlines), !thought.isEmpty {
+                ragQueryParts.append(thought)
+            }
+            if let qText = effectiveQuestion?.questionText.trimmingCharacters(in: .whitespacesAndNewlines), !qText.isEmpty {
+                ragQueryParts.append(qText)
+            }
+            if let recipeTitle = recipe?.title.trimmingCharacters(in: .whitespacesAndNewlines), !recipeTitle.isEmpty {
+                ragQueryParts.append(recipeTitle)
+            }
+            let recentQueryTexts = recentSegs.suffix(3)
+                .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            ragQueryParts.append(contentsOf: recentQueryTexts)
+            let ragQuery = ragQueryParts.joined(separator: "\n")
+
+            let ragHits: [KnowledgeChunkHit]
+            if !ragQuery.isEmpty,
+               self.knowledgeIndexSessionId == targetSessionId,
+               self.knowledgeIndexedChunkCount > 0 {
+                ragHits = await self.knowledgeIndex.retrieve(
+                    query: ragQuery,
+                    topK: 3,
+                    maxTotalChars: 1_800
+                )
+            } else {
+                ragHits = []
+            }
+            guard !Task.isCancelled,
+                  self.activeQAGeneration == generation,
+                  !self.aiEgressDisabled,
+                  self.currentSession?.sessionId == targetSessionId else { return }
+
+            let formattedKnowledge = SessionKnowledgeIndex.formatGroundedContext(ragHits)
+            let groundedKnowledge: String? = formattedKnowledge.isEmpty ? nil : formattedKnowledge
+            let unresolvedAnchors = self.unresolvedSteeringAnchorTexts
+
+            let promptInput = TacticalPromptInput(
+                action: action,
+                stance: stance,
+                scenario: scenario,
+                recentSegments: recentSegs,
+                sessionTitle: sessionTitleSnapshot,
+                domainGlossary: domainGlossarySnapshot,
+                preMeetingContext: preMeetingContextSnapshot,
+                roughThought: roughThought,
+                recipe: recipe,
+                screenOCRText: consumedSnapshot?.ocrText,
+                detectedQuestion: effectiveQuestion?.questionText,
+                groundedKnowledge: groundedKnowledge,
+                steeringAnchors: unresolvedAnchors
+            )
+            let built = TacticalPromptBuilder.build(input: promptInput)
+            let cardTitle = "[\(stance.shortLabel)] \(built.title)"
+
+            guard bridge != nil || preferredCLI != nil || openAI != nil || fallbackCLI != nil else {
+                if !isAutoTriggered {
+                    self.writeToPasteboard("\(built.systemPrompt)\n\n\(built.userPrompt)")
+                    if sendImage {
+                        self.showToast(textOnlyImageDroppedToast)
+                    } else {
+                        self.showToast("未配置可用 AI 引擎（API / 本地 CLI / 伴侣插件），已复制参谋提示词到剪贴板")
+                    }
+                }
+                return
             }
 
             // 1. Chrome Companion Bridge Web providers (supports optional PNG screenshot attachment)
@@ -2839,6 +2885,176 @@ extension MeetingCoordinator {
             }
         }
         activeLiveQATask = task
+    }
+
+    // MARK: - v1.7 Steering Anchors & Session Knowledge BM25 Index
+
+    var unresolvedSteeringAnchorTexts: [String] {
+        steeringAnchors.filter { !$0.resolved }.map(\.text)
+    }
+
+    func syncSteeringAnchorsToSidebarEngine() {
+        let texts = unresolvedSteeringAnchorTexts
+        Task {
+            await sidebarEngine.setSteeringAnchors(texts)
+        }
+    }
+
+    @discardableResult
+    public func addSteeringAnchor(_ text: String) -> Bool {
+        let trimmed = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))
+        guard !trimmed.isEmpty else { return false }
+
+        let anchor = SteeringAnchor(
+            id: UUID().uuidString,
+            text: trimmed,
+            createdAt: Date(),
+            resolved: false
+        )
+        steeringAnchors.insert(anchor, at: 0)
+        if var meta = currentSession {
+            hasStandbyAnchorsPending = false
+            meta.steeringAnchors = steeringAnchors
+            currentSession = meta
+            let sessionId = meta.sessionId
+            let snapshot = steeringAnchors
+            Task {
+                _ = try? await store.updateSteeringAnchors(sessionId: sessionId, anchors: snapshot)
+            }
+            syncSteeringAnchorsToSidebarEngine()
+            showToast("📌 已钉为本场关注锚点")
+        } else {
+            hasStandbyAnchorsPending = true
+            syncSteeringAnchorsToSidebarEngine()
+            showToast("📌 已暂存关注锚点，开录后将自动带入本场")
+        }
+        return true
+    }
+
+    public func toggleSteeringAnchorResolved(_ anchorId: String) {
+        guard let idx = steeringAnchors.firstIndex(where: { $0.id == anchorId }) else { return }
+        steeringAnchors[idx].resolved.toggle()
+        if var meta = currentSession {
+            meta.steeringAnchors = steeringAnchors
+            currentSession = meta
+            let sessionId = meta.sessionId
+            let snapshot = steeringAnchors
+            Task {
+                _ = try? await store.updateSteeringAnchors(sessionId: sessionId, anchors: snapshot)
+            }
+        }
+        syncSteeringAnchorsToSidebarEngine()
+    }
+
+    public func removeSteeringAnchor(_ anchorId: String) {
+        let beforeCount = steeringAnchors.count
+        steeringAnchors.removeAll { $0.id == anchorId }
+        guard steeringAnchors.count != beforeCount else { return }
+        if var meta = currentSession {
+            meta.steeringAnchors = steeringAnchors
+            currentSession = meta
+            let sessionId = meta.sessionId
+            let snapshot = steeringAnchors
+            Task {
+                _ = try? await store.updateSteeringAnchors(sessionId: sessionId, anchors: snapshot)
+            }
+        } else if steeringAnchors.isEmpty {
+            hasStandbyAnchorsPending = false
+        }
+        syncSteeringAnchorsToSidebarEngine()
+    }
+
+    func syncSessionAnchorsAndKnowledge(
+        for meta: SessionMetadata?,
+        clearForIsolatedReplay: Bool = false
+    ) async {
+        hasStandbyAnchorsPending = false
+        steeringAnchors = clearForIsolatedReplay ? [] : (meta?.steeringAnchors ?? [])
+        await sidebarEngine.setSteeringAnchors(unresolvedSteeringAnchorTexts)
+
+        knowledgeIndexGeneration &+= 1
+        let generation = knowledgeIndexGeneration
+        knowledgeRebuildTask?.cancel()
+        knowledgeRebuildTask = nil
+        knowledgeIndexSessionId = nil
+        knowledgeIndexedChunkCount = 0
+        knowledgeIndexedFileCount = 0
+
+        let targetSessionId = meta?.sessionId
+        let files: [String]
+        let dirs: [String]
+        if clearForIsolatedReplay {
+            files = []
+            dirs = []
+        } else if let meta {
+            files = meta.contextFiles
+            dirs = meta.boundDirs
+        } else {
+            files = config.attachedContextFiles
+            dirs = config.boundDirs
+        }
+
+        if clearForIsolatedReplay || (files.isEmpty && dirs.isEmpty) {
+            await knowledgeIndex.clear()
+            if knowledgeIndexGeneration == generation {
+                knowledgeIndexSessionId = targetSessionId
+                knowledgeIndexedChunkCount = 0
+                knowledgeIndexedFileCount = 0
+            }
+            return
+        }
+
+        let index = knowledgeIndex
+        knowledgeRebuildTask = Task { [weak self] in
+            let chunkCount = await index.rebuild(contextFiles: files, boundDirs: dirs)
+            let fileCount = await index.indexedFileCount
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.knowledgeIndexGeneration == generation else { return }
+                self.knowledgeIndexSessionId = targetSessionId
+                self.knowledgeIndexedChunkCount = chunkCount
+                self.knowledgeIndexedFileCount = fileCount
+            }
+        }
+    }
+
+    public func rebuildSessionKnowledgeIndex() {
+        knowledgeIndexGeneration &+= 1
+        let generation = knowledgeIndexGeneration
+        knowledgeRebuildTask?.cancel()
+        knowledgeRebuildTask = nil
+        knowledgeIndexSessionId = nil
+        knowledgeIndexedChunkCount = 0
+        knowledgeIndexedFileCount = 0
+
+        let targetSessionId = currentSession?.sessionId
+        let files = currentSession?.contextFiles ?? config.attachedContextFiles
+        let dirs = currentSession?.boundDirs ?? config.boundDirs
+        let index = knowledgeIndex
+
+        knowledgeRebuildTask = Task { [weak self] in
+            if files.isEmpty && dirs.isEmpty {
+                await index.clear()
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, self.knowledgeIndexGeneration == generation else { return }
+                    self.knowledgeIndexSessionId = targetSessionId
+                    self.knowledgeIndexedChunkCount = 0
+                    self.knowledgeIndexedFileCount = 0
+                }
+                return
+            }
+
+            let chunkCount = await index.rebuild(contextFiles: files, boundDirs: dirs)
+            let fileCount = await index.indexedFileCount
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.knowledgeIndexGeneration == generation else { return }
+                self.knowledgeIndexSessionId = targetSessionId
+                self.knowledgeIndexedChunkCount = chunkCount
+                self.knowledgeIndexedFileCount = fileCount
+            }
+        }
     }
 
     private func performWebBridgeTacticalInCurrentTask(

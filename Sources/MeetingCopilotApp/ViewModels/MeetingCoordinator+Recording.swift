@@ -61,6 +61,9 @@ extension MeetingCoordinator {
             return
         }
         let wasPaused = (recordingState == .paused)
+        let standbyAnchorsToCarry: [SteeringAnchor] = (currentSession == nil && hasStandbyAnchorsPending && !steeringAnchors.isEmpty)
+            ? steeringAnchors
+            : []
         pendingStopAfterTransition = false
         recordingState = .starting
         if isStandardWindowHidden {
@@ -68,6 +71,7 @@ extension MeetingCoordinator {
             onLayoutStateChanged?()
         }
 
+        await stopSecondScreenServerForSessionBoundary()
         await stopMicrophoneTest()
         if isReplaySimulating {
             await stopReplaySimulationInternal(showToastMessage: false)
@@ -88,14 +92,19 @@ extension MeetingCoordinator {
         let effectiveScenario = scenarioOverride ?? config.defaultScenario
 
         let resolvedTitle: String
+        let trimmedDraft = sessionTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPendingCalendar = pendingCalendarTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let titleOverride, !titleOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             resolvedTitle = titleOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else if !sessionTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    && sessionTitleDraft != currentSession?.title {
-            resolvedTitle = sessionTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if !trimmedDraft.isEmpty
+                    && (trimmedDraft != currentSession?.title || trimmedDraft == trimmedPendingCalendar) {
+            resolvedTitle = trimmedDraft
+        } else if let trimmedPendingCalendar, !trimmedPendingCalendar.isEmpty {
+            resolvedTitle = trimmedPendingCalendar
         } else {
             resolvedTitle = "\(effectiveScenario.displayName) \(MeetingCoding.formatDateOnly(Date()))"
         }
+        pendingCalendarTitle = nil
 
         await configureTranscriptionQueue(retryLockedKeychain: true)
         cancelInFlightSessionTasks()
@@ -106,7 +115,7 @@ extension MeetingCoordinator {
 
         var createdMeta: SessionMetadata?
         do {
-            let meta = try await store.createSession(
+            var meta = try await store.createSession(
                 title: resolvedTitle,
                 scenario: effectiveScenario,
                 audioMode: effectiveMode,
@@ -119,8 +128,20 @@ extension MeetingCoordinator {
                 sidebarPaused: defaultPaused,
                 aiEgressDisabled: false
             )
+            if !standbyAnchorsToCarry.isEmpty {
+                if let persistedWithAnchors = try? await store.updateSteeringAnchors(
+                    sessionId: meta.sessionId,
+                    anchors: standbyAnchorsToCarry
+                ) {
+                    meta = persistedWithAnchors
+                } else {
+                    meta.steeringAnchors = standbyAnchorsToCarry
+                }
+            }
+            hasStandbyAnchorsPending = false
             createdMeta = meta
             currentSession = meta
+            showSpeakerRenamePopover = false
             sessionTitleDraft = meta.title
             replaceTranscriptState(segments: [], bookmarks: [])
             insightCards = []
@@ -157,6 +178,7 @@ extension MeetingCoordinator {
             warningBanner = nil
             silenceNudgeActive = false
             reloadContextPack()
+            await syncSessionAnchorsAndKnowledge(for: meta)
 
             let captureNotice = try await startAudioCapture(for: meta, startingSequence: 1, initialOffsetSec: 0.0)
             if pendingStopAfterTransition {
@@ -288,6 +310,7 @@ extension MeetingCoordinator {
     }
 
     func stopSessionInternal(triggerRetentionScan: Bool, finalizeToIdle: Bool = true) async {
+        await stopSecondScreenServerForSessionBoundary()
         guard let meta = currentSession else {
             if finalizeToIdle {
                 recordingState = .idle

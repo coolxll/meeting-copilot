@@ -218,7 +218,7 @@ public struct IncomingQuestionDetector: Sendable {
             after.hasPrefix(suffix)
         }
 
-        // At sentence start (e.g. "Lynn，来同步一下" / "Hi Lynn ...") or directly followed by address marker + request context.
+        // At sentence start (e.g. "Alex，来同步一下" / "Hi Alex ...") or directly followed by address marker + request context.
         if addressedAtStart && !after.isEmpty {
             return true
         }
