@@ -85,7 +85,7 @@ public struct WorkbenchView: View {
 
                 splitPaneBody
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .background {
                 if isStandardWindow {
                     Color(nsColor: NSColor(calibratedWhite: 0.08, alpha: 1.0))
@@ -119,6 +119,7 @@ public struct WorkbenchView: View {
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         .animation(.easeInOut(duration: 0.16), value: coordinator.toastMessage)
         .animation(.easeInOut(duration: 0.15), value: coordinator.isClickThroughMode)
         .onChange(of: coordinator.isClickThroughMode) { _, active in
@@ -131,14 +132,39 @@ public struct WorkbenchView: View {
     // MARK: - Top Control Bar
 
     private var topControlBar: some View {
-        HStack(spacing: 4) {
+        GeometryReader { proxy in
+            Group {
+                if proxy.size.width >= 760 {
+                    topControlBarRow
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        topControlBarRow
+                            .frame(minWidth: proxy.size.width, minHeight: proxy.size.height)
+                    }
+                }
+            }
+        }
+        .frame(height: 38)
+        .frame(minWidth: 0, maxWidth: .infinity)
+        .background {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    coordinator.toggleMaximized()
+                }
+        }
+    }
+
+    private var topControlBarRow: some View {
+        HStack(spacing: 3) {
             Circle()
                 .fill(
                     coordinator.isRecording
                         ? Color.red
                         : (coordinator.isPaused ? Color.orange : (coordinator.isReplaySimulating ? Color.purple : Color.gray))
                 )
-                .frame(width: 8, height: 8)
+                .frame(width: 7, height: 7)
                 .shadow(
                     color: (coordinator.isRecording ? Color.red : (coordinator.isReplaySimulating ? Color.purple : Color.clear)).opacity(0.7),
                     radius: 3
@@ -148,7 +174,7 @@ public struct WorkbenchView: View {
             Button {
                 coordinator.toggleHistoryDrawer()
             } label: {
-                HStack(spacing: 3) {
+                HStack(spacing: 2.5) {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.system(size: 10))
                     Text("历史")
@@ -164,7 +190,7 @@ public struct WorkbenchView: View {
                     }
                 }
                 .foregroundStyle(coordinator.showHistoryDrawer ? .cyan : .white.opacity(0.84))
-                .padding(.horizontal, 5.5)
+                .padding(.horizontal, 5)
                 .padding(.vertical, 3)
                 .background(
                     coordinator.showHistoryDrawer ? Color.cyan.opacity(0.2) : Color.white.opacity(0.08),
@@ -179,7 +205,8 @@ public struct WorkbenchView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(minWidth: 44, maxWidth: 120)
+                .frame(minWidth: 48, idealWidth: 110, maxWidth: 160)
+                .layoutPriority(0)
                 .onSubmit {
                     Task { await coordinator.commitSessionTitle() }
                 }
@@ -187,7 +214,7 @@ public struct WorkbenchView: View {
 
             ElapsedTimerBadgeView(
                 clock: coordinator.clockState,
-                font: .system(size: 10.5, weight: .medium, design: .monospaced),
+                font: .system(size: 10, weight: .medium, design: .monospaced),
                 color: .white.opacity(0.72)
             )
             .fixedSize()
@@ -209,116 +236,40 @@ public struct WorkbenchView: View {
                     .font(.system(size: 10, weight: .medium))
                     .lineLimit(1)
                     .foregroundStyle(.white.opacity(0.88))
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 5.5)
                     .padding(.vertical, 3)
                     .background(Color.white.opacity(0.1), in: Capsule())
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .help("切换会议场景预设（当前：\(coordinator.activeScenario.displayName)）")
 
-            // Live Advisor Stance switcher pill (v1.6)
+            // Consolidated Recording Mode (Dual / Mic-Only) + Microphone Selector Menu
             Menu {
-                ForEach(AdvisorStance.allCases) { stance in
-                    Button {
-                        coordinator.setLiveAdvisorStance(stance)
-                    } label: {
-                        Label(
-                            stance.displayName,
-                            systemImage: coordinator.activeAdvisorStance == stance ? "checkmark" : stance.iconSystemName
-                        )
+                Button {
+                    if coordinator.activeRecordingMode != .dual {
+                        Task { await coordinator.toggleRecordingMode() }
                     }
+                } label: {
+                    Label(
+                        "双轨（系统音 + 麦克风）",
+                        systemImage: coordinator.activeRecordingMode == .dual ? "checkmark" : "waveform"
+                    )
                 }
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: coordinator.activeAdvisorStance.iconSystemName)
-                        .font(.system(size: 9))
-                    Text("\(coordinator.activeAdvisorStance.shortLabel) ▾")
-                        .font(.system(size: 10, weight: .semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(.cyan)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(Color.cyan.opacity(0.14), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.cyan.opacity(0.4), lineWidth: 0.7)
-                )
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("会中随时切换 AI 参谋立场，实时生效（当前：\(coordinator.activeAdvisorStance.displayName)）")
 
-            // 3-Level Advisor Intervention Dial pill (v1.6)
-            Menu {
-                ForEach(AdvisorInterventionLevel.allCases) { level in
-                    Button {
-                        coordinator.setLiveInterventionLevel(level)
-                    } label: {
-                        Label(
-                            "\(level.displayName) — \(level.summary)",
-                            systemImage: coordinator.activeInterventionLevel == level ? "checkmark" : interventionIcon(level)
-                        )
+                Button {
+                    if coordinator.activeRecordingMode != .micOnly {
+                        Task { await coordinator.toggleRecordingMode() }
                     }
+                } label: {
+                    Label(
+                        "仅麦克风单轨",
+                        systemImage: coordinator.activeRecordingMode == .micOnly ? "checkmark" : "mic"
+                    )
                 }
-            } label: {
-                let level = coordinator.activeInterventionLevel
-                let tint = interventionTint(level)
-                HStack(spacing: 3) {
-                    Image(systemName: interventionIcon(level))
-                        .font(.system(size: 9))
-                    Text(interventionPillLabel(level))
-                        .font(.system(size: 10, weight: .semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(tint)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(tint.opacity(0.15), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(tint.opacity(0.42), lineWidth: 0.7)
-                )
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("控制参谋主动介入频率（当前：\(coordinator.activeInterventionLevel.displayName)）")
 
-            // Dual / Mic-Only toggle
-            Button {
-                Task { await coordinator.toggleRecordingMode() }
-            } label: {
-                Text(coordinator.activeRecordingMode.displayName)
-                    .font(.system(size: 10, weight: .medium))
-                    .lineLimit(1)
-                    .foregroundStyle(coordinator.activeRecordingMode == .dual ? .cyan : .green)
-                    .padding(.horizontal, 5.5)
-                    .padding(.vertical, 3)
-                    .background(Color.white.opacity(0.09), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help("切换双轨（系统音+麦克风）或纯麦克风单轨")
+                Divider()
 
-            // Dual-track live micro audio meters (Blue = Remote, Green = Me)
-            HStack(spacing: 3) {
-                MicroLevelBar(
-                    level: coordinator.remoteLevel,
-                    color: .blue,
-                    active: coordinator.activeRecordingMode == .dual,
-                    height: 16
-                )
-                MicroLevelBar(
-                    level: coordinator.meLevel,
-                    color: .green,
-                    active: true,
-                    height: 16
-                )
-            }
-            .help("蓝 = 对方（系统音），绿 = 我（麦克风）")
-
-            // 1-click Microphone selector Menu
-            Menu {
                 Button {
                     Task { await coordinator.selectMicrophone(uid: "") }
                 } label: {
@@ -329,7 +280,6 @@ public struct WorkbenchView: View {
                 }
 
                 if !coordinator.availableMicrophones.isEmpty {
-                    Divider()
                     ForEach(coordinator.availableMicrophones) { device in
                         Button {
                             Task { await coordinator.selectMicrophone(uid: device.uid) }
@@ -343,11 +293,13 @@ public struct WorkbenchView: View {
                 }
 
                 Divider()
+
                 Button {
                     coordinator.refreshAvailableMicrophones()
                 } label: {
                     Label("刷新设备列表", systemImage: "arrow.clockwise")
                 }
+
                 Button {
                     coordinator.selectedSettingsTab = .audioAndASR
                     onOpenSettings()
@@ -355,23 +307,35 @@ public struct WorkbenchView: View {
                     Label("打开设置测麦…", systemImage: "waveform")
                 }
             } label: {
-                HStack(spacing: 2.5) {
-                    Text("🎙")
-                        .font(.system(size: 10))
-                    Text(coordinator.activeMicrophoneDisplayName)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.84))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 48, alignment: .leading)
-                }
-                .padding(.horizontal, 5.5)
-                .padding(.vertical, 3)
-                .background(Color.white.opacity(0.08), in: Capsule())
+                Text("🎙 \(coordinator.activeRecordingMode.displayName)")
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
+                    .foregroundStyle(coordinator.activeRecordingMode == .dual ? .cyan : .green)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.09), in: Capsule())
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .help("一键切换麦克风输入设备：\(coordinator.activeMicrophoneDisplayName)")
+            .help("录音模式：\(coordinator.activeRecordingMode.displayName) · 麦克风：\(coordinator.activeMicrophoneDisplayName)（点击切换双轨/纯麦或选择麦克风）")
+
+            // Dual-track live micro audio meters (Blue = Remote, Green = Me)
+            HStack(spacing: 2.5) {
+                MicroLevelBar(
+                    level: coordinator.remoteLevel,
+                    color: .blue,
+                    active: coordinator.activeRecordingMode == .dual,
+                    height: 16
+                )
+                MicroLevelBar(
+                    level: coordinator.meLevel,
+                    color: .green,
+                    active: true,
+                    height: 16
+                )
+            }
+            .fixedSize()
+            .help("蓝 = 对方（系统音），绿 = 我（麦克风）")
 
             Spacer(minLength: 2)
 
@@ -386,7 +350,7 @@ public struct WorkbenchView: View {
             Button {
                 coordinator.toggleBookmarkBar()
             } label: {
-                HStack(spacing: 2.5) {
+                HStack(spacing: 2) {
                     Image(systemName: "bookmark.fill")
                         .font(.system(size: 10))
                     Text("⌥B")
@@ -394,7 +358,7 @@ public struct WorkbenchView: View {
                         .lineLimit(1)
                 }
                 .foregroundStyle(.yellow)
-                .padding(.horizontal, 5.5)
+                .padding(.horizontal, 5)
                 .padding(.vertical, 3.5)
                 .background(
                     coordinator.showBookmarkBar ? Color.yellow.opacity(0.28) : Color.yellow.opacity(0.13),
@@ -405,34 +369,11 @@ public struct WorkbenchView: View {
             .fixedSize()
             .help("添加人工微书签 (⌥B)")
 
-            // Sidebar Pause / Resume toggle
-            Button {
-                coordinator.toggleSidebarPaused()
-            } label: {
-                HStack(spacing: 2.5) {
-                    Image(systemName: coordinator.isSidebarEffectivelyRunning ? "sparkles" : "pause.circle")
-                        .font(.system(size: 10))
-                    Text(coordinator.isSidebarPaused ? "侧栏停" : "侧栏开")
-                        .font(.system(size: 10, weight: .semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(coordinator.isSidebarEffectivelyRunning ? .mint : .white.opacity(0.65))
-                .padding(.horizontal, 5.5)
-                .padding(.vertical, 3.5)
-                .background(
-                    coordinator.isSidebarEffectivelyRunning ? Color.mint.opacity(0.16) : Color.white.opacity(0.07),
-                    in: Capsule()
-                )
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help(coordinator.isSidebarPaused ? "右侧实时卡片已暂停（点击恢复）" : "点击暂停右侧实时 AI 卡片流")
-
             // 「本场关闭 AI 外发」Privacy Toggle (highlighted prominently in red/amber when active)
             Button {
                 coordinator.toggleAIEgressDisabled()
             } label: {
-                HStack(spacing: 2.5) {
+                HStack(spacing: 2) {
                     Image(systemName: coordinator.aiEgressDisabled ? "shield.slash.fill" : "shield")
                         .font(.system(size: 10))
                     Text(coordinator.aiEgressDisabled ? "已禁 AI 外发" : "关外发")
@@ -440,7 +381,7 @@ public struct WorkbenchView: View {
                         .lineLimit(1)
                 }
                 .foregroundStyle(coordinator.aiEgressDisabled ? .white : .white.opacity(0.7))
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 5.5)
                 .padding(.vertical, 3.5)
                 .background(
                     coordinator.aiEgressDisabled ? Color.red.opacity(0.78) : Color.white.opacity(0.07),
@@ -469,9 +410,9 @@ public struct WorkbenchView: View {
                 coordinator.toggleRightSidebarVisible()
             } label: {
                 Image(systemName: "sidebar.right")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(coordinator.isRightSidebarVisible ? .cyan : .white.opacity(0.55))
-                    .frame(width: 24, height: 22)
+                    .frame(width: 22, height: 22)
                     .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
             }
             .buttonStyle(.plain)
@@ -482,9 +423,9 @@ public struct WorkbenchView: View {
                 onOpenSettings()
             } label: {
                 Image(systemName: "gearshape.fill")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.78))
-                    .frame(width: 20, height: 22)
+                    .frame(width: 19, height: 22)
             }
             .buttonStyle(.plain)
             .help("偏好设置 (⌘,)")
@@ -493,11 +434,11 @@ public struct WorkbenchView: View {
             Button {
                 coordinator.toggleWindowPinnedOnTop()
             } label: {
-                Text(coordinator.isWindowPinnedOnTop ? "🪟 普通窗口" : "📌 浮窗")
+                Text(coordinator.isWindowPinnedOnTop ? "🪟 普通" : "📌 浮窗")
                     .font(.system(size: 10, weight: .semibold))
                     .lineLimit(1)
                     .foregroundStyle(coordinator.isWindowPinnedOnTop ? Color.mint : Color.orange)
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 5.5)
                     .padding(.vertical, 3.5)
                     .background(
                         coordinator.isWindowPinnedOnTop ? Color.mint.opacity(0.14) : Color.orange.opacity(0.18),
@@ -531,7 +472,7 @@ public struct WorkbenchView: View {
                     )
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(coordinator.isMaximized ? .cyan : .white.opacity(0.82))
-                    .frame(width: 22, height: 22)
+                    .frame(width: 21, height: 21)
                     .background(
                         coordinator.isMaximized ? Color.cyan.opacity(0.22) : Color.white.opacity(0.08),
                         in: Circle()
@@ -557,9 +498,9 @@ public struct WorkbenchView: View {
                 coordinator.collapseToPill()
             } label: {
                 Image(systemName: "chevron.up")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.82))
-                    .frame(width: 22, height: 22)
+                    .frame(width: 21, height: 21)
                     .background(Color.white.opacity(0.08), in: Circle())
             }
             .buttonStyle(.plain)
@@ -567,37 +508,6 @@ public struct WorkbenchView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
-        .background {
-            Color.clear
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    coordinator.toggleMaximized()
-                }
-        }
-    }
-
-    private func interventionPillLabel(_ level: AdvisorInterventionLevel) -> String {
-        switch level {
-        case .manualOnly: return "静默"
-        case .p0Only: return "仅P0"
-        case .activeAdvisor: return "积极参谋"
-        }
-    }
-
-    private func interventionIcon(_ level: AdvisorInterventionLevel) -> String {
-        switch level {
-        case .manualOnly: return "bell.slash.fill"
-        case .p0Only: return "exclamationmark.shield.fill"
-        case .activeAdvisor: return "sparkles"
-        }
-    }
-
-    private func interventionTint(_ level: AdvisorInterventionLevel) -> Color {
-        switch level {
-        case .manualOnly: return .white.opacity(0.68)
-        case .p0Only: return .orange
-        case .activeAdvisor: return .mint
-        }
     }
 
     // MARK: - v1.7 Stealth Opacity, Click-Through, Second-Screen QR, Talk Ratio & Calendar Prefill
@@ -613,6 +523,7 @@ public struct WorkbenchView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
+        .frame(minWidth: 0, maxWidth: .infinity)
         .background(Color.orange.opacity(0.32))
     }
 
@@ -643,7 +554,7 @@ public struct WorkbenchView: View {
             Image(systemName: iconName)
                 .font(.system(size: 11, weight: isStealthActive ? .semibold : .regular))
                 .foregroundStyle(isStealthActive ? Color.orange : Color.white.opacity(0.75))
-                .frame(width: 24, height: 22)
+                .frame(width: 22, height: 22)
                 .background(
                     isStealthActive ? Color.orange.opacity(0.20) : Color.white.opacity(0.08),
                     in: RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -743,7 +654,7 @@ public struct WorkbenchView: View {
                 Image(systemName: "iphone.radiowaves.left.and.right")
                     .font(.system(size: 11))
                     .foregroundStyle(coordinator.isSecondScreenRunning ? .green : .white.opacity(0.75))
-                    .frame(width: 24, height: 22)
+                    .frame(width: 22, height: 22)
                     .background(
                         coordinator.isSecondScreenRunning ? Color.green.opacity(0.16) : Color.white.opacity(0.08),
                         in: RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -947,6 +858,7 @@ public struct WorkbenchView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 4.5)
+        .frame(minWidth: 0, maxWidth: .infinity)
         .background(
             snapshot.shouldNudgeMonologue
                 ? Color.orange.opacity(0.08)
@@ -1018,6 +930,7 @@ public struct WorkbenchView: View {
                     }
                 }
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 6) {
                 Button {
@@ -1077,6 +990,7 @@ public struct WorkbenchView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
+        .frame(minWidth: 0, maxWidth: .infinity)
         .background(
             LinearGradient(
                 colors: [Color.orange.opacity(0.11), Color.indigo.opacity(0.13)],
@@ -1245,20 +1159,22 @@ public struct WorkbenchView: View {
             Button {
                 Task { await coordinator.startNewSession() }
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 3.5) {
                     Image(systemName: "record.circle.fill")
                         .font(.system(size: 12))
                         .foregroundStyle(.red)
                     Text("开录")
                         .font(.system(size: 10.5, weight: .semibold))
+                        .lineLimit(1)
                         .foregroundStyle(.white)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 7.5)
                 .padding(.vertical, 3.5)
                 .background(Color.red.opacity(0.24), in: Capsule())
                 .overlay(Capsule().strokeBorder(Color.red.opacity(0.55), lineWidth: 0.7))
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .help("开始新会议录制")
 
             Menu {
@@ -1286,14 +1202,15 @@ public struct WorkbenchView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 3) {
+                HStack(spacing: 2.5) {
                     Image(systemName: "play.fill")
                         .font(.system(size: 8.5))
                     Text("演练")
                         .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(.purple.opacity(0.95))
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 3.5)
                 .background(Color.purple.opacity(0.16), in: Capsule())
                 .overlay(Capsule().strokeBorder(Color.purple.opacity(0.45), lineWidth: 0.7))
@@ -1346,6 +1263,7 @@ public struct WorkbenchView: View {
                     }
                 }
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             Divider()
                 .frame(height: 14)
@@ -1377,6 +1295,7 @@ public struct WorkbenchView: View {
                 .background(Color.white.opacity(0.07), in: Capsule())
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .popover(isPresented: $coordinator.showContextFilesPopover, arrowEdge: .bottom) {
                 contextFilesPopoverContent
             }
@@ -1384,6 +1303,7 @@ public struct WorkbenchView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5.5)
+        .frame(minWidth: 0, maxWidth: .infinity)
         .background(Color.white.opacity(0.025))
     }
 
@@ -1572,10 +1492,11 @@ public struct WorkbenchView: View {
                         coordinator: coordinator,
                         onOpenSettings: onOpenSettings
                     )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         .coordinateSpace(name: "workbenchSplitSpace")
     }
 

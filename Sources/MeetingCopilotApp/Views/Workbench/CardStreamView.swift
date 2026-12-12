@@ -62,6 +62,7 @@ public struct CardStreamView: View {
             Divider().overlay(Color.white.opacity(0.1))
             footerStatusBar
         }
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.white.opacity(0.015))
         .animation(.easeInOut(duration: 0.16), value: coordinator.pendingIncomingQuestion?.id)
         .animation(.easeInOut(duration: 0.16), value: coordinator.pendingScreenSnapshot?.capturedAt)
@@ -98,6 +99,7 @@ public struct CardStreamView: View {
                 }
                 .padding(.vertical, 7)
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             Button {
                 coordinator.toggleSlowLaneEnabled()
@@ -131,6 +133,7 @@ public struct CardStreamView: View {
                   : "慢通道（注意/主动参谋）本场已关闭（点击一键开启，支持面试/线下场景临时启用）")
         }
         .padding(.horizontal, 10)
+        .frame(minWidth: 0, maxWidth: .infinity)
     }
 
     private func filterChip(label: String, kind: InsightCard.Kind?, tint: Color) -> some View {
@@ -175,84 +178,188 @@ public struct CardStreamView: View {
 
     private var compactControlsRow: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                // Bridge / Engine status pill
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(statusPillDotColor)
-                        .frame(width: 6, height: 6)
-                    Text(statusPillLabel)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(statusPillTextColor)
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2.5)
-                .background(Color.white.opacity(0.06), in: Capsule())
-                .help(statusPillHelpText)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    // Live Advisor Stance switcher pill (v1.6)
+                    Menu {
+                        ForEach(AdvisorStance.allCases) { stance in
+                            Button {
+                                coordinator.setLiveAdvisorStance(stance)
+                            } label: {
+                                Label(
+                                    stance.displayName,
+                                    systemImage: coordinator.activeAdvisorStance == stance ? "checkmark" : stance.iconSystemName
+                                )
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: coordinator.activeAdvisorStance.iconSystemName)
+                                .font(.system(size: 9))
+                            Text(coordinator.activeAdvisorStance.shortLabel)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.cyan)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(Color.cyan.opacity(0.14), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.cyan.opacity(0.4), lineWidth: 0.7)
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("会中随时切换 AI 参谋立场，实时生效（当前：\(coordinator.activeAdvisorStance.displayName)）")
 
-                // Quick Meeting Presets Menu (3m recap / action items / better solution / copy delta)
-                Menu {
-                    Button("找更优解") { Task { await coordinator.triggerPreset(.betterSolution) } }
-                    Button("找坑追问") { Task { await coordinator.triggerPreset(.findRisks) } }
-                    Button("3分钟速览") { Task { await coordinator.triggerPreset(.threeMinRecap) } }
-                    Button("提炼待办") { Task { await coordinator.triggerPreset(.actionItems) } }
-                    Button("回答要点") { Task { await coordinator.triggerPreset(.answerPoints) } }
-                    Button("无状态滑窗 3m 快问") { Task { await coordinator.triggerRollingWindow(minutes: 3.0) } }
-                    Divider()
-                    Button("复制智能增量（+\(coordinator.pendingDeltaCount)句）") { coordinator.copyPreset(.copyDelta) }
-                    Button("复制开场背景（Bootstrap）") { coordinator.copyBootstrap() }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "wand.and.stars")
-                            .font(.system(size: 9.5))
-                        Text("快捷问")
+                    // 3-Level Advisor Intervention Dial pill (v1.6)
+                    Menu {
+                        ForEach(AdvisorInterventionLevel.allCases) { level in
+                            Button {
+                                coordinator.setLiveInterventionLevel(level)
+                            } label: {
+                                Label(
+                                    "\(level.displayName) — \(level.summary)",
+                                    systemImage: coordinator.activeInterventionLevel == level ? "checkmark" : interventionIcon(level)
+                                )
+                            }
+                        }
+                    } label: {
+                        let level = coordinator.activeInterventionLevel
+                        let tint = interventionTint(level)
+                        HStack(spacing: 3) {
+                            Image(systemName: interventionIcon(level))
+                                .font(.system(size: 9))
+                            Text(interventionPillLabel(level))
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(tint.opacity(0.15), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(tint.opacity(0.42), lineWidth: 0.7)
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("控制参谋主动介入频率（当前：\(coordinator.activeInterventionLevel.displayName)）")
+
+                    // Sidebar Pause / Resume toggle
+                    Button {
+                        coordinator.toggleSidebarPaused()
+                    } label: {
+                        HStack(spacing: 2.5) {
+                            Image(systemName: coordinator.isSidebarEffectivelyRunning ? "sparkles" : "pause.circle")
+                                .font(.system(size: 9.5))
+                            Text(coordinator.isSidebarPaused ? "侧栏停" : "侧栏开")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(coordinator.isSidebarEffectivelyRunning ? .mint : .white.opacity(0.65))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            coordinator.isSidebarEffectivelyRunning ? Color.mint.opacity(0.16) : Color.white.opacity(0.07),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help(coordinator.isSidebarPaused ? "右侧实时卡片已暂停（点击恢复）" : "点击暂停右侧实时 AI 卡片流")
+                }
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    // Bridge / Engine status pill
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(statusPillDotColor)
+                            .frame(width: 6, height: 6)
+                        Text(statusPillLabel)
                             .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(statusPillTextColor)
+                            .lineLimit(1)
                     }
-                    .foregroundStyle(.white.opacity(0.85))
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 2.5)
-                    .background(Color.white.opacity(0.08), in: Capsule())
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-
-                Spacer(minLength: 4)
-
-                Button {
-                    Task { await coordinator.resetActiveThreads() }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 9))
-                        Text("重置线程")
-                            .font(.system(size: 9.5, weight: .medium))
-                    }
-                    .foregroundStyle(.white.opacity(0.75))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2.5)
                     .background(Color.white.opacity(0.06), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .help("重置本场会议网页/本地 CLI 同线程游标与 API 多轮历史")
+                    .fixedSize()
+                    .help(statusPillHelpText)
 
-                Button {
-                    Task { await coordinator.exportCurrentSessionToObsidian() }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 9))
-                        Text("导出 Obsidian")
-                            .font(.system(size: 9.5, weight: .medium))
+                    // Quick Meeting Presets Menu (3m recap / action items / better solution / copy delta)
+                    Menu {
+                        Button("找更优解") { Task { await coordinator.triggerPreset(.betterSolution) } }
+                        Button("找坑追问") { Task { await coordinator.triggerPreset(.findRisks) } }
+                        Button("3分钟速览") { Task { await coordinator.triggerPreset(.threeMinRecap) } }
+                        Button("提炼待办") { Task { await coordinator.triggerPreset(.actionItems) } }
+                        Button("回答要点") { Task { await coordinator.triggerPreset(.answerPoints) } }
+                        Button("无状态滑窗 3m 快问") { Task { await coordinator.triggerRollingWindow(minutes: 3.0) } }
+                        Divider()
+                        Button("复制智能增量（+\(coordinator.pendingDeltaCount)句）") { coordinator.copyPreset(.copyDelta) }
+                        Button("复制开场背景（Bootstrap）") { coordinator.copyBootstrap() }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 9.5))
+                            Text("快捷问")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2.5)
+                        .background(Color.white.opacity(0.08), in: Capsule())
                     }
-                    .foregroundStyle(.cyan.opacity(0.92))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2.5)
-                    .background(Color.cyan.opacity(0.12), in: Capsule())
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+
+                    Button {
+                        Task { await coordinator.resetActiveThreads() }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 9))
+                            Text("重置线程")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.white.opacity(0.75))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(Color.white.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("重置本场会议网页/本地 CLI 同线程游标与 API 多轮历史")
+
+                    Button {
+                        Task { await coordinator.exportCurrentSessionToObsidian() }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 9))
+                            Text("导出 Obsidian")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.cyan.opacity(0.92))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(Color.cyan.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .disabled(coordinator.currentSession == nil)
+                    .help("原子导出纯 Markdown 笔记至 Obsidian Vault（绝不含音频）")
                 }
-                .buttonStyle(.plain)
-                .disabled(coordinator.currentSession == nil)
-                .help("原子导出纯 Markdown 笔记至 Obsidian Vault（绝不含音频）")
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             // Selectable Web Provider chips when Bridge is connected
             if coordinator.bridgeStatus.isConnected {
@@ -263,10 +370,36 @@ public struct CardStreamView: View {
                         }
                     }
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func interventionPillLabel(_ level: AdvisorInterventionLevel) -> String {
+        switch level {
+        case .manualOnly: return "静默"
+        case .p0Only: return "仅P0"
+        case .activeAdvisor: return "积极参谋"
+        }
+    }
+
+    private func interventionIcon(_ level: AdvisorInterventionLevel) -> String {
+        switch level {
+        case .manualOnly: return "bell.slash.fill"
+        case .p0Only: return "exclamationmark.shield.fill"
+        case .activeAdvisor: return "sparkles"
+        }
+    }
+
+    private func interventionTint(_ level: AdvisorInterventionLevel) -> Color {
+        switch level {
+        case .manualOnly: return .white.opacity(0.68)
+        case .p0Only: return .orange
+        case .activeAdvisor: return .mint
+        }
     }
 
     private func webProviderChip(_ provider: CopilotProviderID) -> some View {
@@ -395,6 +528,7 @@ public struct CardStreamView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - v1.7 Pinned Steering Anchors Strip
@@ -409,6 +543,7 @@ public struct CardStreamView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 5.5)
         }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .background(Color.orange.opacity(0.045))
     }
 
@@ -1270,6 +1405,7 @@ public struct CardStreamView: View {
                     .help("按需抓取当前屏幕本地 OCR 文字入参 (⌥⇧S)")
                 }
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             // Row 2: Live 5-Word Thought Expansion / `/` Recipe Input
             HStack(spacing: 6) {
@@ -1277,6 +1413,8 @@ public struct CardStreamView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
                     .foregroundStyle(.white)
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                    .layoutPriority(0)
                     .focused($isTacticalInputFocused)
                     .disabled(coordinator.aiEgressDisabled)
                     .onSubmit {
@@ -1332,6 +1470,7 @@ public struct CardStreamView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
+            .frame(minWidth: 0, maxWidth: .infinity)
             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 7.5, style: .continuous)
@@ -1343,6 +1482,7 @@ public struct CardStreamView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
+        .frame(minWidth: 0, maxWidth: .infinity)
         .background(Color(nsColor: NSColor(calibratedWhite: 0.10, alpha: 0.96)))
     }
 
@@ -1390,6 +1530,7 @@ public struct CardStreamView: View {
                 .foregroundStyle(.white.opacity(0.68))
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .layoutPriority(0)
                 .help(footerStatusTooltip)
 
             if !coordinator.isSidebarChannelAvailable && !coordinator.aiEgressDisabled {
@@ -1400,6 +1541,7 @@ public struct CardStreamView: View {
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(.cyan)
                 .buttonStyle(.plain)
+                .fixedSize()
             }
 
             Spacer(minLength: 4)
@@ -1429,11 +1571,14 @@ public struct CardStreamView: View {
                 Text("Tokens: \(usage.totalTokens) (\(usage.callCount)次)")
                     .font(.system(size: 9.5, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(1)
+                    .fixedSize()
                     .help("本场累计：输入 \(usage.promptTokens) / 输出 \(usage.completionTokens) / 调用 \(usage.callCount) 次（成功 \(usage.successCount)）")
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
+        .frame(minWidth: 0, maxWidth: .infinity)
         .background(Color.black.opacity(0.22))
     }
 
