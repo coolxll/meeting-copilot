@@ -404,6 +404,9 @@ public final class MeetingCoordinator {
     public var isGeneratingSummary: Bool = false
     public var lastSummaryResult: PostMeetingSummaryResult?
     public var currentSummaryMarkdown: String? = nil
+    @ObservationIgnored var persistedSummaryMarkdown: String? = nil
+    @ObservationIgnored var summarySaveGeneration: UInt64 = 0
+    @ObservationIgnored var summarySaveTask: Task<Void, Never>? = nil
     public var rightPaneTab: RightPaneTab = .cards
     public var isCardFocusMode: Bool = false
     public var focusModeCardIndex: Int = 0

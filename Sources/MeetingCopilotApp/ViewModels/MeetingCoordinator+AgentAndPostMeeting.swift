@@ -616,7 +616,7 @@ extension MeetingCoordinator {
         }
 
         if currentSession?.sessionId == targetSessionId {
-            currentSummaryMarkdown = result.summaryMarkdown
+            setCommittedSummaryMarkdown(result.summaryMarkdown)
             rightPaneTab = .summary
             lastSummaryResult = result
             lastSummarySessionId = targetSessionId
@@ -664,7 +664,7 @@ extension MeetingCoordinator {
         )
 
         if currentSession?.sessionId == targetSessionId {
-            currentSummaryMarkdown = summaryMarkdown
+            setCommittedSummaryMarkdown(summaryMarkdown)
             rightPaneTab = .summary
             lastSummaryResult = preservedResult
             lastSummarySessionId = targetSessionId

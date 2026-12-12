@@ -2357,6 +2357,9 @@ extension MeetingCoordinator {
             }
             return
         }
+        if rightPaneTab == .summary {
+            rightPaneTab = .cards
+        }
         var roughThought: String? = nil
         if action == .expandRoughThought && !isAutoTriggered {
             let trimmed = tacticalInputText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2574,13 +2577,11 @@ extension MeetingCoordinator {
             return
         }
         let wasCollapsedOrHidden = !isExpanded || isStandardWindowHidden
-        let wasOnSummaryTab = (rightPaneTab == .summary)
-        let needsMountDelay = wasCollapsedOrHidden || !isRightSidebarVisible || wasOnSummaryTab
+        let needsMountDelay = wasCollapsedOrHidden || !isRightSidebarVisible
         pendingTacticalInputFocus = true
         isExpanded = true
         isStandardWindowHidden = false
         isRightSidebarVisible = true
-        rightPaneTab = .cards
         clearNotchTacticalTicker()
         if unreadCautionCardsCount > 0 {
             unreadCautionCardsCount = 0
@@ -2595,7 +2596,7 @@ extension MeetingCoordinator {
         tacticalFocusRetryTask?.cancel()
         tacticalFocusRetryTask = nil
         if needsMountDelay {
-            // Re-bump after window, right sidebar, or card tab mounts so `@FocusState` reliably attaches.
+            // Re-bump after window or newly expanded right sidebar mounts so `@FocusState` reliably attaches.
             tacticalFocusRetryTask = Task { @MainActor [weak self] in
                 do {
                     try await Task.sleep(nanoseconds: 120_000_000)
@@ -2608,8 +2609,7 @@ extension MeetingCoordinator {
                       self.currentSession != nil,
                       self.isExpanded,
                       !self.isStandardWindowHidden,
-                      self.isRightSidebarVisible,
-                      self.rightPaneTab == .cards else { return }
+                      self.isRightSidebarVisible else { return }
                 self.pendingTacticalInputFocus = true
                 self.onRequestKeyWindowFocus?(false)
                 self.tacticalInputFocusToken &+= 1
@@ -2732,6 +2732,9 @@ extension MeetingCoordinator {
                 showToast("当前已有 AI 请求在进行中，请稍候或先取消", severity: .warning)
             }
             return
+        }
+        if rightPaneTab == .summary {
+            rightPaneTab = .cards
         }
 
         let effectiveWindowSeconds = recipe?.windowSeconds ?? action.windowSeconds

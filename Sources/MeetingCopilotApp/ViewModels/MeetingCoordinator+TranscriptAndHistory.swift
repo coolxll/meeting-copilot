@@ -337,6 +337,14 @@ extension MeetingCoordinator {
         jumpToTranscriptTimestamp(seconds: seconds)
     }
 
+    func setCommittedSummaryMarkdown(_ markdown: String?) {
+        summarySaveTask?.cancel()
+        summarySaveTask = nil
+        summarySaveGeneration &+= 1
+        currentSummaryMarkdown = markdown
+        persistedSummaryMarkdown = markdown
+    }
+
     public func toggleSummaryTaskItem(atLineIndex lineIndex: Int) {
         guard let currentMarkdown = currentSummaryMarkdown,
               let updated = SummaryMarkdownHelper.toggleTaskItem(in: currentMarkdown, atLineIndex: lineIndex) else {
@@ -344,13 +352,22 @@ extension MeetingCoordinator {
         }
         currentSummaryMarkdown = updated
         guard let sessionId = currentSession?.sessionId else { return }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
+        summarySaveGeneration &+= 1
+        let saveGen = summarySaveGeneration
+        let previousSaveTask = summarySaveTask
+        summarySaveTask = Task { @MainActor [weak self] in
+            await previousSaveTask?.value
+            guard let self, self.currentSession?.sessionId == sessionId else { return }
+            // If a newer toggle already superseded this one, skip writing stale intermediate markdown.
+            guard self.summarySaveGeneration == saveGen else { return }
             do {
                 _ = try await self.store.saveSummary(updated, sessionId: sessionId)
+                if self.currentSession?.sessionId == sessionId {
+                    self.persistedSummaryMarkdown = updated
+                }
             } catch {
-                if self.currentSession?.sessionId == sessionId && self.currentSummaryMarkdown == updated {
-                    self.currentSummaryMarkdown = currentMarkdown
+                if self.currentSession?.sessionId == sessionId && self.summarySaveGeneration == saveGen {
+                    self.currentSummaryMarkdown = self.persistedSummaryMarkdown
                 }
                 self.showToast("保存纪要待办状态失败：\(error.localizedDescription)", severity: .error)
             }
@@ -1356,7 +1373,7 @@ extension MeetingCoordinator {
         unreadCautionCardsCount = 0
         lastSummaryResult = nil
         lastSummarySessionId = nil
-        currentSummaryMarkdown = nil
+        setCommittedSummaryMarkdown(nil)
         rightPaneTab = .cards
         currentSessionHasLocalAudioChunks = false
         sessionUsageSummary = .empty
@@ -1485,11 +1502,12 @@ extension MeetingCoordinator {
             clipboard.resetCursor(for: loaded.metadata.sessionId)
             askSessionHistory.reset(sessionId: loaded.metadata.sessionId)
             let loadedSummary = try? await store.loadSummary(sessionId: loaded.metadata.sessionId)
+            guard currentSession?.sessionId == loaded.metadata.sessionId else { return }
             if let loadedSummary, !loadedSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                currentSummaryMarkdown = loadedSummary
+                setCommittedSummaryMarkdown(loadedSummary)
                 rightPaneTab = .summary
             } else {
-                currentSummaryMarkdown = nil
+                setCommittedSummaryMarkdown(nil)
                 rightPaneTab = .cards
             }
 
@@ -1590,16 +1608,21 @@ extension MeetingCoordinator {
         if canUseManifestCache && cachedAudioManifestSessionId == sessionId {
             manifest = cachedAudioManifestEntries
         } else {
-            let loaded = (try? await store.loadAudioChunkManifest(sessionId: sessionId)) ?? []
-            guard currentSession?.sessionId == sessionId else { return }
-            if !isSessionActive && currentSession?.status == .ended {
-                cachedAudioManifestSessionId = sessionId
-                cachedAudioManifestEntries = loaded
-            } else if cachedAudioManifestSessionId == sessionId {
-                cachedAudioManifestSessionId = nil
-                cachedAudioManifestEntries = []
+            do {
+                let loaded = try await store.loadAudioChunkManifest(sessionId: sessionId)
+                guard currentSession?.sessionId == sessionId else { return }
+                if !isSessionActive && currentSession?.status == .ended {
+                    cachedAudioManifestSessionId = sessionId
+                    cachedAudioManifestEntries = loaded
+                } else if cachedAudioManifestSessionId == sessionId {
+                    cachedAudioManifestSessionId = nil
+                    cachedAudioManifestEntries = []
+                }
+                manifest = loaded
+            } catch {
+                guard currentSession?.sessionId == sessionId else { return }
+                manifest = []
             }
-            manifest = loaded
         }
 
         let sessionDir = await store.sessionDirectory(for: sessionId)

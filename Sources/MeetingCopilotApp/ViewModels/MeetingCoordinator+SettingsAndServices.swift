@@ -1091,10 +1091,29 @@ extension MeetingCoordinator {
             }
             let resolvedMode = mode ?? config.recordingMode
             let resolvedScenario = scenario ?? config.defaultScenario
-            guard confirmURLSchemeStartRecording(mode: resolvedMode, title: title, scenario: resolvedScenario) else {
+            let resolvedTitle: String = {
+                if let explicit = title?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                    return explicit
+                }
+                let wasPaused = (recordingState == .paused)
+                let draftCandidate = (currentSession == nil ? sessionTitleDraft : (wasPaused ? "" : draftTitle))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let pendingCal = pendingCalendarTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !draftCandidate.isEmpty
+                    && (currentSession == nil || draftCandidate != currentSession?.title || draftCandidate == pendingCal) {
+                    return draftCandidate
+                }
+                if let pendingCal, !pendingCal.isEmpty {
+                    return pendingCal
+                }
+                return resolvedScenario == .auto
+                    ? "新会议 \(MeetingCoding.formatDateOnly(Date()))"
+                    : "\(resolvedScenario.displayName) \(MeetingCoding.formatDateOnly(Date()))"
+            }()
+            guard confirmURLSchemeStartRecording(mode: resolvedMode, title: resolvedTitle, scenario: resolvedScenario) else {
                 return
             }
-            await startNewSession(titleOverride: title, modeOverride: resolvedMode, scenarioOverride: resolvedScenario)
+            await startNewSession(titleOverride: resolvedTitle, modeOverride: resolvedMode, scenarioOverride: resolvedScenario)
         case .stop:
             await stopSession()
         case .bookmark(let note):

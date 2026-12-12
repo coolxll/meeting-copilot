@@ -448,11 +448,9 @@ extension MeetingCoordinator {
         lastSummarySessionId = nil
         stopAudioPlaybackAndClearManifestCache()
         closeTranscriptSearchBar()
-        showSpeakerRenamePopover = false
-        renameSpeakerAnchorSegmentId = nil
-        renameSpeakerAnchorChipId = nil
+        closeSpeakerRenamePopover()
         focusModeCardIndex = 0
-        currentSummaryMarkdown = nil
+        setCommittedSummaryMarkdown(nil)
         rightPaneTab = .cards
         isSlowLaneEnabled = defaultSlowEnabled
         isSidebarPaused = useLiveSidebarEngine ? defaultPaused : false

@@ -27,27 +27,6 @@ public struct CardStreamView: View {
                 SummaryDocumentView(coordinator: coordinator)
             } else if coordinator.isCardFocusMode {
                 focusModeTeleprompterView
-
-                if let incomingQuestion = coordinator.pendingIncomingQuestion {
-                    Divider().overlay(Color.orange.opacity(0.35))
-                    incomingQuestionBanner(incomingQuestion)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                if let screenSnapshot = coordinator.pendingScreenSnapshot {
-                    Divider().overlay(Color.cyan.opacity(0.28))
-                    pendingScreenContextStrip(screenSnapshot)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                if shouldShowSlashRecipeAutocomplete {
-                    Divider().overlay(Color.cyan.opacity(0.24))
-                    slashRecipeAutocompleteStrip
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                Divider().overlay(Color.white.opacity(0.12))
-                tacticalAdvisorDock
             } else {
                 if coordinator.canGeneratePostMeetingSummary || coordinator.canRefineOffline {
                     postMeetingSummaryBar
@@ -60,28 +39,31 @@ public struct CardStreamView: View {
                 }
 
                 cardListScrollView
-
-                if let incomingQuestion = coordinator.pendingIncomingQuestion {
-                    Divider().overlay(Color.orange.opacity(0.35))
-                    incomingQuestionBanner(incomingQuestion)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                if let screenSnapshot = coordinator.pendingScreenSnapshot {
-                    Divider().overlay(Color.cyan.opacity(0.28))
-                    pendingScreenContextStrip(screenSnapshot)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                if shouldShowSlashRecipeAutocomplete {
-                    Divider().overlay(Color.cyan.opacity(0.24))
-                    slashRecipeAutocompleteStrip
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                Divider().overlay(Color.white.opacity(0.12))
-                tacticalAdvisorDock
             }
+
+            if let incomingQuestion = coordinator.pendingIncomingQuestion {
+                Divider().overlay(Color.orange.opacity(0.35))
+                incomingQuestionBanner(incomingQuestion)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if let screenSnapshot = coordinator.pendingScreenSnapshot {
+                Divider().overlay(Color.cyan.opacity(0.28))
+                pendingScreenContextStrip(screenSnapshot)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if shouldShowSlashRecipeAutocomplete {
+                Divider().overlay(Color.cyan.opacity(0.24))
+                slashRecipeAutocompleteStrip
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            Divider().overlay(Color.white.opacity(0.12))
+            tacticalAdvisorDock
+                .onAppear {
+                    consumePendingTacticalInputFocusIfNeeded()
+                }
 
             Divider().overlay(Color.white.opacity(0.1))
             footerStatusBar

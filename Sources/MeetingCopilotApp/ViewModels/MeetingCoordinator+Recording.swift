@@ -164,7 +164,7 @@ extension MeetingCoordinator {
             sessionUsageSummary = .empty
             lastSummaryResult = nil
             lastSummarySessionId = nil
-            currentSummaryMarkdown = nil
+            setCommittedSummaryMarkdown(nil)
             rightPaneTab = .cards
             isSlowLaneEnabled = defaultSlowEnabled
             isSidebarPaused = defaultPaused
@@ -241,8 +241,7 @@ extension MeetingCoordinator {
         await audioPipeline.stop()
         await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
         await stopASRHubLivePreview()
-        cachedAudioManifestSessionId = nil
-        cachedAudioManifestEntries = []
+        stopAudioPlaybackAndClearManifestCache()
         stopElapsedTimer()
         if let segStart = currentSegmentStartDate {
             accumulatedActiveSeconds += Date().timeIntervalSince(segStart)
@@ -314,6 +313,10 @@ extension MeetingCoordinator {
     }
 
     public func stopSession() async {
+        if isReplaySimulating {
+            await stopReplaySimulationInternal(showToastMessage: true)
+            return
+        }
         switch recordingState {
         case .starting, .switching, .pausing:
             pendingStopAfterTransition = true
@@ -343,8 +346,7 @@ extension MeetingCoordinator {
         await audioPipeline.stop()
         await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
         await stopASRHubLivePreview()
-        cachedAudioManifestSessionId = nil
-        cachedAudioManifestEntries = []
+        stopAudioPlaybackAndClearManifestCache()
         tingwuStatusNotice = nil
         stopElapsedTimer()
         if let segStart = currentSegmentStartDate {
