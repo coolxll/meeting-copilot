@@ -9,17 +9,25 @@ public struct ASRHealthStatus: Codable, Sendable, Equatable {
     public let status: String
     public let asrEnabled: Bool
     public let enabledProviders: [String]
+    public let streamingWS: Bool
 
     enum CodingKeys: String, CodingKey {
         case status
         case asrEnabled = "asr_enabled"
         case enabledProviders = "enabled_providers"
+        case streamingWS = "streaming_ws"
     }
 
-    public init(status: String, asrEnabled: Bool, enabledProviders: [String]) {
+    public init(
+        status: String,
+        asrEnabled: Bool,
+        enabledProviders: [String],
+        streamingWS: Bool = false
+    ) {
         self.status = status
         self.asrEnabled = asrEnabled
         self.enabledProviders = enabledProviders
+        self.streamingWS = streamingWS
     }
 
     public init(from decoder: Decoder) throws {
@@ -27,6 +35,7 @@ public struct ASRHealthStatus: Codable, Sendable, Equatable {
         self.status = (try? container.decode(String.self, forKey: .status)) ?? "unknown"
         self.asrEnabled = (try? container.decode(Bool.self, forKey: .asrEnabled)) ?? false
         self.enabledProviders = (try? container.decode([String].self, forKey: .enabledProviders)) ?? []
+        self.streamingWS = (try? container.decode(Bool.self, forKey: .streamingWS)) ?? false
     }
 
     public var isHealthy: Bool {

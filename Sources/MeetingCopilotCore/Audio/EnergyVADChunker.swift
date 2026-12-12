@@ -15,14 +15,14 @@ public struct EnergyVADConfiguration: Sendable, Equatable {
     public init(
         sampleRate: Double = 16_000.0,
         frameDurationSec: Double = 0.02,
-        minSpeechDurationSec: Double = 1.2,
-        minChunkBeforeSilenceSplitSec: Double = 3.0,
-        silenceSplitDurationSec: Double = 0.85,
-        maxChunkDurationSec: Double = 25.0,
+        minSpeechDurationSec: Double = 0.55,
+        minChunkBeforeSilenceSplitSec: Double = 1.5,
+        silenceSplitDurationSec: Double = 0.65,
+        maxChunkDurationSec: Double = 15.0,
         overlapDurationSec: Double = 0.6,
         initialNoiseFloorRMS: Float = 0.004,
-        speechThresholdMultiplier: Float = 2.8,
-        minSpeechRMS: Float = 0.012
+        speechThresholdMultiplier: Float = 2.3,
+        minSpeechRMS: Float = 0.0055
     ) {
         self.sampleRate = sampleRate
         self.frameDurationSec = frameDurationSec
@@ -215,7 +215,7 @@ public struct EnergyVADChunker: Sendable {
         let speechDurationSec = Double(speechSamplesInChunk) / config.sampleRate
         let trailingSilenceSec = Double(trailingSilenceSamples) / config.sampleRate
 
-        // 1. Hard-cut ceiling (default 25.0s) with overlap carry-over.
+        // 1. Hard-cut ceiling (default 15.0s) with overlap carry-over.
         if activeDurationSec >= config.maxChunkDurationSec {
             let emitted: VADChunkOutput?
             if speechDurationSec >= config.minSpeechDurationSec {
