@@ -460,6 +460,8 @@ extension MeetingCoordinator {
         warningBanner = nil
         silenceNudgeActive = false
         confirmDeleteSessionId = nil
+        renamingSessionId = nil
+        renameSessionDraft = ""
         askSessionHistory.reset(sessionId: meta.sessionId)
         apiQASentChunkIdsBySession[meta.sessionId] = []
         apiQASentBookmarkIdsBySession[meta.sessionId] = []

@@ -565,12 +565,13 @@ extension MeetingCoordinator {
             await syncSidebarEngineState()
             await refreshExpiredAudioCandidates()
             let pinPreferenceChanged = isWindowPinnedOnTop != config.workbenchAlwaysOnTop
+            let stealthNotchChanged = previousConfig.stealthNotchWhenIdle != config.stealthNotchWhenIdle
             isWindowPinnedOnTop = config.workbenchAlwaysOnTop
             if !isWindowPinnedOnTop {
                 disableClickThroughMode()
             }
-            if pinPreferenceChanged {
-                if isWindowPinnedOnTop {
+            if pinPreferenceChanged || stealthNotchChanged {
+                if pinPreferenceChanged && isWindowPinnedOnTop {
                     isStandardWindowHidden = false
                 }
                 onLayoutStateChanged?()

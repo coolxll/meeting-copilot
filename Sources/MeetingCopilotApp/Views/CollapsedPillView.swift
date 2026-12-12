@@ -96,64 +96,176 @@ public struct CollapsedPillView: View {
         }
     }
 
-    // MARK: - Sub-State A: Idle & Collapsed — Completely Retracted / Stealth
+    // MARK: - Sub-State A: Idle & Collapsed — Mini Standby Notch Ears OR Stealth Retracted
 
     @ViewBuilder
     private func stealthRetractedNotchView(geometry: NotchGeometry) -> some View {
-        if geometry.hasHardwareNotch {
-            Button {
-                coordinator.toggleExpanded()
-            } label: {
-                ZStack(alignment: .top) {
-                    // Full hardware-notch click region strictly bounded to `notchWidth × notchHeight`
-                    // with zero visible pixel bleed outside the physical camera cutout.
-                    NotchShape(topCornerRadius: 0, bottomCornerRadius: 10)
-                        .fill(Color.black.opacity(0.01))
+        if coordinator.config.stealthNotchWhenIdle {
+            if geometry.hasHardwareNotch {
+                Button {
+                    coordinator.toggleExpanded()
+                } label: {
+                    ZStack(alignment: .top) {
+                        // Full hardware-notch click region strictly bounded to `notchWidth × notchHeight`
+                        // with zero visible pixel bleed outside the physical camera cutout.
+                        NotchShape(topCornerRadius: 0, bottomCornerRadius: 10)
+                            .fill(Color.black.opacity(0.01))
 
-                    // Opaque hit-test core strictly recessed inside the physical MacBook camera housing
-                    // (100% occluded by the physical black bezel; guarantees reliable WindowServer clicks).
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        // Opaque hit-test core strictly recessed inside the physical MacBook camera housing
+                        // (100% occluded by the physical black bezel; guarantees reliable WindowServer clicks).
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.black)
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 6)
+                    }
+                    .frame(width: geometry.notchWidth, height: geometry.notchHeight)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("点击刘海展开 Meeting Copilot (⌥Space)")
+                .accessibilityLabel("展开 Meeting Copilot")
+                .accessibilityHint("点击展开 Meeting Copilot 工作台")
+                .accessibilityIdentifier("notch.expand")
+            } else {
+                // Non-notched display: whisper-thin flush top-bezel stealth hit strip with subtle grab capsule.
+                Button {
+                    coordinator.toggleExpanded()
+                } label: {
+                    ZStack(alignment: .top) {
+                        Color.black.opacity(0.05)
+
+                        Capsule()
+                            .fill(Color.white.opacity(0.28))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.black.opacity(0.22), lineWidth: 0.5)
+                            )
+                            .frame(width: 36, height: 3)
+                            .padding(.top, 2.5)
+                    }
+                    .frame(
+                        width: NotchGeometry.nonNotchedHiddenWidth,
+                        height: NotchGeometry.nonNotchedHiddenHeight
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("点击顶部胶囊展开 Meeting Copilot (⌥Space)")
+                .accessibilityLabel("展开 Meeting Copilot")
+                .accessibilityHint("点击展开 Meeting Copilot 工作台")
+                .accessibilityIdentifier("notch.expand")
+            }
+        } else if geometry.hasHardwareNotch {
+            let shape = NotchShape(
+                topCornerRadius: NotchGeometry.topConcaveCornerRadius,
+                bottomCornerRadius: NotchGeometry.bottomCornerRadius
+            )
+            let targetSize = geometry.collapsedSize(activeEars: false, stealthIdle: false)
+            let earWidth = NotchGeometry.standbyEarWidth
+            let flare = NotchGeometry.topConcaveCornerRadius
+
+            ZStack(alignment: .top) {
+                Button {
+                    coordinator.toggleExpanded()
+                } label: {
+                    shape
                         .fill(Color.black)
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 6)
+                        .contentShape(shape)
                 }
-                .frame(width: geometry.notchWidth, height: geometry.notchHeight)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("点击刘海展开 Meeting Copilot (⌥Space)")
-            .accessibilityLabel("展开 Meeting Copilot")
-            .accessibilityHint("点击展开 Meeting Copilot 工作台")
-            .accessibilityIdentifier("notch.expand")
-        } else {
-            // Non-notched display: whisper-thin flush top-bezel stealth hit strip with subtle grab capsule.
-            Button {
-                coordinator.toggleExpanded()
-            } label: {
-                ZStack(alignment: .top) {
-                    Color.black.opacity(0.05)
+                .buttonStyle(.plain)
+                .help(standbyTooltip)
+                .accessibilityLabel("展开 Meeting Copilot")
+                .accessibilityHint("点击展开 Meeting Copilot 工作台")
+                .accessibilityIdentifier("notch.expand")
 
-                    Capsule()
-                        .fill(Color.white.opacity(0.28))
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(Color.black.opacity(0.22), lineWidth: 0.5)
-                        )
-                        .frame(width: 36, height: 3)
-                        .padding(.top, 2.5)
+                HStack(spacing: 0) {
+                    // Left mini ear: subtle online indicator dot centered in the solid 26pt ear
+                    HStack {
+                        Spacer(minLength: 0)
+                        standbyOnlineDot
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.leading, flare)
+                    .frame(width: earWidth, height: geometry.notchHeight)
+
+                    // Center hardware camera spacer
+                    Color.clear
+                        .frame(width: geometry.notchWidth, height: geometry.notchHeight)
+
+                    // Right mini ear: bespoke 5-bar monochrome waveform emblem centered in the solid 26pt ear
+                    HStack {
+                        Spacer(minLength: 0)
+                        standbyWaveformEmblem
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.trailing, flare)
+                    .frame(width: earWidth, height: geometry.notchHeight)
                 }
-                .frame(
-                    width: NotchGeometry.nonNotchedStealthWidth,
-                    height: NotchGeometry.nonNotchedStealthHeight
-                )
-                .contentShape(Rectangle())
+                .frame(width: targetSize.width, height: targetSize.height)
+                .allowsHitTesting(false)
             }
-            .buttonStyle(.plain)
-            .help("点击展开 Meeting Copilot (⌥Space)")
-            .accessibilityLabel("展开 Meeting Copilot")
-            .accessibilityHint("点击展开 Meeting Copilot 工作台")
-            .accessibilityIdentifier("notch.expand")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipShape(shape)
+        } else {
+            // Non-notched display: compact flush top-bezel pill with online dot + mini monochrome waveform.
+            let pillSize = geometry.collapsedSize(activeEars: false, stealthIdle: false)
+            let shape = NotchShape(topCornerRadius: 6, bottomCornerRadius: 10)
+
+            ZStack {
+                Button {
+                    coordinator.toggleExpanded()
+                } label: {
+                    shape
+                        .fill(Color.black)
+                        .contentShape(shape)
+                }
+                .buttonStyle(.plain)
+                .help(standbyTooltip)
+                .accessibilityLabel("展开 Meeting Copilot")
+                .accessibilityHint("点击展开 Meeting Copilot 工作台")
+                .accessibilityIdentifier("notch.expand")
+
+                HStack(spacing: 10) {
+                    standbyOnlineDot
+                    standbyWaveformEmblem
+                }
+                .allowsHitTesting(false)
+            }
+            .frame(width: pillSize.width, height: pillSize.height)
+            .clipShape(shape)
         }
+    }
+
+    private var standbyTooltip: String {
+        if coordinator.isClickThroughMode {
+            return "Meeting Copilot 在线待命（鼠标穿透 ⌥M）· 点击展开 (⌥Space)"
+        }
+        if coordinator.aiEgressDisabled {
+            return "Meeting Copilot 在线待命（离线隐私模式）· 点击展开 (⌥Space)"
+        }
+        return "Meeting Copilot 在线待命 · 点击展开 (⌥Space)"
+    }
+
+    private var standbyOnlineDot: some View {
+        let dotColor: Color = coordinator.isClickThroughMode
+            ? Color(red: 0.22, green: 0.74, blue: 0.97)
+            : Color(red: 0.22, green: 0.85, blue: 0.62)
+        return Circle()
+            .fill(dotColor)
+            .frame(width: 5.5, height: 5.5)
+            .shadow(color: dotColor.opacity(0.45), radius: 2.5)
+    }
+
+    private var standbyWaveformEmblem: some View {
+        let barHeights: [CGFloat] = [3.5, 6.5, 9.5, 6.5, 3.5]
+        return HStack(spacing: 1.5) {
+            ForEach(Array(barHeights.enumerated()), id: \.offset) { _, height in
+                Capsule(style: .continuous)
+                    .fill(Color.white.opacity(0.86))
+                    .frame(width: 1.3, height: height)
+            }
+        }
+        .frame(height: 10)
     }
 
     // MARK: - Sub-State B: Active & Collapsed — Seamless Left + Right Ear Extension
@@ -447,6 +559,9 @@ public struct CollapsedPillView: View {
             coordinator.openBookmarkBar()
         }
         Divider()
+        Button(coordinator.config.stealthNotchWhenIdle ? "✓ 待命完全隐匿刘海" : "待命完全隐匿刘海") {
+            coordinator.toggleStealthNotchWhenIdle()
+        }
         Button("偏好设置…") {
             onOpenSettings()
         }

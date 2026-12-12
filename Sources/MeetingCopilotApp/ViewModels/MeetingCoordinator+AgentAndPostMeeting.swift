@@ -880,11 +880,14 @@ extension MeetingCoordinator {
     }
 
     public func exportCurrentSessionToObsidian() async {
-        guard let loaded = buildCurrentLoadedSession() else {
+        guard let sessionId = currentSession?.sessionId else {
             showToast("没有可导出的会议会话")
             return
         }
-        let sessionId = loaded.metadata.sessionId
+        await exportSessionToObsidian(sessionId: sessionId)
+    }
+
+    public func exportSessionToObsidian(sessionId: String) async {
         let vaultPath = config.obsidianVaultPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !vaultPath.isEmpty else {
             showToast("请先在设置页配置 Obsidian Vault 路径")
@@ -896,7 +899,15 @@ extension MeetingCoordinator {
             targetDir = targetDir.appendingPathComponent(sub, isDirectory: true)
         }
         do {
-            let sessionToExport = (try? await store.loadSession(sessionId: sessionId)) ?? loaded
+            let sessionToExport: LoadedSession
+            if let diskSession = try? await store.loadSession(sessionId: sessionId) {
+                sessionToExport = diskSession
+            } else if currentSession?.sessionId == sessionId, let loaded = buildCurrentLoadedSession() {
+                sessionToExport = loaded
+            } else {
+                showToast("未找到可导出的会议记录")
+                return
+            }
             var summaryToExport = try? await store.loadSummary(sessionId: sessionId)
             var savedSummaryURL: URL?
 

@@ -849,8 +849,106 @@ extension MeetingCoordinator {
     public func toggleHistoryDrawer() {
         showHistoryDrawer.toggle()
         confirmDeleteSessionId = nil
+        renamingSessionId = nil
+        renameSessionDraft = ""
         if showHistoryDrawer {
             Task { await refreshSessionHistory() }
+        }
+    }
+
+    public func prepareNewSessionDraft() async {
+        guard !isSessionActive && !isReplaySimulating else {
+            showToast("请先停止当前录制或演练，再新建会议")
+            return
+        }
+        if secondScreenBoundSessionId != nil {
+            await stopSecondScreenServerForSessionBoundary(reason: "已切换至新建会议，手机第二屏已自动断开")
+        }
+        guard !isSessionActive && !isReplaySimulating else {
+            return
+        }
+
+        cancelInFlightSessionTasks()
+        resetIncomingQuestionDetectorState()
+        clearNotchTacticalTicker()
+        highlightClearTask?.cancel()
+        highlightClearTask = nil
+        highlightedSequenceRange = nil
+        scrollJumpRequest = nil
+        clearSelection()
+
+        currentSession = nil
+        showSpeakerRenamePopover = false
+        replaceTranscriptState(segments: [], bookmarks: [])
+        insightCards = []
+        lastTingwuFinalEndOffsetByTrack = [:]
+        enqueuedBackfillChunkIds = []
+        sessionTitleDraft = ""
+        pendingCalendarTitle = nil
+        elapsedSeconds = 0
+        accumulatedActiveSeconds = 0
+        talkRatioSnapshot = .empty
+        liveDraftCaptions = [:]
+        dragSelectedTextSelection = nil
+        followUpDraft = ""
+        liveQACard = nil
+        lastQARetryContext = nil
+        selectedProviderTabByCard = [:]
+        unreadCautionCardsCount = 0
+        lastSummaryResult = nil
+        lastSummarySessionId = nil
+        currentSessionHasLocalAudioChunks = false
+        sessionUsageSummary = .empty
+        isChaptersExpanded = false
+        warningBanner = nil
+        silenceNudgeActive = false
+        tingwuStatusNotice = nil
+        replayMissingAINotice = nil
+        confirmDeleteSessionId = nil
+        renamingSessionId = nil
+        renameSessionDraft = ""
+
+        let defaultSlowEnabled = config.proactiveRadarEnabled && config.defaultScenario.defaultSlowLaneEnabled
+        let defaultPaused = !config.effectiveFastLaneEnabled(for: config.defaultScenario) && !defaultSlowEnabled
+        isSlowLaneEnabled = defaultSlowEnabled
+        isSidebarPaused = defaultPaused
+        aiEgressDisabled = false
+        isAutoScrollEnabled = true
+
+        reloadContextPack()
+        await syncSessionAnchorsAndKnowledge(for: nil)
+    }
+
+    public func beginRenamingSession(_ session: SessionMetadata) {
+        renamingSessionId = session.sessionId
+        renameSessionDraft = session.title
+        confirmDeleteSessionId = nil
+    }
+
+    public func cancelRenamingSession() {
+        renamingSessionId = nil
+        renameSessionDraft = ""
+    }
+
+    public func commitRenamingSession(_ sessionId: String) async {
+        let trimmed = renameSessionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            cancelRenamingSession()
+            return
+        }
+        do {
+            let updated = try await store.mutateSessionMetadata(sessionId: sessionId) { meta in
+                meta.title = trimmed
+            }
+            if currentSession?.sessionId == sessionId {
+                currentSession = updated
+                sessionTitleDraft = updated.title
+            }
+            await refreshSessionHistory()
+            cancelRenamingSession()
+            showToast("已重命名为「\(trimmed)」")
+        } catch {
+            showToast("重命名失败：\(error.localizedDescription)")
         }
     }
 
@@ -904,6 +1002,8 @@ extension MeetingCoordinator {
             tingwuStatusNotice = nil
             replayMissingAINotice = nil
             confirmDeleteSessionId = nil
+            renamingSessionId = nil
+            renameSessionDraft = ""
 
             let segDuration = loaded.segments.map(\.endOffsetSec).max() ?? 0
             let wallDuration: TimeInterval
@@ -948,42 +1048,16 @@ extension MeetingCoordinator {
             await stopSecondScreenServerForSessionBoundary()
         }
         confirmDeleteSessionId = nil
+        if renamingSessionId == sessionId {
+            cancelRenamingSession()
+        }
         await refreshSessionHistory()
 
         if wasCurrent && currentSession?.sessionId == sessionId && !isSessionActive && !isReplaySimulating {
             if let next = recentSessions.first {
                 await selectHistoricalSession(next.sessionId)
             } else {
-                cancelInFlightSessionTasks()
-                resetIncomingQuestionDetectorState()
-                clearNotchTacticalTicker()
-                highlightClearTask?.cancel()
-                highlightClearTask = nil
-                highlightedSequenceRange = nil
-                scrollJumpRequest = nil
-                clearSelection()
-                currentSession = nil
-                showSpeakerRenamePopover = false
-                replaceTranscriptState(segments: [], bookmarks: [])
-                insightCards = []
-                lastTingwuFinalEndOffsetByTrack = [:]
-                enqueuedBackfillChunkIds = []
-                sessionTitleDraft = ""
-                elapsedSeconds = 0
-                accumulatedActiveSeconds = 0
-                liveDraftCaptions = [:]
-                liveQACard = nil
-                lastQARetryContext = nil
-                selectedProviderTabByCard = [:]
-                unreadCautionCardsCount = 0
-                currentSessionHasLocalAudioChunks = false
-                sessionUsageSummary = .empty
-                isChaptersExpanded = false
-                warningBanner = nil
-                silenceNudgeActive = false
-                tingwuStatusNotice = nil
-                reloadContextPack()
-                await syncSessionAnchorsAndKnowledge(for: nil)
+                await prepareNewSessionDraft()
             }
         }
 

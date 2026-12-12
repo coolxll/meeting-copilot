@@ -11,10 +11,13 @@ public struct NotchGeometry: Equatable, Sendable {
     public let notchCenterX: CGFloat
     public let topEdgeY: CGFloat
 
+    public static let standbyEarWidth: CGFloat = 34
     public static let activeEarWidth: CGFloat = 112
     public static let nonNotchedActiveCenterGap: CGFloat = 24
-    public static let nonNotchedStealthWidth: CGFloat = 120
-    public static let nonNotchedStealthHeight: CGFloat = 8
+    public static let nonNotchedStealthWidth: CGFloat = 76
+    public static let nonNotchedStealthHeight: CGFloat = 24
+    public static let nonNotchedHiddenWidth: CGFloat = 120
+    public static let nonNotchedHiddenHeight: CGFloat = 8
     public static let topConcaveCornerRadius: CGFloat = 8
     public static let bottomCornerRadius: CGFloat = 12
 
@@ -96,21 +99,31 @@ public struct NotchGeometry: Equatable, Sendable {
         }
     }
 
-    public func collapsedSize(activeEars: Bool) -> NSSize {
+    public func collapsedSize(activeEars: Bool, stealthIdle: Bool = false) -> NSSize {
         if activeEars {
             let rawWidth = hasHardwareNotch
                 ? (Self.activeEarWidth + notchWidth + Self.activeEarWidth)
                 : (Self.activeEarWidth + Self.nonNotchedActiveCenterGap + Self.activeEarWidth)
             return NSSize(width: min(rawWidth, screenFrame.width), height: notchHeight)
         }
-        if hasHardwareNotch {
-            return NSSize(width: notchWidth, height: notchHeight)
+        if stealthIdle {
+            if hasHardwareNotch {
+                return NSSize(width: notchWidth, height: notchHeight)
+            }
+            return NSSize(width: Self.nonNotchedHiddenWidth, height: Self.nonNotchedHiddenHeight)
         }
-        return NSSize(width: Self.nonNotchedStealthWidth, height: Self.nonNotchedStealthHeight)
+        if hasHardwareNotch {
+            let standbyWidth = Self.standbyEarWidth + notchWidth + Self.standbyEarWidth
+            return NSSize(width: min(standbyWidth, screenFrame.width), height: notchHeight)
+        }
+        return NSSize(
+            width: Self.nonNotchedStealthWidth,
+            height: min(notchHeight, Self.nonNotchedStealthHeight)
+        )
     }
 
-    public func collapsedFrame(activeEars: Bool) -> NSRect {
-        let size = collapsedSize(activeEars: activeEars)
+    public func collapsedFrame(activeEars: Bool, stealthIdle: Bool = false) -> NSRect {
+        let size = collapsedSize(activeEars: activeEars, stealthIdle: stealthIdle)
         let originX = notchCenterX - size.width / 2.0
         let originY = topEdgeY - size.height
         return NSRect(x: originX, y: originY, width: size.width, height: size.height)
@@ -214,6 +227,7 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
     public private(set) var currentNotchGeometry: NotchGeometry
     public var onNotchGeometryChanged: (@MainActor (NotchGeometry) -> Void)?
 
+    private var isStealthIdleMode: Bool = false
     private var isTransitioningLayout: Bool = false
     private var layoutTransitionGeneration: Int = 0
     private var needsFrameRefreshOnShow: Bool = false
@@ -302,6 +316,7 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         pinnedOnTop: Bool = true,
         allowsKeyInput: Bool,
         activeNotchEars: Bool = false,
+        stealthIdle: Bool = false,
         animated: Bool = true,
         preferredScreen: NSScreen? = nil
     ) {
@@ -314,6 +329,7 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         let targetMaximized = expanded && maximized
         let targetEffectivePinned = !expanded || (pinnedOnTop && !targetMaximized)
         let targetActiveNotchEars = !expanded && activeNotchEars
+        let targetStealthIdle = stealthIdle
 
         let wasHidden = !self.isVisible || needsFrameRefreshOnShow
         needsFrameRefreshOnShow = false
@@ -321,11 +337,12 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         let wasExpanded = isExpandedMode
         let wasMaximized = isMaximizedMode
         let wasActiveNotchEars = isActiveNotchEarsMode
+        let wasStealthIdle = isStealthIdleMode
         let wasEffectivePinned = !wasExpanded || (isPinnedOnTop && !wasMaximized)
 
         let geometryChanged = (wasExpanded != expanded)
             || (wasMaximized != targetMaximized)
-            || (!expanded && (wasActiveNotchEars != targetActiveNotchEars || notchGeometryChanged))
+            || (!expanded && (wasActiveNotchEars != targetActiveNotchEars || (!targetActiveNotchEars && wasStealthIdle != targetStealthIdle) || notchGeometryChanged))
             || wasHidden
         let pinModeChanged = (wasEffectivePinned != targetEffectivePinned) || (isPinnedOnTop != pinnedOnTop) || wasHidden
 
@@ -338,6 +355,7 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         isMaximizedMode = targetMaximized
         isPinnedOnTop = pinnedOnTop
         isActiveNotchEarsMode = targetActiveNotchEars
+        isStealthIdleMode = targetStealthIdle
 
         if geometryChanged || pinModeChanged {
             if !expanded {
@@ -410,7 +428,10 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
             } else if expanded {
                 targetFrame = WorkbenchFrameStore.resolveRestoredExpandedFrame(on: targetScreen)
             } else {
-                targetFrame = resolvedNotchGeometry.collapsedFrame(activeEars: targetActiveNotchEars)
+                targetFrame = resolvedNotchGeometry.collapsedFrame(
+                    activeEars: targetActiveNotchEars,
+                    stealthIdle: targetStealthIdle
+                )
             }
 
             let finalMinSize = expanded ? Self.minExpandedSize : targetFrame.size
@@ -504,7 +525,11 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         self.sharingType = hide ? .none : .readOnly
     }
 
-    public func snapToNotchTopCenter(expanded: Bool = false, activeNotchEars: Bool? = nil) {
+    public func snapToNotchTopCenter(
+        expanded: Bool = false,
+        activeNotchEars: Bool? = nil,
+        stealthIdle: Bool? = nil
+    ) {
         let targetScreen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
         let geometry = NotchGeometry.detect(for: targetScreen)
         updateNotchGeometry(geometry)
@@ -515,13 +540,15 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
             self.alphaValue = CGFloat(preferredExpandedOpacity)
         } else {
             let showEars = activeNotchEars ?? isActiveNotchEarsMode
+            let useStealthIdle = stealthIdle ?? isStealthIdleMode
             isActiveNotchEarsMode = showEars
+            isStealthIdleMode = useStealthIdle
             self.level = Self.collapsedNotchWindowLevel
             self.hasShadow = false
             self.isMovableByWindowBackground = false
             self.ignoresMouseEvents = false
             self.alphaValue = 1.0
-            frame = geometry.collapsedFrame(activeEars: showEars)
+            frame = geometry.collapsedFrame(activeEars: showEars, stealthIdle: useStealthIdle)
         }
 
         self.minSize = NSSize(width: 1, height: 1)
@@ -544,7 +571,10 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
 
         let targetFrame: NSRect
         if !isExpandedMode {
-            targetFrame = geometry.collapsedFrame(activeEars: isActiveNotchEarsMode)
+            targetFrame = geometry.collapsedFrame(
+                activeEars: isActiveNotchEarsMode,
+                stealthIdle: isStealthIdleMode
+            )
         } else if isMaximizedMode {
             targetFrame = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         } else {

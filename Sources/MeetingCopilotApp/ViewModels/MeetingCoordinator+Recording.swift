@@ -163,6 +163,9 @@ extension MeetingCoordinator {
             replayMissingAINotice = nil
             isChaptersExpanded = false
             currentSessionHasLocalAudioChunks = false
+            confirmDeleteSessionId = nil
+            renamingSessionId = nil
+            renameSessionDraft = ""
             highlightClearTask?.cancel()
             highlightClearTask = nil
             highlightedSequenceRange = nil
@@ -348,10 +351,13 @@ extension MeetingCoordinator {
 
     public func commitSessionTitle() async {
         let trimmed = sessionTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, var meta = currentSession else {
-            if let existing = currentSession?.title {
-                sessionTitleDraft = existing
-            }
+        guard var meta = currentSession else {
+            // In `.newDraft`, preserve the trimmed draft title for the upcoming meeting without reverting.
+            sessionTitleDraft = trimmed
+            return
+        }
+        guard !trimmed.isEmpty else {
+            sessionTitleDraft = meta.title
             return
         }
         guard trimmed != meta.title else { return }
@@ -659,13 +665,16 @@ extension MeetingCoordinator {
     }
 
     public func updateScenario(_ scenario: ScenarioProfile) async {
-        config.defaultScenario = scenario
-        settingsDraft.syncLiveConfigField(\.defaultScenario, newValue: scenario)
-        try? await store.saveConfig(config)
         if var meta = currentSession {
+            guard meta.scenario != scenario else { return }
             meta.scenario = scenario
             currentSession = meta
             try? await store.updateSessionMetadata(meta)
+            await refreshSessionHistory()
+        } else {
+            config.defaultScenario = scenario
+            settingsDraft.syncLiveConfigField(\.defaultScenario, newValue: scenario)
+            try? await store.saveConfig(config)
         }
         isSlowLaneEnabled = config.proactiveRadarEnabled && scenario.defaultSlowLaneEnabled
         await syncSidebarEngineState()

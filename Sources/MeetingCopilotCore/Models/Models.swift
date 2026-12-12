@@ -1038,6 +1038,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var obsidianSubdirectory: String
     public var audioRetentionDays: Int
     public var hideFromScreenSharing: Bool
+    public var stealthNotchWhenIdle: Bool
     public var launchToRecordURLSchemeEnabled: Bool
     public var preMeetingContext: String
 
@@ -1089,6 +1090,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var secondScreenEnabled: Bool
     public var secondScreenPort: Int
 
+    public static let `default` = AppConfig()
+
     public static let localCLITimeoutRange: ClosedRange<TimeInterval> = 15...600
     public static let workbenchOpacityRange: ClosedRange<Double> = 0.45...1.0
 
@@ -1121,6 +1124,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         case obsidianSubdirectory
         case audioRetentionDays
         case hideFromScreenSharing
+        case stealthNotchWhenIdle
         case launchToRecordURLSchemeEnabled
         case preMeetingContext
         case bridgePort
@@ -1185,6 +1189,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.obsidianSubdirectory = try container.decodeIfPresent(String.self, forKey: .obsidianSubdirectory) ?? defaults.obsidianSubdirectory
         self.audioRetentionDays = try container.decodeIfPresent(Int.self, forKey: .audioRetentionDays) ?? defaults.audioRetentionDays
         self.hideFromScreenSharing = try container.decodeIfPresent(Bool.self, forKey: .hideFromScreenSharing) ?? defaults.hideFromScreenSharing
+        self.stealthNotchWhenIdle = try container.decodeIfPresent(Bool.self, forKey: .stealthNotchWhenIdle) ?? defaults.stealthNotchWhenIdle
         self.launchToRecordURLSchemeEnabled = try container.decodeIfPresent(Bool.self, forKey: .launchToRecordURLSchemeEnabled) ?? defaults.launchToRecordURLSchemeEnabled
         self.preMeetingContext = try container.decodeIfPresent(String.self, forKey: .preMeetingContext) ?? defaults.preMeetingContext
         self.bridgePort = try container.decodeIfPresent(UInt16.self, forKey: .bridgePort) ?? defaults.bridgePort
@@ -1294,7 +1299,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
         customTacticalRecipes: [TacticalRecipe] = [],
         workbenchOpacity: Double = 1.0,
         secondScreenEnabled: Bool = false,
-        secondScreenPort: Int = 47823
+        secondScreenPort: Int = 47823,
+        stealthNotchWhenIdle: Bool = false
     ) {
         self.asrBaseURL = asrBaseURL
         self.asrProvider = asrProvider
@@ -1350,6 +1356,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.workbenchOpacity = Self.clampWorkbenchOpacity(workbenchOpacity)
         self.secondScreenEnabled = secondScreenEnabled
         self.secondScreenPort = secondScreenPort
+        self.stealthNotchWhenIdle = stealthNotchWhenIdle
     }
 
     /// Merges built-in recipes with user custom recipes, deduplicated by normalized slash command

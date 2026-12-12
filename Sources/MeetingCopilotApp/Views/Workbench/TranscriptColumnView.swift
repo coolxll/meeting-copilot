@@ -396,18 +396,7 @@ public struct TranscriptColumnView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 5) {
                         if timelineItems.isEmpty && coordinator.sortedLiveDraftCaptions.isEmpty {
-                            VStack(spacing: 6) {
-                                Text("开始录制后，双轨转写结果与 ⌥B 微书签将实时呈现于此。")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.white.opacity(0.5))
-                                Text("点击 / Shift+点击选中对话块，或切换「划词模式」跨段拖选，即可一键提问或直抛 Agent。")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.white.opacity(0.35))
-                            }
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 52)
-                            .padding(.horizontal, 16)
+                            emptyTranscriptPlaceholder
                         } else {
                             ForEach(timelineItems) { item in
                                 switch item {
@@ -478,6 +467,101 @@ public struct TranscriptColumnView: View {
                     .padding(10)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var emptyTranscriptPlaceholder: some View {
+        switch coordinator.workbenchSessionMode {
+        case .newDraft:
+            VStack(spacing: 10) {
+                Image(systemName: "waveform.badge.plus")
+                    .font(.system(size: 24, weight: .light))
+                    .foregroundStyle(.mint.opacity(0.82))
+
+                Text("新会议准备就绪")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.88))
+
+                Text("填写标题或挂接参考资料后点击顶部「开录」，双轨转写与 ⌥B 微书签将实时呈现于此。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.48))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await coordinator.startNewSession() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "record.circle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.red)
+                            Text("开始录制")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .background(Color.red.opacity(0.24), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.red.opacity(0.55), lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+
+                    if !coordinator.recentSessions.isEmpty {
+                        Button {
+                            if !coordinator.showHistoryDrawer {
+                                coordinator.toggleHistoryDrawer()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.system(size: 10.5))
+                                Text("浏览历史会议 (\(coordinator.recentSessions.count))")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(.white.opacity(0.84))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .background(Color.white.opacity(0.08), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.7))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 2)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 48)
+            .padding(.horizontal, 16)
+
+        case .live:
+            VStack(spacing: 6) {
+                Text("正在等待语音输入…")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.62))
+                Text("点击 / Shift+点击选中对话块，或切换「划词模式」跨段拖选，即可一键提问或直抛 Agent。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.38))
+            }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 52)
+            .padding(.horizontal, 16)
+
+        case .archivedHistory:
+            VStack(spacing: 6) {
+                Text("该历史会议暂无转写内容")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.58))
+                Text("可点击顶部「+ 新会议」开始新的录制，或在左侧会话列表中切换其他记录。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.38))
+            }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 52)
+            .padding(.horizontal, 16)
         }
     }
 

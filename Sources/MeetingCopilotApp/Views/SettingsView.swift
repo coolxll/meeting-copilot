@@ -1745,6 +1745,7 @@ public struct SettingsView: View {
         // Section C: Privacy & Workbench Preferences
         Section("隐私与工作台偏好") {
             Toggle("屏幕共享隐藏窗口（基础 sharingType = .none）", isOn: $settingsDraft.draftConfig.hideFromScreenSharing)
+            Toggle("待命时完全隐匿刘海（隐藏两侧微耳，点物理刘海或 ⌥Space 展开）", isOn: $settingsDraft.draftConfig.stealthNotchWhenIdle)
             Toggle("展开工作台时默认显示右侧 AI 侧边栏", isOn: $settingsDraft.draftConfig.sidebarVisibleByDefault)
             Toggle("默认使用浮窗模式（刘海胶囊 + 置顶浮窗）", isOn: $settingsDraft.draftConfig.workbenchAlwaysOnTop)
             Text("开启：浮窗模式（顶部刘海胶囊 + 置顶浮窗）；关闭：普通窗口模式（带原生红黄绿关闭/最小化/最大化标题栏，支持 ⌘Tab 与 Dock 最小化）。可随时在工作台右上角或按 ⌘⇧P 无损切换。")

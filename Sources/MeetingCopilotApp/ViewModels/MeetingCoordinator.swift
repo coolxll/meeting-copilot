@@ -101,6 +101,12 @@ public enum TranscriptTimelineItem: Identifiable, Sendable, Equatable {
 @MainActor
 @Observable
 public final class MeetingCoordinator {
+    public enum WorkbenchSessionMode: Equatable, Sendable {
+        case newDraft
+        case live
+        case archivedHistory
+    }
+
     public enum RecordingState: String, Sendable, Equatable {
         case idle
         case starting
@@ -307,10 +313,13 @@ public final class MeetingCoordinator {
     var micTestCapture: MicrophoneCapture?
     var micTestGeneration: UInt64 = 0
 
-    // v1.4.1 History Meeting Drawer
+    // v1.4.1 History Meeting Drawer & CRUD State
     public var recentSessions: [SessionMetadata] = []
     public var showHistoryDrawer: Bool = false
     public var confirmDeleteSessionId: String? = nil
+    public var historySearchQuery: String = ""
+    public var renamingSessionId: String? = nil
+    public var renameSessionDraft: String = ""
 
     // v1.4.1 In-App Accelerated Live UI Replay Simulation
     public var isReplaySimulating: Bool = false {
@@ -625,28 +634,32 @@ public final class MeetingCoordinator {
         onSharingTypeChanged?(config.hideFromScreenSharing)
         onOpacityChanged?(workbenchOpacity)
         onClickThroughChanged?(isClickThroughMode)
+        onLayoutStateChanged?()
 
         // Normalize any crash-leftover `.recording` sessions on disk before loading latest session / history.
         await normalizeCrashLeftoverRecordingSessions()
 
-        // Load latest session metadata, persisted cards, and token usage without starting capture.
-        if let latest = try? await store.loadLatestSession() {
-            currentSession = latest.metadata
-            replaceTranscriptState(segments: latest.segments, bookmarks: latest.bookmarks)
-            sessionTitleDraft = latest.metadata.title
-            isSlowLaneEnabled = config.proactiveRadarEnabled && latest.metadata.scenario.defaultSlowLaneEnabled
-            isSidebarPaused = latest.metadata.sidebarPaused
-            aiEgressDisabled = latest.metadata.aiEgressDisabled
-            isChaptersExpanded = !latest.metadata.chapters.isEmpty
-            await loadSessionCardsAndUsage(sessionId: latest.metadata.sessionId)
-            await refreshCurrentSessionLocalChunksFlag()
-        } else {
-            talkRatioSnapshot = .empty
-        }
+        // Start cleanly in `.newDraft` mode so launching the app is immediately ready for a new meeting,
+        // while keeping full session history 1 click away in the session drawer.
+        currentSession = nil
+        sessionTitleDraft = ""
+        replaceTranscriptState(segments: [], bookmarks: [])
+        insightCards = []
+        sessionUsageSummary = .empty
+        let defaultSlowEnabled = config.proactiveRadarEnabled && config.defaultScenario.defaultSlowLaneEnabled
+        let defaultPaused = !config.effectiveFastLaneEnabled(for: config.defaultScenario) && !defaultSlowEnabled
+        isSlowLaneEnabled = defaultSlowEnabled
+        isSidebarPaused = defaultPaused
+        aiEgressDisabled = false
+        isChaptersExpanded = false
+        currentSessionHasLocalAudioChunks = false
+        elapsedSeconds = 0
+        accumulatedActiveSeconds = 0
+        talkRatioSnapshot = .empty
         await refreshSessionHistory()
 
         reloadContextPack()
-        await syncSessionAnchorsAndKnowledge(for: currentSession)
+        await syncSessionAnchorsAndKnowledge(for: nil)
         await loadKnownTerms()
         await configureTranscriptionQueue()
         await recoverIncompleteChunksAcrossSessions()
@@ -801,12 +814,31 @@ public final class MeetingCoordinator {
         onLayoutStateChanged?()
     }
 
+    public var workbenchSessionMode: WorkbenchSessionMode {
+        if isSessionActive || isReplaySimulating {
+            return .live
+        }
+        if currentSession != nil {
+            return .archivedHistory
+        }
+        return .newDraft
+    }
+
+    public var filteredRecentSessions: [SessionMetadata] {
+        let query = historySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return recentSessions }
+        return recentSessions.filter { session in
+            session.title.localizedCaseInsensitiveContains(query)
+                || session.scenario.displayName.localizedCaseInsensitiveContains(query)
+        }
+    }
+
     public var activeRecordingMode: RecordingMode {
         isSessionActive ? (currentSession?.audioMode ?? config.recordingMode) : config.recordingMode
     }
 
     public var activeScenario: ScenarioProfile {
-        isSessionActive ? (currentSession?.scenario ?? config.defaultScenario) : config.defaultScenario
+        currentSession?.scenario ?? config.defaultScenario
     }
 
     public var isEchoGuardEffective: Bool {
@@ -948,6 +980,19 @@ public final class MeetingCoordinator {
             isWindowPinnedOnTop
                 ? "已切换为置顶浮窗模式（刘海胶囊 + 始终浮于最前）"
                 : "已切换为普通窗口模式（带原生红黄绿最小化/最大化栏，支持 ⌘Tab）"
+        )
+    }
+
+    public func toggleStealthNotchWhenIdle() {
+        let next = !config.stealthNotchWhenIdle
+        config.stealthNotchWhenIdle = next
+        settingsDraft.syncLiveConfigField(\.stealthNotchWhenIdle, newValue: next, forceUpdateDraft: true)
+        onLayoutStateChanged?()
+        Task { _ = try? await self.store.updateConfig { $0.stealthNotchWhenIdle = next } }
+        showToast(
+            next
+                ? "已开启待命完全隐匿刘海（点刘海或 ⌥Space 展开）"
+                : "已恢复待命刘海状态微耳"
         )
     }
 

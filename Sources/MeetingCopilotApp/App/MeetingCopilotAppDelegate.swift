@@ -50,7 +50,11 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         panel.onNotchGeometryChanged = { [weak self] geometry in
             self?.coordinator.activeNotchGeometry = geometry
         }
-        panel.snapToNotchTopCenter(expanded: false, activeNotchEars: coordinator.shouldShowActiveNotchEars)
+        panel.snapToNotchTopCenter(
+            expanded: false,
+            activeNotchEars: coordinator.shouldShowActiveNotchEars,
+            stealthIdle: coordinator.config.stealthNotchWhenIdle
+        )
         panel.orderFrontRegardless()
         self.hudPanel = panel
 
@@ -366,6 +370,7 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
             pinnedOnTop: true,
             allowsKeyInput: coordinator.showBookmarkBar,
             activeNotchEars: coordinator.shouldShowActiveNotchEars,
+            stealthIdle: coordinator.config.stealthNotchWhenIdle,
             animated: shouldAnimate,
             preferredScreen: preferredScreen
         )
@@ -511,6 +516,20 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
+        // File Menu
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "文件")
+        let newMeetingItem = NSMenuItem(
+            title: "新建会议",
+            action: #selector(prepareNewSessionFromMenu),
+            keyEquivalent: "n"
+        )
+        newMeetingItem.keyEquivalentModifierMask = [.command]
+        newMeetingItem.target = self
+        fileMenu.addItem(newMeetingItem)
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
         // Edit Menu (targets nil to route cleanly through the responder chain for Cmd+Z/X/C/V/A)
         let editMenuItem = NSMenuItem()
         let editMenu = NSMenu(title: "编辑")
@@ -604,6 +623,11 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
 
         NSApp.mainMenu = mainMenu
         NSApp.windowsMenu = windowMenu
+    }
+
+    @objc private func prepareNewSessionFromMenu() {
+        bringWorkbenchToFront()
+        Task { await coordinator.prepareNewSessionDraft() }
     }
 
     @objc private func openSettingsFromMenu() {
