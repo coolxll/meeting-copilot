@@ -241,6 +241,8 @@ extension MeetingCoordinator {
         await audioPipeline.stop()
         await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
         await stopASRHubLivePreview()
+        cachedAudioManifestSessionId = nil
+        cachedAudioManifestEntries = []
         stopElapsedTimer()
         if let segStart = currentSegmentStartDate {
             accumulatedActiveSeconds += Date().timeIntervalSince(segStart)
@@ -341,6 +343,8 @@ extension MeetingCoordinator {
         await audioPipeline.stop()
         await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
         await stopASRHubLivePreview()
+        cachedAudioManifestSessionId = nil
+        cachedAudioManifestEntries = []
         tingwuStatusNotice = nil
         stopElapsedTimer()
         if let segStart = currentSegmentStartDate {

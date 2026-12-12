@@ -166,9 +166,6 @@ public struct TranscriptColumnView: View {
                 isTranscriptSearchFocused = false
             }
         }
-        .onChange(of: coordinator.transcriptSearchQuery) { _, _ in
-            coordinator.onTranscriptSearchQueryChanged()
-        }
         .onChange(of: coordinator.hasSelection) { _, hasSel in
             if hasSel {
                 Task { await coordinator.refreshHerdrAgents(forceProbe: false) }
@@ -401,7 +398,17 @@ public struct TranscriptColumnView: View {
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(.white.opacity(0.55))
 
-            TextField("搜索逐字稿或发言人…", text: $coordinator.transcriptSearchQuery)
+            TextField(
+                "搜索逐字稿或发言人…",
+                text: Binding(
+                    get: { coordinator.transcriptSearchQuery },
+                    set: { newValue in
+                        guard coordinator.transcriptSearchQuery != newValue else { return }
+                        coordinator.transcriptSearchQuery = newValue
+                        coordinator.onTranscriptSearchQueryChanged()
+                    }
+                )
+            )
                 .textFieldStyle(.plain)
                 .font(.system(size: 11.5))
                 .foregroundStyle(.white)

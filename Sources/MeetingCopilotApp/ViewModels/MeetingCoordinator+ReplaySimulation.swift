@@ -446,6 +446,12 @@ extension MeetingCoordinator {
         sessionUsageSummary = .empty
         lastSummaryResult = nil
         lastSummarySessionId = nil
+        stopAudioPlaybackAndClearManifestCache()
+        closeTranscriptSearchBar()
+        showSpeakerRenamePopover = false
+        renameSpeakerAnchorSegmentId = nil
+        renameSpeakerAnchorChipId = nil
+        focusModeCardIndex = 0
         currentSummaryMarkdown = nil
         rightPaneTab = .cards
         isSlowLaneEnabled = defaultSlowEnabled

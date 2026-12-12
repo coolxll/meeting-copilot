@@ -2574,11 +2574,13 @@ extension MeetingCoordinator {
             return
         }
         let wasCollapsedOrHidden = !isExpanded || isStandardWindowHidden
-        let needsMountDelay = wasCollapsedOrHidden || !isRightSidebarVisible
+        let wasOnSummaryTab = (rightPaneTab == .summary)
+        let needsMountDelay = wasCollapsedOrHidden || !isRightSidebarVisible || wasOnSummaryTab
         pendingTacticalInputFocus = true
         isExpanded = true
         isStandardWindowHidden = false
         isRightSidebarVisible = true
+        rightPaneTab = .cards
         clearNotchTacticalTicker()
         if unreadCautionCardsCount > 0 {
             unreadCautionCardsCount = 0
@@ -2593,7 +2595,7 @@ extension MeetingCoordinator {
         tacticalFocusRetryTask?.cancel()
         tacticalFocusRetryTask = nil
         if needsMountDelay {
-            // Re-bump after window or newly expanded right sidebar mounts so `@FocusState` reliably attaches.
+            // Re-bump after window, right sidebar, or card tab mounts so `@FocusState` reliably attaches.
             tacticalFocusRetryTask = Task { @MainActor [weak self] in
                 do {
                     try await Task.sleep(nanoseconds: 120_000_000)
@@ -2606,7 +2608,8 @@ extension MeetingCoordinator {
                       self.currentSession != nil,
                       self.isExpanded,
                       !self.isStandardWindowHidden,
-                      self.isRightSidebarVisible else { return }
+                      self.isRightSidebarVisible,
+                      self.rightPaneTab == .cards else { return }
                 self.pendingTacticalInputFocus = true
                 self.onRequestKeyWindowFocus?(false)
                 self.tacticalInputFocusToken &+= 1

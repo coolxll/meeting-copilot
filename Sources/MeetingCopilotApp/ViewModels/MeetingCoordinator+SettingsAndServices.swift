@@ -1089,10 +1089,12 @@ extension MeetingCoordinator {
                 showToast("当前录制状态切换中，请稍后再试", severity: .warning)
                 return
             }
-            guard confirmURLSchemeStartRecording(mode: mode, title: title, scenario: scenario) else {
+            let resolvedMode = mode ?? config.recordingMode
+            let resolvedScenario = scenario ?? config.defaultScenario
+            guard confirmURLSchemeStartRecording(mode: resolvedMode, title: title, scenario: resolvedScenario) else {
                 return
             }
-            await startNewSession(titleOverride: title, modeOverride: mode, scenarioOverride: scenario)
+            await startNewSession(titleOverride: title, modeOverride: resolvedMode, scenarioOverride: resolvedScenario)
         case .stop:
             await stopSession()
         case .bookmark(let note):

@@ -349,6 +349,9 @@ extension MeetingCoordinator {
             do {
                 _ = try await self.store.saveSummary(updated, sessionId: sessionId)
             } catch {
+                if self.currentSession?.sessionId == sessionId && self.currentSummaryMarkdown == updated {
+                    self.currentSummaryMarkdown = currentMarkdown
+                }
                 self.showToast("保存纪要待办状态失败：\(error.localizedDescription)", severity: .error)
             }
         }
@@ -421,6 +424,7 @@ extension MeetingCoordinator {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         switch hit.source {
         case .summary:
+            isRightSidebarVisible = true
             rightPaneTab = .summary
         case .transcript:
             showTranscriptSearchBar = true
@@ -1580,17 +1584,26 @@ extension MeetingCoordinator {
             return
         }
 
+        let sessionId = session.sessionId
+        let canUseManifestCache = !isSessionActive && session.status == .ended
         let manifest: [AudioChunkManifestEntry]
-        if !isSessionActive && cachedAudioManifestSessionId == session.sessionId {
+        if canUseManifestCache && cachedAudioManifestSessionId == sessionId {
             manifest = cachedAudioManifestEntries
         } else {
-            let loaded = (try? await store.loadAudioChunkManifest(sessionId: session.sessionId)) ?? []
-            cachedAudioManifestSessionId = session.sessionId
-            cachedAudioManifestEntries = loaded
+            let loaded = (try? await store.loadAudioChunkManifest(sessionId: sessionId)) ?? []
+            guard currentSession?.sessionId == sessionId else { return }
+            if !isSessionActive && currentSession?.status == .ended {
+                cachedAudioManifestSessionId = sessionId
+                cachedAudioManifestEntries = loaded
+            } else if cachedAudioManifestSessionId == sessionId {
+                cachedAudioManifestSessionId = nil
+                cachedAudioManifestEntries = []
+            }
             manifest = loaded
         }
 
-        let sessionDir = await store.sessionDirectory(for: session.sessionId)
+        let sessionDir = await store.sessionDirectory(for: sessionId)
+        guard currentSession?.sessionId == sessionId else { return }
         guard let slice = AudioPlaybackSliceResolver.resolve(
             for: segment,
             sessionDirectory: sessionDir,
