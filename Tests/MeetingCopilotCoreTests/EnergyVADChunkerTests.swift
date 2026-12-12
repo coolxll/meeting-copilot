@@ -17,9 +17,22 @@ struct EnergyVADChunkerTests {
         [Float](repeating: 0.0, count: Int(seconds * sampleRate))
     }
 
-    @Test("Splits speech on silence pause after >= 3s speech")
+    private var legacyConfig: EnergyVADConfiguration {
+        EnergyVADConfiguration(
+            minSpeechDurationSec: 1.2,
+            minChunkBeforeSilenceSplitSec: 3.0,
+            silenceSplitDurationSec: 0.85,
+            maxChunkDurationSec: 25.0,
+            overlapDurationSec: 0.6,
+            initialNoiseFloorRMS: 0.004,
+            speechThresholdMultiplier: 2.8,
+            minSpeechRMS: 0.012
+        )
+    }
+
+    @Test("Splits speech on silence pause after >= 3s speech (legacy config)")
     func splitsOnSilencePause() {
-        var chunker = EnergyVADChunker(track: .remote)
+        var chunker = EnergyVADChunker(track: .remote, config: legacyConfig)
         let samples = makeSilence(seconds: 0.5)
             + makeSineSpeech(seconds: 3.5)
             + makeSilence(seconds: 1.0)
@@ -45,9 +58,9 @@ struct EnergyVADChunkerTests {
         #expect(chunker.flush() == nil)
     }
 
-    @Test("Hard-cuts continuous speech at maxChunkDurationSec with 0.6s overlap")
+    @Test("Hard-cuts continuous speech at maxChunkDurationSec with 0.6s overlap (25s legacy config)")
     func hardCutWithOverlap() {
-        var chunker = EnergyVADChunker(track: .remote)
+        var chunker = EnergyVADChunker(track: .remote, config: legacyConfig)
         let speech = makeSineSpeech(seconds: 28.0)
 
         let chunks = chunker.append(samples: speech)
@@ -146,7 +159,7 @@ struct EnergyVADChunkerTests {
     @Test("Preserves short continuation tail speech after a 25s hard-cut on both flush and silence pause")
     func preservesShortTailAfterHardCut() {
         // Case 1: 25.0s continuous speech (triggers hard-cut) + 0.8s continuation speech + flush()
-        var chunkerFlush = EnergyVADChunker(track: .me)
+        var chunkerFlush = EnergyVADChunker(track: .me, config: legacyConfig)
         let hardCutChunks = chunkerFlush.append(samples: makeSineSpeech(seconds: 25.8))
         #expect(hardCutChunks.count == 1)
         let tailFlush = chunkerFlush.flush()
@@ -154,10 +167,36 @@ struct EnergyVADChunkerTests {
         #expect((tailFlush?.speechDurationSec ?? 0) >= 0.7)
 
         // Case 2: 25.0s continuous speech + 0.8s continuation speech + 1.2s silence pause
-        var chunkerSilence = EnergyVADChunker(track: .remote)
+        var chunkerSilence = EnergyVADChunker(track: .remote, config: legacyConfig)
         var emitted = chunkerSilence.append(samples: makeSineSpeech(seconds: 25.8))
         emitted.append(contentsOf: chunkerSilence.append(samples: makeSilence(seconds: 1.2)))
         #expect(emitted.count == 2)
         #expect(emitted[1].speechDurationSec >= 0.7)
+    }
+
+    @Test("Responsive defaults detect softer 0.007 RMS speech and short 0.8s utterances cleanly")
+    func responsiveDefaultsDetectSoftAndShortUtterances() {
+        var chunker = EnergyVADChunker(track: .remote)
+        #expect(chunker.config.minSpeechDurationSec == 0.55)
+        #expect(chunker.config.minChunkBeforeSilenceSplitSec == 1.5)
+        #expect(chunker.config.silenceSplitDurationSec == 0.65)
+        #expect(chunker.config.maxChunkDurationSec == 15.0)
+        #expect(chunker.config.speechThresholdMultiplier == 2.3)
+        #expect(chunker.config.minSpeechRMS == 0.0055)
+
+        // Sine wave with RMS ~= 0.007 (amplitude = 0.007 * sqrt(2) ~= 0.0099)
+        let softAmplitude: Float = 0.007 * sqrt(2.0)
+        let softSpeech = makeSineSpeech(seconds: 0.8, amplitude: softAmplitude)
+        let samples = makeSilence(seconds: 0.6)
+            + softSpeech
+            + makeSilence(seconds: 1.4)
+
+        let chunks = chunker.append(samples: samples)
+        #expect(chunks.count == 1)
+        if let first = chunks.first {
+            #expect(first.track == .remote)
+            #expect(first.speechDurationSec >= 0.7)
+            #expect(first.speechDurationSec <= 0.9)
+        }
     }
 }
