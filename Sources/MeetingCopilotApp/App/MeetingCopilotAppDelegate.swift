@@ -71,6 +71,9 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         panel.onToggleMaximizeKeyEquivalent = { [weak self] in
             self?.coordinator.toggleMaximized()
         }
+        panel.onOpenTranscriptSearchKeyEquivalent = { [weak self] in
+            self?.coordinator.openTranscriptSearchBar()
+        }
         // Keep the fail-closed HUD panel hidden until bootstrap() loads config.json so
         // screen-share stealth and stealthNotchWhenIdle are respected with zero startup flash.
         self.hudPanel = panel
@@ -656,6 +659,17 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         selectAllItem.target = nil
         editMenu.addItem(selectAllItem)
 
+        editMenu.addItem(.separator())
+
+        let findTranscriptItem = NSMenuItem(
+            title: "查找逐字稿…",
+            action: #selector(openTranscriptSearchFromMenu),
+            keyEquivalent: "f"
+        )
+        findTranscriptItem.keyEquivalentModifierMask = [.command]
+        findTranscriptItem.target = self
+        editMenu.addItem(findTranscriptItem)
+
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
@@ -724,6 +738,10 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
     @objc private func prepareNewSessionFromMenu() {
         bringWorkbenchToFront()
         Task { await coordinator.prepareNewSessionDraft() }
+    }
+
+    @objc private func openTranscriptSearchFromMenu() {
+        coordinator.openTranscriptSearchBar()
     }
 
     @objc private func openSettingsFromMenu() {

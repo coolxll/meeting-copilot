@@ -20,10 +20,7 @@ public struct CardStreamView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            filterTabBar
-            Divider().overlay(Color.white.opacity(0.08))
-
-            compactControlsRow
+            cardStreamHeaderBar
             Divider().overlay(Color.white.opacity(0.08))
 
             if coordinator.canGeneratePostMeetingSummary || coordinator.canRefineOffline {
@@ -110,55 +107,270 @@ public struct CardStreamView: View {
         }
     }
 
-    // MARK: - Filter Tabs
+    // MARK: - Unified Single-Row Header Bar (Filter Tabs + Advisor Popover + Quick Ask)
 
-    private var filterTabBar: some View {
-        HStack(spacing: 6) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    filterChip(label: "全部", kind: nil, tint: .white)
-                    filterChip(label: InsightCard.Kind.concept.displayName, kind: .concept, tint: .blue)
-                    filterChip(label: InsightCard.Kind.caution.displayName, kind: .caution, tint: .orange)
-                    filterChip(label: InsightCard.Kind.extension.displayName, kind: .extension, tint: .purple)
-                    filterChip(label: InsightCard.Kind.qa.displayName, kind: .qa, tint: .teal)
-                }
-                .padding(.vertical, 7)
+    private var cardStreamHeaderBar: some View {
+        HStack(spacing: 4) {
+            HStack(spacing: 3) {
+                filterChip(label: "全部", kind: nil, tint: .white)
+                filterChip(label: InsightCard.Kind.concept.displayName, kind: .concept, tint: .blue)
+                filterChip(label: InsightCard.Kind.caution.displayName, kind: .caution, tint: .orange)
+                filterChip(label: InsightCard.Kind.extension.displayName, kind: .extension, tint: .purple)
+                filterChip(label: InsightCard.Kind.qa.displayName, kind: .qa, tint: .teal)
             }
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
 
+            Spacer(minLength: 4)
+
+            // Consolidated Advisor Control Popover ("参谋 ▾")
             Button {
-                coordinator.toggleSlowLaneEnabled()
+                coordinator.showAdvisorControlPopover.toggle()
             } label: {
-                HStack(spacing: 3) {
+                HStack(spacing: 3.5) {
                     Circle()
-                        .fill(coordinator.isSlowLaneEnabled ? Color.orange : Color.white.opacity(0.35))
-                        .frame(width: 5, height: 5)
-                    Text("注意雷达")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .fill(statusPillDotColor)
+                        .frame(width: 5.5, height: 5.5)
+                    Text("参谋")
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .opacity(0.75)
                 }
-                .foregroundStyle(coordinator.isSlowLaneEnabled ? .orange : .white.opacity(0.55))
+                .foregroundStyle(coordinator.isSidebarEffectivelyRunning ? .cyan : .white.opacity(0.78))
                 .padding(.horizontal, 6.5)
                 .padding(.vertical, 3)
                 .background(
-                    coordinator.isSlowLaneEnabled ? Color.orange.opacity(0.18) : Color.white.opacity(0.05),
+                    coordinator.showAdvisorControlPopover
+                        ? Color.cyan.opacity(0.24)
+                        : (coordinator.isSidebarEffectivelyRunning ? Color.cyan.opacity(0.13) : Color.white.opacity(0.08)),
                     in: Capsule()
                 )
                 .overlay(
                     Capsule()
                         .strokeBorder(
-                            coordinator.isSlowLaneEnabled ? Color.orange.opacity(0.6) : Color.white.opacity(0.1),
+                            coordinator.isSidebarEffectivelyRunning ? Color.cyan.opacity(0.4) : Color.white.opacity(0.12),
                             lineWidth: 0.7
                         )
                 )
             }
             .buttonStyle(.plain)
             .fixedSize()
-            .help(coordinator.isSlowLaneEnabled
-                  ? "慢通道（注意/主动参谋）本场已开启（点击关闭）"
-                  : "慢通道（注意/主动参谋）本场已关闭（点击一键开启，支持面试/线下场景临时启用）")
+            .popover(isPresented: $coordinator.showAdvisorControlPopover, arrowEdge: .bottom) {
+                advisorControlPopoverContent
+            }
+            .help("参谋立场（\(coordinator.activeAdvisorStance.displayName)）· 介入度（\(coordinator.activeInterventionLevel.displayName)）· 侧栏开关与多源模型")
+
+            // Quick Ask Menu ("快捷问 ▾")
+            Menu {
+                Button("怎么回") { Task { await coordinator.triggerPreset(.answerPoints) } }
+                Button("犀利追问") { Task { await coordinator.triggerPreset(.findRisks) } }
+                Button("近3分速览") { Task { await coordinator.triggerPreset(.threeMinRecap) } }
+                Button("找更优解") { Task { await coordinator.triggerPreset(.betterSolution) } }
+                Button("提炼待办") { Task { await coordinator.triggerPreset(.actionItems) } }
+                Button("无状态滑窗 3 分钟快问") { Task { await coordinator.triggerRollingWindow(minutes: 3.0) } }
+                Divider()
+                Button("复制智能增量（+\(coordinator.pendingDeltaCount)句）") { coordinator.copyPreset(.copyDelta) }
+                Button("复制开场背景") { coordinator.copyBootstrap() }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "wand.and.stars")
+                        .font(.system(size: 9.5))
+                    Text("快捷问")
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.white.opacity(0.86))
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 3)
+                .background(Color.white.opacity(0.08), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.7)
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("一键触发常用会议参谋提示词或复制增量上下文")
         }
         .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .frame(minWidth: 0, maxWidth: .infinity)
+    }
+
+    private var advisorControlPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Engine status header
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusPillDotColor)
+                    .frame(width: 7, height: 7)
+                Text(statusPillLabel)
+                    .font(.system(size: 11.5, weight: .semibold))
+                Spacer()
+                Text(coordinator.isSidebarEffectivelyRunning ? "运行中" : "已暂停")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(coordinator.isSidebarEffectivelyRunning ? .mint : .secondary)
+            }
+
+            Divider()
+
+            // Advisor Stance
+            VStack(alignment: .leading, spacing: 5) {
+                Text("参谋立场")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 5)], spacing: 5) {
+                    ForEach(AdvisorStance.allCases) { stance in
+                        let selected = coordinator.activeAdvisorStance == stance
+                        Button {
+                            coordinator.setLiveAdvisorStance(stance)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: stance.iconSystemName)
+                                    .font(.system(size: 9.5))
+                                Text(stance.shortLabel)
+                                    .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4.5)
+                            .foregroundStyle(selected ? .white : .primary)
+                            .background(
+                                selected ? Color.cyan.opacity(0.75) : Color.primary.opacity(0.06),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help(stance.displayName)
+                    }
+                }
+            }
+
+            // 3-Level Intervention Dial
+            VStack(alignment: .leading, spacing: 5) {
+                Text("主动介入频率")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 5) {
+                    ForEach(AdvisorInterventionLevel.allCases) { level in
+                        let selected = coordinator.activeInterventionLevel == level
+                        let tint = interventionTint(level)
+                        Button {
+                            coordinator.setLiveInterventionLevel(level)
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: interventionIcon(level))
+                                    .font(.system(size: 9.5))
+                                Text(interventionPillLabel(level))
+                                    .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 5)
+                            .foregroundStyle(selected ? .white : .primary)
+                            .background(
+                                selected ? tint.opacity(0.78) : Color.primary.opacity(0.06),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("\(level.displayName) — \(level.summary)")
+                    }
+                }
+            }
+
+            Divider()
+
+            // Live Sidebar & Radar toggles
+            HStack(spacing: 8) {
+                Button {
+                    coordinator.toggleSidebarPaused()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: coordinator.isSidebarEffectivelyRunning ? "sparkles" : "pause.circle")
+                            .font(.system(size: 10.5))
+                        Text(coordinator.isSidebarPaused ? "已暂停卡片流" : "卡片流运行中")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5)
+                    .foregroundStyle(coordinator.isSidebarEffectivelyRunning ? .mint : .secondary)
+                    .background(
+                        coordinator.isSidebarEffectivelyRunning ? Color.mint.opacity(0.16) : Color.primary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    coordinator.toggleSlowLaneEnabled()
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(coordinator.isSlowLaneEnabled ? Color.orange : Color.secondary.opacity(0.4))
+                            .frame(width: 6, height: 6)
+                        Text(coordinator.isSlowLaneEnabled ? "注意雷达开" : "注意雷达关")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5)
+                    .foregroundStyle(coordinator.isSlowLaneEnabled ? .orange : .secondary)
+                    .background(
+                        coordinator.isSlowLaneEnabled ? Color.orange.opacity(0.16) : Color.primary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Web Multi-Provider selection when Bridge is connected
+            if coordinator.bridgeStatus.isConnected {
+                Divider()
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("网页多源并发")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 5) {
+                        ForEach(CopilotProviderID.webBridgeProviders) { provider in
+                            webProviderChip(provider)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            // Session utility actions
+            HStack(spacing: 8) {
+                Button {
+                    coordinator.showAdvisorControlPopover = false
+                    coordinator.showResetThreadsConfirm = true
+                } label: {
+                    Label("重置线程", systemImage: "arrow.counterclockwise")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+
+                Button {
+                    coordinator.showAdvisorControlPopover = false
+                    Task { await coordinator.exportCurrentSessionToObsidian() }
+                } label: {
+                    Label("导出 Obsidian", systemImage: "square.and.arrow.up")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .disabled(coordinator.currentSession == nil)
+            }
+        }
+        .padding(12)
+        .frame(width: 316)
     }
 
     private func filterChip(label: String, kind: InsightCard.Kind?, tint: Color) -> some View {
@@ -167,26 +379,27 @@ public struct CardStreamView: View {
         return Button {
             coordinator.cardFilterKind = kind
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 if let kind {
                     Circle()
                         .fill(kindColor(kind))
-                        .frame(width: 5.5, height: 5.5)
+                        .frame(width: 5, height: 5)
                 }
                 Text(label)
-                    .font(.system(size: 10.5, weight: isActive ? .semibold : .medium))
+                    .font(.system(size: 10, weight: isActive ? .semibold : .medium))
+                    .lineLimit(1)
                 if count > 0 {
                     Text("\(count)")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundStyle(isActive ? .white : .white.opacity(0.6))
-                        .padding(.horizontal, 4)
+                        .padding(.horizontal, 3.5)
                         .padding(.vertical, 0.5)
                         .background(Color.white.opacity(isActive ? 0.18 : 0.08), in: Capsule())
                 }
             }
             .foregroundStyle(isActive ? .white : .white.opacity(0.68))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
             .background(
                 isActive ? tint.opacity(kind == nil ? 0.18 : 0.28) : Color.white.opacity(0.04),
                 in: Capsule()
@@ -197,210 +410,7 @@ public struct CardStreamView: View {
             )
         }
         .buttonStyle(.plain)
-    }
-
-    // MARK: - Compact Controls Row
-
-    private var compactControlsRow: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    // Live Advisor Stance switcher pill (v1.6)
-                    Menu {
-                        ForEach(AdvisorStance.allCases) { stance in
-                            Button {
-                                coordinator.setLiveAdvisorStance(stance)
-                            } label: {
-                                Label(
-                                    stance.displayName,
-                                    systemImage: coordinator.activeAdvisorStance == stance ? "checkmark" : stance.iconSystemName
-                                )
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: coordinator.activeAdvisorStance.iconSystemName)
-                                .font(.system(size: 9))
-                            Text(coordinator.activeAdvisorStance.shortLabel)
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.cyan)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(Color.cyan.opacity(0.14), in: Capsule())
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(Color.cyan.opacity(0.4), lineWidth: 0.7)
-                        )
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .help("会中随时切换 AI 参谋立场，实时生效（当前：\(coordinator.activeAdvisorStance.displayName)）")
-
-                    // 3-Level Advisor Intervention Dial pill (v1.6)
-                    Menu {
-                        ForEach(AdvisorInterventionLevel.allCases) { level in
-                            Button {
-                                coordinator.setLiveInterventionLevel(level)
-                            } label: {
-                                Label(
-                                    "\(level.displayName) — \(level.summary)",
-                                    systemImage: coordinator.activeInterventionLevel == level ? "checkmark" : interventionIcon(level)
-                                )
-                            }
-                        }
-                    } label: {
-                        let level = coordinator.activeInterventionLevel
-                        let tint = interventionTint(level)
-                        HStack(spacing: 3) {
-                            Image(systemName: interventionIcon(level))
-                                .font(.system(size: 9))
-                            Text(interventionPillLabel(level))
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(tint)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(tint.opacity(0.15), in: Capsule())
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(tint.opacity(0.42), lineWidth: 0.7)
-                        )
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .help("控制参谋主动介入频率（当前：\(coordinator.activeInterventionLevel.displayName)）")
-
-                    // Sidebar Pause / Resume toggle
-                    Button {
-                        coordinator.toggleSidebarPaused()
-                    } label: {
-                        HStack(spacing: 2.5) {
-                            Image(systemName: coordinator.isSidebarEffectivelyRunning ? "sparkles" : "pause.circle")
-                                .font(.system(size: 9.5))
-                            Text(coordinator.isSidebarPaused ? "侧栏停" : "侧栏开")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(coordinator.isSidebarEffectivelyRunning ? .mint : .white.opacity(0.65))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            coordinator.isSidebarEffectivelyRunning ? Color.mint.opacity(0.16) : Color.white.opacity(0.07),
-                            in: Capsule()
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .help(coordinator.isSidebarPaused ? "右侧实时卡片已暂停（点击恢复）" : "点击暂停右侧实时 AI 卡片流")
-                }
-            }
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    // Bridge / Engine status pill
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(statusPillDotColor)
-                            .frame(width: 6, height: 6)
-                        Text(statusPillLabel)
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(statusPillTextColor)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2.5)
-                    .background(Color.white.opacity(0.06), in: Capsule())
-                    .fixedSize()
-                    .help(statusPillHelpText)
-
-                    // Quick Meeting Presets Menu (aligned with Tactical Chips)
-                    Menu {
-                        Button("怎么回") { Task { await coordinator.triggerPreset(.answerPoints) } }
-                        Button("犀利追问") { Task { await coordinator.triggerPreset(.findRisks) } }
-                        Button("近3分速览") { Task { await coordinator.triggerPreset(.threeMinRecap) } }
-                        Button("找更优解") { Task { await coordinator.triggerPreset(.betterSolution) } }
-                        Button("提炼待办") { Task { await coordinator.triggerPreset(.actionItems) } }
-                        Button("无状态滑窗 3 分钟快问") { Task { await coordinator.triggerRollingWindow(minutes: 3.0) } }
-                        Divider()
-                        Button("复制智能增量（+\(coordinator.pendingDeltaCount)句）") { coordinator.copyPreset(.copyDelta) }
-                        Button("复制开场背景") { coordinator.copyBootstrap() }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "wand.and.stars")
-                                .font(.system(size: 9.5))
-                            Text("快捷问")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.white.opacity(0.85))
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2.5)
-                        .background(Color.white.opacity(0.08), in: Capsule())
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-
-                    Button {
-                        coordinator.showResetThreadsConfirm = true
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "arrow.counterclockwise")
-                                .font(.system(size: 9))
-                            Text("重置线程")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.white.opacity(0.75))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(Color.white.opacity(0.06), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .help("重置本场会议网页/本地 CLI 同线程游标与 API 多轮历史")
-
-                    Button {
-                        Task { await coordinator.exportCurrentSessionToObsidian() }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: 9))
-                            Text("导出 Obsidian")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.cyan.opacity(0.92))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(Color.cyan.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .disabled(coordinator.currentSession == nil)
-                    .help("原子导出纯 Markdown 笔记至 Obsidian Vault（绝不含音频）")
-                }
-            }
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-
-            // Selectable Web Provider chips when Bridge is connected
-            if coordinator.bridgeStatus.isConnected {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(CopilotProviderID.webBridgeProviders) { provider in
-                            webProviderChip(provider)
-                        }
-                    }
-                }
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .fixedSize()
     }
 
     private func interventionPillLabel(_ level: AdvisorInterventionLevel) -> String {

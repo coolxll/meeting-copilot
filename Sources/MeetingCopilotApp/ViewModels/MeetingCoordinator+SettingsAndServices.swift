@@ -706,6 +706,9 @@ extension MeetingCoordinator {
                     isSidebarPaused = !config.effectiveFastLaneEnabled(for: draftScenario) && !defaultSlowEnabled
                 }
             }
+            if previousConfig.recordingMode != config.recordingMode && !hasExplicitDraftRecordingModeSelection {
+                draftRecordingMode = config.recordingMode
+            }
 
             if var meta = currentSession, meta.status != .ended {
                 meta.boundDirs = config.boundDirs

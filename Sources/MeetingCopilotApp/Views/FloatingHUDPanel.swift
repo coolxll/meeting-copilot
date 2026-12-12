@@ -258,6 +258,7 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
     public var onRequestCollapseFromKeyEquivalent: (@MainActor () -> Void)?
     public var onTogglePinnedOnTopKeyEquivalent: (@MainActor () -> Void)?
     public var onToggleMaximizeKeyEquivalent: (@MainActor () -> Void)?
+    public var onOpenTranscriptSearchKeyEquivalent: (@MainActor () -> Void)?
 
     private static let expandedTopBarDragZoneHeight: CGFloat = 42
     private var isStealthIdleMode: Bool = false
@@ -296,6 +297,10 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
             }
             if flags == [.command, .shift], key == "p" {
                 onTogglePinnedOnTopKeyEquivalent?()
+                return true
+            }
+            if flags == [.command], key == "f" {
+                onOpenTranscriptSearchKeyEquivalent?()
                 return true
             }
             if flags == [.command, .shift], key == "f" {

@@ -321,7 +321,7 @@ public struct NewMeetingSetupView: View {
         let isSelected = (coordinator.activeRecordingMode == mode)
         return Button {
             guard coordinator.activeRecordingMode != mode else { return }
-            Task { await coordinator.toggleRecordingMode() }
+            coordinator.selectDraftRecordingMode(mode)
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {

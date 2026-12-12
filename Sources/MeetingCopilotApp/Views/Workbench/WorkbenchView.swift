@@ -171,42 +171,8 @@ public struct WorkbenchView: View {
 
     private var topControlBar: some View {
         GeometryReader { proxy in
-            Group {
-                if proxy.size.width >= 760 {
-                    topControlBarRow
-                        .frame(width: proxy.size.width, height: proxy.size.height)
-                } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        topControlBarRow
-                            .frame(minWidth: proxy.size.width, minHeight: proxy.size.height)
-                            .padding(.trailing, 10)
-                    }
-                    .mask(
-                        HStack(spacing: 0) {
-                            LinearGradient(
-                                colors: [.clear, .black],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                            .frame(width: 8)
-                            Rectangle().fill(.black)
-                            LinearGradient(
-                                colors: [.black, .clear],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                            .frame(width: 16)
-                        }
-                    )
-                    .overlay(alignment: .trailing) {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.45))
-                            .padding(.trailing, 3)
-                            .allowsHitTesting(false)
-                    }
-                }
-            }
+            topControlBarRow(width: proxy.size.width)
+                .frame(width: proxy.size.width, height: proxy.size.height)
         }
         .frame(height: 38)
         .frame(minWidth: 0, maxWidth: .infinity)
@@ -219,11 +185,12 @@ public struct WorkbenchView: View {
         }
     }
 
-    private var topControlBarRow: some View {
+    private func topControlBarRow(width: CGFloat) -> some View {
         let mode = coordinator.workbenchSessionMode
+        let isCompact = width < 820
 
-        return HStack(spacing: 3) {
-            // Session CRUD Drawer toggle
+        return HStack(spacing: 4) {
+            // LEFT ZONE (always visible): History Drawer + Mode Badge + Title / Timer
             Button {
                 coordinator.toggleHistoryDrawer()
             } label: {
@@ -254,13 +221,9 @@ public struct WorkbenchView: View {
             .fixedSize()
             .help(coordinator.showHistoryDrawer ? "收起会话列表抽屉" : "展开会话列表（新建 / 历史 / 演练）")
 
-            // Explicit 3-State Session Mode Pill
             sessionModeBadge(for: mode)
 
-            if mode == .newDraft {
-                Spacer(minLength: 8)
-                aiEgressToggleButton(isNewDraft: true)
-            } else {
+            if mode != .newDraft {
                 TextField(
                     "输入会议标题…",
                     text: $coordinator.sessionTitleDraft
@@ -269,7 +232,7 @@ public struct WorkbenchView: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.white)
                 .focused($isTopTitleFocused)
-                .frame(minWidth: 56, idealWidth: 118, maxWidth: 170)
+                .frame(minWidth: isCompact ? 48 : 64, idealWidth: isCompact ? 90 : 124, maxWidth: isCompact ? 130 : 170)
                 .layoutPriority(0)
                 .onSubmit {
                     guard !isIMEComposing() else { return }
@@ -301,186 +264,102 @@ public struct WorkbenchView: View {
                 )
                 .fixedSize()
 
-                // Scenario picker (scoped to current session)
-                Menu {
-                    ForEach(ScenarioProfile.allCases) { profile in
-                        Button {
-                            Task { await coordinator.updateScenario(profile) }
-                        } label: {
-                            Label(
-                                profile.displayName,
-                                systemImage: coordinator.activeScenario == profile ? "checkmark" : "circle"
-                            )
-                        }
+                if !isCompact && mode != .archivedHistory {
+                    HStack(spacing: 2.5) {
+                        MicroLevelBar(
+                            level: coordinator.remoteLevel,
+                            color: .blue,
+                            active: coordinator.activeRecordingMode == .dual,
+                            height: 16
+                        )
+                        MicroLevelBar(
+                            level: coordinator.meLevel,
+                            color: .green,
+                            active: true,
+                            height: 16
+                        )
                     }
-                } label: {
-                    Text(coordinator.activeScenario.displayName)
-                        .font(.system(size: 10, weight: .medium))
-                        .lineLimit(1)
-                        .foregroundStyle(.white.opacity(0.88))
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 3)
-                        .background(Color.white.opacity(0.1), in: Capsule())
+                    .fixedSize()
+                    .help("蓝 = 对方（系统音），绿 = 我（麦克风）")
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("切换会议场景预设（当前：\(coordinator.activeScenario.displayName)）")
-
-                // Recording Mode + Microphone Selector (only for Live Recording/Paused; hidden in Archived History & Replay)
-                if mode == .live && !coordinator.isReplaySimulating {
-                Menu {
-                    Button {
-                        if coordinator.activeRecordingMode != .dual {
-                            Task { await coordinator.toggleRecordingMode() }
-                        }
-                    } label: {
-                        Label(
-                            "双轨（系统音 + 麦克风）",
-                            systemImage: coordinator.activeRecordingMode == .dual ? "checkmark" : "waveform"
-                        )
-                    }
-
-                    Button {
-                        if coordinator.activeRecordingMode != .micOnly {
-                            Task { await coordinator.toggleRecordingMode() }
-                        }
-                    } label: {
-                        Label(
-                            "仅麦克风单轨",
-                            systemImage: coordinator.activeRecordingMode == .micOnly ? "checkmark" : "mic"
-                        )
-                    }
-
-                    Divider()
-
-                    Button {
-                        Task { await coordinator.selectMicrophone(uid: "") }
-                    } label: {
-                        Label(
-                            "跟随系统默认",
-                            systemImage: coordinator.config.preferredMicrophoneUID.isEmpty ? "checkmark" : "circle"
-                        )
-                    }
-
-                    if !coordinator.availableMicrophones.isEmpty {
-                        ForEach(coordinator.availableMicrophones) { device in
-                            Button {
-                                Task { await coordinator.selectMicrophone(uid: device.uid) }
-                            } label: {
-                                Label(
-                                    workbenchMicLabel(device),
-                                    systemImage: coordinator.config.preferredMicrophoneUID == device.uid ? "checkmark" : "mic"
-                                )
-                            }
-                        }
-                    }
-
-                    Divider()
-
-                    Button {
-                        coordinator.refreshAvailableMicrophones()
-                    } label: {
-                        Label("刷新设备列表", systemImage: "arrow.clockwise")
-                    }
-
-                    Button {
-                        coordinator.selectedSettingsTab = .audioAndASR
-                        onOpenSettings()
-                    } label: {
-                        Label("打开设置测麦…", systemImage: "waveform")
-                    }
-                } label: {
-                    Text("🎙 \(coordinator.activeRecordingMode.displayName)")
-                        .font(.system(size: 10, weight: .semibold))
-                        .lineLimit(1)
-                        .foregroundStyle(coordinator.activeRecordingMode == .dual ? .cyan : .green)
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 3)
-                        .background(Color.white.opacity(0.09), in: Capsule())
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("录音模式：\(coordinator.activeRecordingMode.displayName) · 麦克风：\(coordinator.activeMicrophoneDisplayName)（点击切换双轨/纯麦或选择麦克风）")
             }
 
-            // Dual-track live micro audio meters (only relevant in New Draft & Live modes)
-            if mode != .archivedHistory {
-                HStack(spacing: 2.5) {
-                    MicroLevelBar(
-                        level: coordinator.remoteLevel,
-                        color: .blue,
-                        active: coordinator.activeRecordingMode == .dual,
-                        height: 16
-                    )
-                    MicroLevelBar(
-                        level: coordinator.meLevel,
-                        color: .green,
-                        active: true,
-                        height: 16
-                    )
+            Spacer(minLength: 4)
+
+            // CENTER ZONE (responsive): Primary recording controls + secondary controls (or compact overflow menu)
+            if mode != .newDraft {
+                recordingControls
+
+                if !isCompact {
+                    Divider()
+                        .frame(height: 14)
+                        .overlay(Color.white.opacity(0.15))
+
+                    scenarioPickerMenu
+
+                    if mode == .live && !coordinator.isReplaySimulating {
+                        recordingModeAndMicMenu
+                    }
+
+                    // ⌥B Bookmark toggle
+                    Button {
+                        coordinator.toggleBookmarkBar()
+                    } label: {
+                        HStack(spacing: 2) {
+                            Image(systemName: "bookmark.fill")
+                                .font(.system(size: 10))
+                            Text("⌥B")
+                                .font(.system(size: 10, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.yellow)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            coordinator.showBookmarkBar ? Color.yellow.opacity(0.28) : Color.yellow.opacity(0.13),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("添加人工微书签 (⌥B)")
+
+                    aiEgressToggleButton(isNewDraft: false)
+                    stealthHUDButton
+                    secondScreenButton
+
+                    Button {
+                        coordinator.toggleRightSidebarVisible()
+                    } label: {
+                        Image(systemName: "sidebar.right")
+                            .font(.system(size: 11))
+                            .foregroundStyle(coordinator.isRightSidebarVisible ? .cyan : .white.opacity(0.55))
+                            .frame(width: 22, height: 22)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help(coordinator.isRightSidebarVisible ? "收起右侧 AI 侧边栏" : "展开右侧 AI 侧边栏")
+                } else {
+                    if coordinator.aiEgressDisabled {
+                        aiEgressToggleButton(isNewDraft: false)
+                    }
+                    compactTopBarOverflowMenu(mode: mode)
                 }
-                .fixedSize()
-                .help("蓝 = 对方（系统音），绿 = 我（麦克风）")
+            } else {
+                // `.newDraft`: no duplicate "关外发" button here (kept in NewMeetingSetupView footer)
+                if !isCompact {
+                    stealthHUDButton
+                    secondScreenButton
+                } else {
+                    compactTopBarOverflowMenu(mode: mode)
+                }
             }
-
-            Spacer(minLength: 2)
-
-            // Mode-scoped Primary Action Controls
-            recordingControls
 
             Divider()
                 .frame(height: 14)
                 .overlay(Color.white.opacity(0.15))
 
-            // ⌥B Bookmark toggle
-            Button {
-                coordinator.toggleBookmarkBar()
-            } label: {
-                HStack(spacing: 2) {
-                    Image(systemName: "bookmark.fill")
-                        .font(.system(size: 10))
-                    Text("⌥B")
-                        .font(.system(size: 10, weight: .semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(.yellow)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 3.5)
-                .background(
-                    coordinator.showBookmarkBar ? Color.yellow.opacity(0.28) : Color.yellow.opacity(0.13),
-                    in: Capsule()
-                )
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help("添加人工微书签 (⌥B)")
-
-            // 「本场关闭 AI 外发」Privacy Toggle (highlighted prominently in red/amber when active)
-            aiEgressToggleButton(isNewDraft: false)
-            }
-
-            // Stealth Opacity & Click-Through Teleprompter Popover (v1.7)
-            stealthHUDButton
-
-            // Second-Screen LAN Teleprompter QR Popover (v1.7)
-            secondScreenButton
-
-            // Collapse / Expand Right Sidebar toggle (hidden in `.newDraft` setup card canvas)
-            if mode != .newDraft {
-                Button {
-                    coordinator.toggleRightSidebarVisible()
-                } label: {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 11))
-                        .foregroundStyle(coordinator.isRightSidebarVisible ? .cyan : .white.opacity(0.55))
-                        .frame(width: 22, height: 22)
-                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .help(coordinator.isRightSidebarVisible ? "收起右侧 AI 侧边栏" : "展开右侧 AI 侧边栏")
-            }
-
-            // Settings gear
+            // RIGHT ZONE (always pinned, visible even at 640pt width): Settings + Window Mode + Maximize + Collapse
             Button {
                 onOpenSettings()
             } label: {
@@ -492,7 +371,6 @@ public struct WorkbenchView: View {
             .buttonStyle(.plain)
             .help("偏好设置 (⌘,)")
 
-            // Switch between Floating HUD Mode ↔ Standard macOS Window Mode
             Button {
                 coordinator.toggleWindowPinnedOnTop()
             } label: {
@@ -522,7 +400,6 @@ public struct WorkbenchView: View {
                     : "切换为置顶浮窗模式 (⌘⇧P)"
             )
 
-            // Floating HUD fill-screen maximize toggle (hidden in Standard Window Mode where macOS Green traffic light handles Maximize/Fullscreen/Tiling)
             if coordinator.isWindowPinnedOnTop {
                 Button {
                     coordinator.toggleMaximized()
@@ -555,7 +432,6 @@ public struct WorkbenchView: View {
                 )
             }
 
-            // Collapse to Notch Pill (available in both Floating HUD and Standard Window modes)
             Button {
                 coordinator.collapseToPill()
             } label: {
@@ -570,6 +446,240 @@ public struct WorkbenchView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
+    }
+
+    private var scenarioPickerMenu: some View {
+        Menu {
+            ForEach(ScenarioProfile.allCases) { profile in
+                Button {
+                    Task { await coordinator.updateScenario(profile) }
+                } label: {
+                    Label(
+                        profile.displayName,
+                        systemImage: coordinator.activeScenario == profile ? "checkmark" : "circle"
+                    )
+                }
+            }
+        } label: {
+            Text(coordinator.activeScenario.displayName)
+                .font(.system(size: 10, weight: .medium))
+                .lineLimit(1)
+                .foregroundStyle(.white.opacity(0.88))
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 3)
+                .background(Color.white.opacity(0.1), in: Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("切换会议场景预设（当前：\(coordinator.activeScenario.displayName)）")
+    }
+
+    private var recordingModeAndMicMenu: some View {
+        Menu {
+            Button {
+                if coordinator.activeRecordingMode != .dual {
+                    Task { await coordinator.toggleRecordingMode() }
+                }
+            } label: {
+                Label(
+                    "双轨（系统音 + 麦克风）",
+                    systemImage: coordinator.activeRecordingMode == .dual ? "checkmark" : "waveform"
+                )
+            }
+
+            Button {
+                if coordinator.activeRecordingMode != .micOnly {
+                    Task { await coordinator.toggleRecordingMode() }
+                }
+            } label: {
+                Label(
+                    "仅麦克风单轨",
+                    systemImage: coordinator.activeRecordingMode == .micOnly ? "checkmark" : "mic"
+                )
+            }
+
+            Divider()
+
+            Button {
+                Task { await coordinator.selectMicrophone(uid: "") }
+            } label: {
+                Label(
+                    "跟随系统默认",
+                    systemImage: coordinator.config.preferredMicrophoneUID.isEmpty ? "checkmark" : "circle"
+                )
+            }
+
+            if !coordinator.availableMicrophones.isEmpty {
+                ForEach(coordinator.availableMicrophones) { device in
+                    Button {
+                        Task { await coordinator.selectMicrophone(uid: device.uid) }
+                    } label: {
+                        Label(
+                            workbenchMicLabel(device),
+                            systemImage: coordinator.config.preferredMicrophoneUID == device.uid ? "checkmark" : "mic"
+                        )
+                    }
+                }
+            }
+
+            Divider()
+
+            Button {
+                coordinator.refreshAvailableMicrophones()
+            } label: {
+                Label("刷新设备列表", systemImage: "arrow.clockwise")
+            }
+
+            Button {
+                coordinator.selectedSettingsTab = .audioAndASR
+                onOpenSettings()
+            } label: {
+                Label("打开设置测麦…", systemImage: "waveform")
+            }
+        } label: {
+            Text("🎙 \(coordinator.activeRecordingMode.displayName)")
+                .font(.system(size: 10, weight: .semibold))
+                .lineLimit(1)
+                .foregroundStyle(coordinator.activeRecordingMode == .dual ? .cyan : .green)
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 3)
+                .background(Color.white.opacity(0.09), in: Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("录音模式：\(coordinator.activeRecordingMode.displayName) · 麦克风：\(coordinator.activeMicrophoneDisplayName)（点击切换双轨/纯麦或选择麦克风）")
+    }
+
+    private func compactTopBarOverflowMenu(mode: MeetingCoordinator.WorkbenchSessionMode) -> some View {
+        Menu {
+            if mode != .newDraft {
+                Menu("会议场景：\(coordinator.activeScenario.displayName)") {
+                    ForEach(ScenarioProfile.allCases) { profile in
+                        Button {
+                            Task { await coordinator.updateScenario(profile) }
+                        } label: {
+                            Label(
+                                profile.displayName,
+                                systemImage: coordinator.activeScenario == profile ? "checkmark" : "circle"
+                            )
+                        }
+                    }
+                }
+
+                if mode == .live && !coordinator.isReplaySimulating {
+                    Menu("录音模式：\(coordinator.activeRecordingMode.displayName)") {
+                        Button {
+                            if coordinator.activeRecordingMode != .dual {
+                                Task { await coordinator.toggleRecordingMode() }
+                            }
+                        } label: {
+                            Label(
+                                "双轨（系统音 + 麦克风）",
+                                systemImage: coordinator.activeRecordingMode == .dual ? "checkmark" : "waveform"
+                            )
+                        }
+                        Button {
+                            if coordinator.activeRecordingMode != .micOnly {
+                                Task { await coordinator.toggleRecordingMode() }
+                            }
+                        } label: {
+                            Label(
+                                "仅麦克风单轨",
+                                systemImage: coordinator.activeRecordingMode == .micOnly ? "checkmark" : "mic"
+                            )
+                        }
+                        Divider()
+                        Button {
+                            Task { await coordinator.selectMicrophone(uid: "") }
+                        } label: {
+                            Label(
+                                "跟随系统默认",
+                                systemImage: coordinator.config.preferredMicrophoneUID.isEmpty ? "checkmark" : "circle"
+                            )
+                        }
+                        ForEach(coordinator.availableMicrophones) { device in
+                            Button {
+                                Task { await coordinator.selectMicrophone(uid: device.uid) }
+                            } label: {
+                                Label(
+                                    workbenchMicLabel(device),
+                                    systemImage: coordinator.config.preferredMicrophoneUID == device.uid ? "checkmark" : "mic"
+                                )
+                            }
+                        }
+                        Divider()
+                        Button("打开设置测麦…") {
+                            coordinator.selectedSettingsTab = .audioAndASR
+                            onOpenSettings()
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    coordinator.toggleBookmarkBar()
+                } label: {
+                    Label("添加微书签 (⌥B)", systemImage: "bookmark.fill")
+                }
+
+                Button {
+                    coordinator.toggleAIEgressDisabled()
+                } label: {
+                    Label(
+                        coordinator.aiEgressDisabled ? "恢复允许 AI 外发" : "本场关闭 AI 外发",
+                        systemImage: coordinator.aiEgressDisabled ? "shield.slash.fill" : "shield"
+                    )
+                }
+
+                Button {
+                    coordinator.toggleRightSidebarVisible()
+                } label: {
+                    Label(
+                        coordinator.isRightSidebarVisible ? "收起右侧 AI 侧边栏" : "展开右侧 AI 侧边栏",
+                        systemImage: "sidebar.right"
+                    )
+                }
+
+                Divider()
+            }
+
+            Button {
+                coordinator.toggleHideFromScreenSharing()
+            } label: {
+                Label(
+                    coordinator.isHiddenFromScreenSharing ? "关闭屏幕共享隐身" : "开启屏幕共享隐身",
+                    systemImage: coordinator.isHiddenFromScreenSharing ? "eye.slash.fill" : "eye"
+                )
+            }
+
+            Button {
+                coordinator.toggleClickThroughMode()
+            } label: {
+                Label(
+                    coordinator.isClickThroughMode ? "退出鼠标穿透模式 (⌥M)" : "开启鼠标穿透模式 (⌥M)",
+                    systemImage: "cursorarrow.click.2"
+                )
+            }
+
+            Button {
+                coordinator.toggleSecondScreenServer()
+            } label: {
+                Label(
+                    coordinator.isSecondScreenRunning ? "关闭手机第二屏参谋" : "开启手机第二屏参谋",
+                    systemImage: "iphone.radiowaves.left.and.right"
+                )
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.84))
+                .frame(width: 22, height: 22)
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("更多工具（场景 / 录音模式 / 书签 / 隐身 / 手机第二屏）")
     }
 
     private func aiEgressToggleButton(isNewDraft: Bool) -> some View {
@@ -1387,45 +1497,68 @@ public struct WorkbenchView: View {
 
     private var workspaceAndContextStrip: some View {
         HStack(spacing: 8) {
-            // Multi-directory Workspace Binding Capsules
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
+            // Multi-directory Workspace Binding Pill (opens management popover) + Capsules
+            Button {
+                if coordinator.activeBoundDirs.isEmpty {
+                    coordinator.pickBoundDirectories()
+                } else {
+                    coordinator.showBoundDirsPopover.toggle()
+                }
+            } label: {
+                HStack(spacing: 4) {
                     Image(systemName: "folder.fill")
                         .font(.system(size: 10))
-                        .foregroundStyle(.indigo.opacity(0.9))
+                        .foregroundStyle(.indigo.opacity(0.95))
+                    Text(
+                        coordinator.activeBoundDirs.isEmpty
+                            ? "+ 绑定项目目录"
+                            : "代码目录 (\(coordinator.activeBoundDirs.count))"
+                    )
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(coordinator.activeBoundDirs.isEmpty ? .white.opacity(0.6) : .white.opacity(0.9))
+                }
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 3)
+                .background(
+                    coordinator.activeBoundDirs.isEmpty ? Color.white.opacity(0.06) : Color.indigo.opacity(0.22),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            coordinator.activeBoundDirs.isEmpty ? Color.white.opacity(0.1) : Color.indigo.opacity(0.55),
+                            lineWidth: 0.7
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .popover(isPresented: $coordinator.showBoundDirsPopover, arrowEdge: .bottom) {
+                boundDirsPopoverContent
+            }
+            .onChange(of: coordinator.showBoundDirsPopover) { _, shown in
+                if !shown {
+                    coordinator.confirmClearBoundDirs = false
+                }
+            }
+            .help(
+                coordinator.activeBoundDirs.isEmpty
+                    ? "绑定本地项目目录（供 Agent 查代码）"
+                    : "点击管理已绑定目录（设为主目录 / 移除 / 追加 / 全部清空）"
+            )
 
-                    if coordinator.activeBoundDirs.isEmpty {
-                        Button {
-                            coordinator.pickBoundDirectories()
-                        } label: {
-                            Text("+ 绑定项目目录（供 Agent 查代码）")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.58))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Color.white.opacity(0.06), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    } else {
+            if !coordinator.activeBoundDirs.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
                         ForEach(Array(coordinator.activeBoundDirs.enumerated()), id: \.element) { idx, dir in
                             boundDirCapsule(path: dir, isPrimary: idx == 0)
                         }
-
-                        Button {
-                            coordinator.pickBoundDirectories()
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.8))
-                                .frame(width: 19, height: 19)
-                                .background(Color.white.opacity(0.1), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("追加绑定更多本地项目目录（多目录将作为 --add-dir 传入 agy/Claude）")
                     }
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            } else {
+                Spacer(minLength: 4)
             }
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             Divider()
                 .frame(height: 14)
@@ -1461,12 +1594,121 @@ public struct WorkbenchView: View {
             .popover(isPresented: $coordinator.showContextFilesPopover, arrowEdge: .bottom) {
                 contextFilesPopoverContent
             }
+            .onChange(of: coordinator.showContextFilesPopover) { _, shown in
+                if !shown {
+                    coordinator.confirmClearContextFiles = false
+                }
+            }
             .help("挂载纯文本 / Markdown / 源码参考文档（默认 24,000 字总预算）")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5.5)
         .frame(minWidth: 0, maxWidth: .infinity)
         .background(Color.white.opacity(0.025))
+    }
+
+    private var boundDirsPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("已绑定代码目录 (\(coordinator.activeBoundDirs.count))")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Button("+ 继续添加…") {
+                    coordinator.pickBoundDirectories()
+                }
+                .controlSize(.small)
+            }
+
+            if coordinator.activeBoundDirs.isEmpty {
+                Text("尚未绑定任何本地项目目录。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(Array(coordinator.activeBoundDirs.enumerated()), id: \.element) { idx, dir in
+                            HStack(spacing: 6) {
+                                if idx == 0 {
+                                    Text("主")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.indigo, in: Capsule())
+                                }
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(URL(fileURLWithPath: dir).lastPathComponent)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .lineLimit(1)
+                                    Text(dir)
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer(minLength: 4)
+                                if idx > 0 {
+                                    Button("设为主目录") {
+                                        coordinator.promoteBoundDirectoryToPrimary(dir)
+                                    }
+                                    .font(.system(size: 9.5))
+                                    .controlSize(.mini)
+                                    .buttonStyle(.bordered)
+                                }
+                                Button {
+                                    coordinator.removeBoundDirectory(dir)
+                                    if coordinator.activeBoundDirs.isEmpty {
+                                        coordinator.showBoundDirsPopover = false
+                                    }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(minWidth: 18, minHeight: 18)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("移除目录：\(dir)")
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 160)
+
+                Divider()
+
+                HStack {
+                    if coordinator.confirmClearBoundDirs {
+                        Text("确认清空全部目录？")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.red)
+                        Spacer()
+                        Button("取消") {
+                            coordinator.confirmClearBoundDirs = false
+                        }
+                        .controlSize(.small)
+                        Button("确认清空", role: .destructive) {
+                            coordinator.confirmClearBoundDirs = false
+                            coordinator.clearBoundDirectories()
+                            coordinator.showBoundDirsPopover = false
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                    } else {
+                        Spacer()
+                        Button("全部清空", role: .destructive) {
+                            coordinator.confirmClearBoundDirs = true
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 340)
     }
 
     private func boundDirCapsule(path: String, isPrimary: Bool) -> some View {
@@ -1582,6 +1824,36 @@ public struct WorkbenchView: View {
                     }
                 }
                 .frame(maxHeight: 160)
+
+                Divider()
+
+                HStack {
+                    if coordinator.confirmClearContextFiles {
+                        Text("确认清空全部参考文档？")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.red)
+                        Spacer()
+                        Button("取消") {
+                            coordinator.confirmClearContextFiles = false
+                        }
+                        .controlSize(.small)
+                        Button("确认清空", role: .destructive) {
+                            coordinator.confirmClearContextFiles = false
+                            coordinator.clearContextFiles()
+                            coordinator.showContextFilesPopover = false
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                    } else {
+                        Spacer()
+                        Button("全部清空", role: .destructive) {
+                            coordinator.confirmClearContextFiles = true
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                    }
+                }
             }
 
             if let skipped = coordinator.loadedContextPack?.skippedFiles, !skipped.isEmpty {

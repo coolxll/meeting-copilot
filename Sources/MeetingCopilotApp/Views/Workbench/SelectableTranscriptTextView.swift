@@ -240,6 +240,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
                         seg,
                         startedAt: sessionStartedAt,
                         highlightedRange: highlightedSequenceRange,
+                        searchQuery: searchQuery,
                         typography: typography
                     )
                     appendBuffer.append(segAttr)
@@ -298,6 +299,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
                             updatedSeg,
                             startedAt: sessionStartedAt,
                             highlightedRange: highlightedSequenceRange,
+                            searchQuery: searchQuery,
                             typography: typography
                         )
                         let newRange = NSRange(location: oldRange.location, length: replacementAttr.length)
@@ -362,6 +364,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
             bookmarks: bookmarks,
             startedAt: sessionStartedAt,
             highlightedRange: highlightedSequenceRange,
+            searchQuery: searchQuery,
             typography: typography
         )
 
@@ -617,6 +620,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         _ seg: TranscriptSegment,
         startedAt: Date,
         highlightedRange: ClosedRange<Int>?,
+        searchQuery: String,
         typography: RenderTypography
     ) -> NSAttributedString {
         let clock = MeetingCoding.formatClockTime(startedAt: startedAt, offsetSec: seg.startOffsetSec)
@@ -649,7 +653,25 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         let out = NSMutableAttributedString()
         out.append(NSAttributedString(string: "[\(clock)] ", attributes: timeAttrs))
         out.append(NSAttributedString(string: "\(seg.effectiveSpeakerDisplayName)：", attributes: speakerAttrs))
+        let bodyStart = out.length
         out.append(NSAttributedString(string: clean, attributes: bodyAttrs))
+
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedQuery.isEmpty {
+            let nsClean = clean as NSString
+            let matchBg = NSColor.systemYellow.withAlphaComponent(0.36)
+            var searchStart = 0
+            while searchStart < nsClean.length {
+                let remaining = NSRange(location: searchStart, length: nsClean.length - searchStart)
+                let found = nsClean.range(of: trimmedQuery, options: [.caseInsensitive, .diacriticInsensitive], range: remaining)
+                if found.location == NSNotFound || found.length == 0 {
+                    break
+                }
+                let attrRange = NSRange(location: bodyStart + found.location, length: found.length)
+                out.addAttribute(.backgroundColor, value: matchBg, range: attrRange)
+                searchStart = NSMaxRange(found)
+            }
+        }
         return out
     }
 
@@ -658,6 +680,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         bookmarks: [Bookmark],
         startedAt: Date,
         highlightedRange: ClosedRange<Int>?,
+        searchQuery: String,
         typography: RenderTypography
     ) -> (NSAttributedString, [SegmentCharSpan], [(chunkId: String, nsRange: NSRange, textHash: Int)], Bool) {
         let result = NSMutableAttributedString()
@@ -707,6 +730,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
                     seg,
                     startedAt: startedAt,
                     highlightedRange: highlightedRange,
+                    searchQuery: searchQuery,
                     typography: typography
                 )
                 result.append(segAttr)

@@ -15,6 +15,7 @@ public struct TranscriptColumnView: View {
 
     @FocusState private var isBookmarkFocused: Bool
     @FocusState private var isSpeakerRenameFocused: Bool
+    @FocusState private var isTranscriptSearchFocused: Bool
 
     public init(coordinator: MeetingCoordinator, onOpenSettings: @escaping () -> Void) {
         self.coordinator = coordinator
@@ -35,6 +36,11 @@ public struct TranscriptColumnView: View {
 
             headerWithSpeakerChips
             Divider().overlay(Color.white.opacity(0.08))
+
+            if coordinator.showTranscriptSearchBar {
+                transcriptSearchBar
+                Divider().overlay(Color.white.opacity(0.1))
+            }
 
             if let notice = coordinator.tingwuStatusNotice,
                !coordinator.isTingwuStreamingActive,
@@ -67,6 +73,7 @@ public struct TranscriptColumnView: View {
                             sessionStartedAt: coordinator.currentSession?.startedAt ?? Date(timeIntervalSince1970: 0),
                             transcriptRevision: coordinator.transcriptRevision,
                             preFilteredVisibleSegments: true,
+                            searchQuery: coordinator.showTranscriptSearchBar ? coordinator.transcriptSearchQuery : "",
                             isAutoScrollEnabled: coordinator.isAutoScrollEnabled,
                             scrollJumpRequest: coordinator.scrollJumpRequest,
                             highlightedSequenceRange: coordinator.highlightedSequenceRange,
@@ -128,9 +135,6 @@ public struct TranscriptColumnView: View {
             }
         }
         .animation(.easeInOut(duration: 0.16), value: coordinator.hasSelection)
-        .sheet(isPresented: speakerRenameSheetBinding) {
-            speakerRenamePopoverContent
-        }
         .onChange(of: coordinator.showBookmarkBar, initial: true) { _, shown in
             if shown {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -141,6 +145,22 @@ public struct TranscriptColumnView: View {
             } else {
                 isBookmarkFocused = false
             }
+        }
+        .onChange(of: coordinator.transcriptSearchFocusRequestToken) { _, token in
+            guard token > 0, coordinator.showTranscriptSearchBar else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                if coordinator.showTranscriptSearchBar {
+                    isTranscriptSearchFocused = true
+                }
+            }
+        }
+        .onChange(of: coordinator.showTranscriptSearchBar) { _, shown in
+            if !shown {
+                isTranscriptSearchFocused = false
+            }
+        }
+        .onChange(of: coordinator.transcriptSearchQuery) { _, _ in
+            coordinator.onTranscriptSearchQueryChanged()
         }
         .onChange(of: coordinator.hasSelection) { _, hasSel in
             if hasSel {
@@ -156,29 +176,33 @@ public struct TranscriptColumnView: View {
                 }
             } else {
                 isSpeakerRenameFocused = false
-                coordinator.renamePresentedAsSheet = false
+                coordinator.renameSpeakerAnchorSegmentId = nil
+                coordinator.renameSpeakerAnchorChipId = nil
             }
         }
     }
 
-    private var speakerRenamePopoverBinding: Binding<Bool> {
+    private func speakerRenameChipPopoverBinding(for chipId: String) -> Binding<Bool> {
         Binding(
-            get: { coordinator.showSpeakerRenamePopover && !coordinator.renamePresentedAsSheet },
+            get: {
+                coordinator.showSpeakerRenamePopover && coordinator.renameSpeakerAnchorChipId == chipId
+            },
             set: { newValue in
-                if !newValue && !coordinator.renamePresentedAsSheet {
-                    coordinator.showSpeakerRenamePopover = false
+                if !newValue && coordinator.renameSpeakerAnchorChipId == chipId {
+                    coordinator.closeSpeakerRenamePopover()
                 }
             }
         )
     }
 
-    private var speakerRenameSheetBinding: Binding<Bool> {
+    private func speakerRenameSegmentPopoverBinding(for chunkId: String) -> Binding<Bool> {
         Binding(
-            get: { coordinator.showSpeakerRenamePopover && coordinator.renamePresentedAsSheet },
+            get: {
+                coordinator.showSpeakerRenamePopover && coordinator.renameSpeakerAnchorSegmentId == chunkId
+            },
             set: { newValue in
-                if !newValue && coordinator.renamePresentedAsSheet {
-                    coordinator.showSpeakerRenamePopover = false
-                    coordinator.renamePresentedAsSheet = false
+                if !newValue && coordinator.renameSpeakerAnchorSegmentId == chunkId {
+                    coordinator.closeSpeakerRenamePopover()
                 }
             }
         )
@@ -324,6 +348,25 @@ public struct TranscriptColumnView: View {
             }
 
             Button {
+                if coordinator.showTranscriptSearchBar {
+                    coordinator.closeTranscriptSearchBar()
+                } else {
+                    coordinator.openTranscriptSearchBar()
+                }
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(coordinator.showTranscriptSearchBar ? .cyan : .white.opacity(0.62))
+                    .frame(width: 20, height: 20)
+                    .background(
+                        coordinator.showTranscriptSearchBar ? Color.cyan.opacity(0.18) : Color.clear,
+                        in: Circle()
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("页内搜索逐字稿 (⌘F)")
+
+            Button {
                 if coordinator.isAutoScrollEnabled {
                     coordinator.isAutoScrollEnabled = false
                 } else {
@@ -339,6 +382,82 @@ public struct TranscriptColumnView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
+    }
+
+    private var transcriptSearchBar: some View {
+        let trimmedQuery = coordinator.transcriptSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = coordinator.transcriptSearchMatchingChunkIds
+        let clampedIndex = matches.isEmpty ? 0 : max(0, min(coordinator.transcriptSearchMatchIndex, matches.count - 1))
+
+        return HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.55))
+
+            TextField("搜索逐字稿或发言人…", text: $coordinator.transcriptSearchQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white)
+                .focused($isTranscriptSearchFocused)
+                .onSubmit {
+                    guard !isIMEComposing() else { return }
+                    if NSEvent.modifierFlags.contains(.shift) {
+                        coordinator.previousTranscriptSearchMatch()
+                    } else {
+                        coordinator.nextTranscriptSearchMatch()
+                    }
+                }
+                .onExitCommand {
+                    coordinator.closeTranscriptSearchBar()
+                }
+
+            if !trimmedQuery.isEmpty {
+                Text(matches.isEmpty ? "无匹配" : "第 \(clampedIndex + 1) / \(matches.count) 处")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(matches.isEmpty ? Color.orange.opacity(0.9) : Color.white.opacity(0.7))
+                    .fixedSize()
+            }
+
+            Button {
+                coordinator.previousTranscriptSearchMatch()
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(matches.isEmpty ? .white.opacity(0.28) : .white.opacity(0.82))
+                    .frame(width: 20, height: 20)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(matches.isEmpty)
+            .help("上一处匹配 (⇧↩)")
+
+            Button {
+                coordinator.nextTranscriptSearchMatch()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(matches.isEmpty ? .white.opacity(0.28) : .white.opacity(0.82))
+                    .frame(width: 20, height: 20)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(matches.isEmpty)
+            .help("下一处匹配 (↩)")
+
+            Button {
+                coordinator.closeTranscriptSearchBar()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.65))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+            .help("关闭搜索条 (Esc)")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.cyan.opacity(0.08))
     }
 
     private struct SpeakerChipItem: Identifiable {
@@ -376,9 +495,6 @@ public struct TranscriptColumnView: View {
                 speakerChipsBar(chips)
             }
         }
-        .popover(isPresented: speakerRenamePopoverBinding, arrowEdge: .bottom) {
-            speakerRenamePopoverContent
-        }
     }
 
     private func speakerChipsBar(_ chips: [SpeakerChipItem]) -> some View {
@@ -396,8 +512,10 @@ public struct TranscriptColumnView: View {
                             speakerLabel: chip.rawSpeakerLabel
                         )
                         Button {
-                            coordinator.renamePresentedAsSheet = false
-                            coordinator.beginSpeakerRename(forLabel: chip.displayName)
+                            coordinator.beginSpeakerRename(
+                                forLabel: chip.displayName,
+                                anchorChipId: chip.id
+                            )
                         } label: {
                             HStack(spacing: 3.5) {
                                 Text(chip.displayName)
@@ -417,6 +535,9 @@ public struct TranscriptColumnView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .popover(isPresented: speakerRenameChipPopoverBinding(for: chip.id), arrowEdge: .bottom) {
+                            speakerRenamePopoverContent
+                        }
                         .help("点击重命名「\(chip.displayName)」并应用到本场全部")
                     }
                 }
@@ -445,7 +566,7 @@ public struct TranscriptColumnView: View {
                     coordinator.commitSpeakerRename()
                 }
                 .onExitCommand {
-                    coordinator.showSpeakerRenamePopover = false
+                    coordinator.closeSpeakerRenamePopover()
                 }
 
             if let meeting = coordinator.activeUpcomingCalendarMeeting,
@@ -724,12 +845,60 @@ public struct TranscriptColumnView: View {
         }
     }
 
+    private func highlightedSegmentText(
+        _ text: String,
+        query: String,
+        isActiveMatch: Bool
+    ) -> AttributedString {
+        var attributed = AttributedString(text)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return attributed }
+
+        let highlightColor: Color = isActiveMatch
+            ? Color.orange.opacity(0.55)
+            : Color.yellow.opacity(0.28)
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let range = text.range(
+                of: trimmed,
+                options: [.caseInsensitive, .diacriticInsensitive],
+                range: searchStart..<text.endIndex
+              ) {
+            if let attrRange = Range(range, in: attributed) {
+                attributed[attrRange].backgroundColor = highlightColor
+            }
+            searchStart = range.upperBound
+        }
+        return attributed
+    }
+
     private func segmentRow(_ seg: TranscriptSegment) -> some View {
         let startedAt = coordinator.currentSession?.startedAt ?? Date()
         let clock = MeetingCoding.formatClockTime(startedAt: startedAt, offsetSec: seg.startOffsetSec)
         let speakerColor = SpeakerVisualStyle.swiftUIColor(track: seg.speaker, speakerLabel: seg.speakerLabel)
         let isSelected = coordinator.selectedSegmentIds.contains(seg.chunkId)
         let isJumpHighlighted = coordinator.highlightedSequenceRange?.contains(seg.sequence) == true
+        let activeSearchQuery = coordinator.showTranscriptSearchBar
+            ? coordinator.transcriptSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        let isActiveSearchMatch = !activeSearchQuery.isEmpty
+            && coordinator.activeTranscriptSearchMatchChunkId == seg.chunkId
+        let isHovered = coordinator.hoveredTranscriptSegmentId == seg.chunkId
+        let canQuickCopy = seg.status != .failed
+            && seg.status != .transcribing
+            && !(seg.status == .pending && !coordinator.isSessionActive)
+            && !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        let rowFill: Color = isJumpHighlighted
+            ? Color.orange.opacity(0.22)
+            : (isSelected
+                ? Color.cyan.opacity(0.16)
+                : (isActiveSearchMatch ? Color.yellow.opacity(0.1) : Color.white.opacity(0.02)))
+        let rowStroke: Color = isJumpHighlighted
+            ? Color.orange.opacity(0.85)
+            : (isSelected
+                ? Color.cyan.opacity(0.65)
+                : (isActiveSearchMatch ? Color.yellow.opacity(0.55) : Color.clear))
 
         return HStack(alignment: .top, spacing: 7) {
             Text(clock)
@@ -739,8 +908,10 @@ public struct TranscriptColumnView: View {
                 .padding(.top, 1.5)
 
             Button {
-                coordinator.renamePresentedAsSheet = true
-                coordinator.beginSpeakerRename(forLabel: seg.effectiveSpeakerDisplayName)
+                coordinator.beginSpeakerRename(
+                    forLabel: seg.effectiveSpeakerDisplayName,
+                    anchorSegmentId: seg.chunkId
+                )
             } label: {
                 Text(seg.effectiveSpeakerDisplayName)
                     .font(.system(size: 9.5, weight: .bold))
@@ -750,69 +921,47 @@ public struct TranscriptColumnView: View {
                     .background(speakerColor.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
             }
             .buttonStyle(.plain)
+            .popover(isPresented: speakerRenameSegmentPopoverBinding(for: seg.chunkId), arrowEdge: .bottom) {
+                speakerRenamePopoverContent
+            }
             .help("点击重命名「\(seg.effectiveSpeakerDisplayName)」并应用到本场全部")
 
-            if seg.status == .failed {
-                HStack(spacing: 6) {
-                    Text("转写失败：\(seg.errorMessage ?? "网络异常")")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.orange)
-                        .lineLimit(2)
-                    Spacer(minLength: 4)
-                    Button("重试") {
-                        Task { await coordinator.retrySegment(seg.chunkId) }
-                    }
-                    .font(.system(size: 10, weight: .semibold))
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+            segmentRowBody(seg, activeSearchQuery: activeSearchQuery, isActiveSearchMatch: isActiveSearchMatch)
+
+            if canQuickCopy {
+                Button {
+                    coordinator.copyTranscriptSegment(seg, includeMetadata: false)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.7))
+                        .frame(width: 20, height: 20)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                 }
-            } else if (seg.status == .pending || seg.status == .transcribing) && !coordinator.isSessionActive {
-                HStack(spacing: 6) {
-                    Text(seg.status == .pending ? "待补传片段（未完成转写）" : "转写中断 / 待补传")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.orange.opacity(0.92))
-                        .lineLimit(2)
-                    Spacer(minLength: 4)
-                    Button("重试") {
-                        Task { await coordinator.retrySegment(seg.chunkId) }
-                    }
-                    .font(.system(size: 10, weight: .semibold))
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                }
-            } else if seg.status == .transcribing {
-                Text("转写中…")
-                    .font(.system(size: 11))
-                    .italic()
-                    .foregroundStyle(.white.opacity(0.5))
-            } else {
-                Text(seg.text)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                .buttonStyle(.plain)
+                .opacity(isHovered ? 1 : 0)
+                .allowsHitTesting(isHovered)
+                .help("复制本句原文")
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .background(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(
-                    isJumpHighlighted
-                        ? Color.orange.opacity(0.22)
-                        : (isSelected ? Color.cyan.opacity(0.16) : Color.white.opacity(0.02))
-                )
+                .fill(rowFill)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(
-                    isJumpHighlighted
-                        ? Color.orange.opacity(0.85)
-                        : (isSelected ? Color.cyan.opacity(0.65) : Color.clear),
-                    lineWidth: isJumpHighlighted ? 1.4 : 0.9
-                )
+                .strokeBorder(rowStroke, lineWidth: isJumpHighlighted ? 1.4 : 0.9)
         )
         .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                coordinator.hoveredTranscriptSegmentId = seg.chunkId
+            } else if coordinator.hoveredTranscriptSegmentId == seg.chunkId {
+                coordinator.hoveredTranscriptSegmentId = nil
+            }
+        }
         .onTapGesture {
             guard seg.isVisibleInTranscript else { return }
             let flags = NSEvent.modifierFlags
@@ -823,15 +972,78 @@ public struct TranscriptColumnView: View {
             )
         }
         .contextMenu {
+            if canQuickCopy {
+                Button {
+                    coordinator.copyTranscriptSegment(seg, includeMetadata: false)
+                } label: {
+                    Label("复制本句原文", systemImage: "doc.on.doc")
+                }
+                Button {
+                    coordinator.copyTranscriptSegment(seg, includeMetadata: true)
+                } label: {
+                    Label("复制（含时间戳与说话人）", systemImage: "doc.on.clipboard")
+                }
+                Divider()
+            }
             Button {
-                coordinator.renamePresentedAsSheet = true
-                coordinator.beginSpeakerRename(forLabel: seg.effectiveSpeakerDisplayName)
+                coordinator.beginSpeakerRename(
+                    forLabel: seg.effectiveSpeakerDisplayName,
+                    anchorSegmentId: seg.chunkId
+                )
             } label: {
                 Label("重命名发言人「\(seg.effectiveSpeakerDisplayName)」…", systemImage: "person.text.rectangle")
             }
         }
         .animation(.easeInOut(duration: 0.2), value: isJumpHighlighted)
         .animation(.easeInOut(duration: 0.12), value: isSelected)
+    }
+
+    @ViewBuilder
+    private func segmentRowBody(
+        _ seg: TranscriptSegment,
+        activeSearchQuery: String,
+        isActiveSearchMatch: Bool
+    ) -> some View {
+        if seg.status == .failed {
+            HStack(spacing: 6) {
+                Text("转写失败：\(seg.errorMessage ?? "网络异常")")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                Button("重试") {
+                    Task { await coordinator.retrySegment(seg.chunkId) }
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        } else if (seg.status == .pending || seg.status == .transcribing) && !coordinator.isSessionActive {
+            HStack(spacing: 6) {
+                Text(seg.status == .pending ? "待补传片段（未完成转写）" : "转写中断 / 待补传")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange.opacity(0.92))
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                Button("重试") {
+                    Task { await coordinator.retrySegment(seg.chunkId) }
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        } else if seg.status == .transcribing {
+            Text("转写中…")
+                .font(.system(size: 11))
+                .italic()
+                .foregroundStyle(.white.opacity(0.5))
+        } else {
+            Text(highlightedSegmentText(seg.text, query: activeSearchQuery, isActiveMatch: isActiveSearchMatch))
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.92))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func bookmarkRow(_ bm: Bookmark) -> some View {

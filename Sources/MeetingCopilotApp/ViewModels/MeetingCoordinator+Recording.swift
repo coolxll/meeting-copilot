@@ -91,7 +91,7 @@ extension MeetingCoordinator {
 
         // Session-scoped overrides: apply ONLY to this session's metadata and AudioPipelineConfiguration
         // without mutating global `config.recordingMode` or `config.defaultScenario`.
-        let effectiveMode = modeOverride ?? config.recordingMode
+        let effectiveMode = modeOverride ?? (wasPaused ? config.recordingMode : draftRecordingMode)
         let effectiveScenario = scenarioOverride
             ?? (wasPaused ? config.defaultScenario : (hasExplicitDraftScenarioSelection ? draftScenario : config.defaultScenario))
 
@@ -148,7 +148,8 @@ extension MeetingCoordinator {
             clearPreservedNewSessionDraftFields()
             createdMeta = meta
             currentSession = meta
-            showSpeakerRenamePopover = false
+            closeSpeakerRenamePopover()
+            closeTranscriptSearchBar()
             sessionTitleDraft = meta.title
             replaceTranscriptState(segments: [], bookmarks: [])
             insightCards = []

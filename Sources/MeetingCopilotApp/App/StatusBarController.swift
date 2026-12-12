@@ -344,6 +344,21 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
+        if !coordinator.isSessionActive,
+           let upcoming = coordinator.activeUpcomingCalendarMeeting,
+           upcoming.endDate > Date() {
+            let trimmedTitle = upcoming.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedTitle.isEmpty {
+                let calendarItem = makeItem(
+                    title: "📅 下一场：\(trimmedTitle)",
+                    action: #selector(handleStartUpcomingCalendarMeeting)
+                )
+                calendarItem.toolTip = "点击立即以双轨模式开始录制「\(trimmedTitle)」"
+                menu.addItem(calendarItem)
+                menu.addItem(.separator())
+            }
+        }
+
         if !coordinator.failedHotKeys.isEmpty {
             let summary: String
             if coordinator.failedHotKeys.count <= 2 {
@@ -441,6 +456,24 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                 : (coordinator.isMaximized ? "还原浮窗尺寸（窗口内 ⌘⇧F）" : "沉浸最大化浮窗（窗口内 ⌘⇧F）"),
             action: #selector(handleToggleMaximize)
         ))
+        // Consolidated Display & Stealth submenu
+        let displayStealthSubmenu = NSMenu(title: "显示与隐身")
+        displayStealthSubmenu.autoenablesItems = false
+
+        let screenShareHideItem = makeItem(
+            title: "屏幕共享隐身",
+            action: #selector(handleToggleHideFromScreenSharing)
+        )
+        screenShareHideItem.state = coordinator.isHiddenFromScreenSharing ? .on : .off
+        displayStealthSubmenu.addItem(screenShareHideItem)
+
+        let stealthNotchItem = makeItem(
+            title: "待命完全隐匿刘海",
+            action: #selector(handleToggleStealthNotchWhenIdle)
+        )
+        stealthNotchItem.state = coordinator.config.stealthNotchWhenIdle ? .on : .off
+        displayStealthSubmenu.addItem(stealthNotchItem)
+
         let clickThroughItem = makeItem(
             title: "鼠标穿透模式 (⌥M)",
             action: #selector(handleToggleClickThrough)
@@ -452,28 +485,20 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         if !canToggleClickThrough {
             clickThroughItem.toolTip = "鼠标穿透提词仅在非最大化的置顶浮窗工作台可用"
         }
-        menu.addItem(clickThroughItem)
+        displayStealthSubmenu.addItem(clickThroughItem)
 
-        let screenShareHideItem = makeItem(
-            title: "屏幕共享隐身",
-            action: #selector(handleToggleHideFromScreenSharing)
-        )
-        screenShareHideItem.state = coordinator.isHiddenFromScreenSharing ? .on : .off
-        menu.addItem(screenShareHideItem)
-
-        let stealthNotchItem = makeItem(
-            title: "待命完全隐匿刘海",
-            action: #selector(handleToggleStealthNotchWhenIdle)
-        )
-        stealthNotchItem.state = coordinator.config.stealthNotchWhenIdle ? .on : .off
-        menu.addItem(stealthNotchItem)
+        displayStealthSubmenu.addItem(.separator())
 
         let secondScreenItem = makeItem(
             title: "手机第二屏参谋",
             action: #selector(handleToggleSecondScreen)
         )
         secondScreenItem.state = coordinator.isSecondScreenRunning ? .on : .off
-        menu.addItem(secondScreenItem)
+        displayStealthSubmenu.addItem(secondScreenItem)
+
+        let displayStealthItem = NSMenuItem(title: "显示与隐身", action: nil, keyEquivalent: "")
+        displayStealthItem.submenu = displayStealthSubmenu
+        menu.addItem(displayStealthItem)
 
         menu.addItem(.separator())
         let hasSession = coordinator.currentSession != nil && coordinator.workbenchSessionMode != .newDraft
@@ -513,6 +538,21 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
         item.target = self
         return item
+    }
+
+    @objc private func handleStartUpcomingCalendarMeeting() {
+        guard let meeting = coordinator.activeUpcomingCalendarMeeting,
+              meeting.endDate > Date() else {
+            return
+        }
+        let title = meeting.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        onBringToFront?()
+        Task {
+            await coordinator.startNewSession(
+                titleOverride: title.isEmpty ? nil : title,
+                modeOverride: .dual
+            )
+        }
     }
 
     @objc private func handlePrepareNewDraft() {

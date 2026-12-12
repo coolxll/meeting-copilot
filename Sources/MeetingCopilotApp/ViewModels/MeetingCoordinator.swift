@@ -232,7 +232,14 @@ public final class MeetingCoordinator {
     @ObservationIgnored public var suppressNextTopTitleBlurCommit: Bool = false
     public var isAutoScrollEnabled: Bool = true
     public var isTextSelectionMode: Bool = false
-    public var renamePresentedAsSheet: Bool = false
+    public var renameSpeakerAnchorSegmentId: String? = nil
+    public var renameSpeakerAnchorChipId: String? = nil
+    public var showTranscriptSearchBar: Bool = false
+    public var transcriptSearchQuery: String = ""
+    public var transcriptSearchMatchIndex: Int = 0
+    public var transcriptSearchFocusRequestToken: Int = 0
+    public var hoveredTranscriptSegmentId: String? = nil
+    public var showAdvisorControlPopover: Bool = false
     @ObservationIgnored public var suppressAutoDisableUntil: Date = .distantPast
     @ObservationIgnored public var suppressAutoResumeUntil: Date = .distantPast
     public var selectedSlashIndex: Int = 0
@@ -242,6 +249,8 @@ public final class MeetingCoordinator {
     public var showSetupContextFilesPopover: Bool = false
     public var confirmClearSetupBoundDirs: Bool = false
     public var confirmClearSetupContextFiles: Bool = false
+    public var confirmClearBoundDirs: Bool = false
+    public var confirmClearContextFiles: Bool = false
     public var showBookmarkBar: Bool = false {
         didSet {
             if oldValue != showBookmarkBar {
@@ -264,6 +273,8 @@ public final class MeetingCoordinator {
     public var draftTitle: String = ""
     public var draftScenario: ScenarioProfile = .auto
     var hasExplicitDraftScenarioSelection: Bool = false
+    public var draftRecordingMode: RecordingMode = .dual
+    var hasExplicitDraftRecordingModeSelection: Bool = false
     public var draftSteeringAnchors: [SteeringAnchor] = []
     public var draftAIEgressDisabled: Bool = false
     public var setupCalendarBannerDismissed: Bool = false
@@ -557,6 +568,8 @@ public final class MeetingCoordinator {
         workbenchOpacity = AppConfig.clampWorkbenchOpacity(config.workbenchOpacity)
         activeAdvisorStance = config.defaultAdvisorStance
         activeInterventionLevel = config.advisorInterventionLevel
+        draftRecordingMode = config.recordingMode
+        hasExplicitDraftRecordingModeSelection = false
 
         let legacyPlaintextJoinURL = config.tingwuOfficialJoinURL.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
@@ -928,7 +941,13 @@ public final class MeetingCoordinator {
     }
 
     public var activeRecordingMode: RecordingMode {
-        isSessionActive ? (currentSession?.audioMode ?? config.recordingMode) : config.recordingMode
+        if isSessionActive {
+            return currentSession?.audioMode ?? config.recordingMode
+        }
+        if workbenchSessionMode == .newDraft {
+            return draftRecordingMode
+        }
+        return currentSession?.audioMode ?? config.recordingMode
     }
 
     public var activeScenario: ScenarioProfile {
@@ -983,7 +1002,7 @@ public final class MeetingCoordinator {
         }
 
         // 2. System audio / ScreenCapture permission (always checked for dual-track recording)
-        if config.recordingMode == .dual && !settingsDraft.isScreenCaptureAuthorized {
+        if activeRecordingMode == .dual && !settingsDraft.isScreenCaptureAuthorized {
             items.append(ReadinessCheckItem(
                 id: "screen_capture",
                 title: "缺少系统录屏与音频权限",
@@ -1146,7 +1165,10 @@ public final class MeetingCoordinator {
         showContextFilesPopover = false
         showBoundDirsPopover = false
         showSecondScreenPopover = false
+        showAdvisorControlPopover = false
         showSpeakerRenamePopover = false
+        renameSpeakerAnchorSegmentId = nil
+        renameSpeakerAnchorChipId = nil
         onLayoutStateChanged?()
     }
 
@@ -1231,7 +1253,10 @@ public final class MeetingCoordinator {
         showContextFilesPopover = false
         showBoundDirsPopover = false
         showSecondScreenPopover = false
+        showAdvisorControlPopover = false
         showSpeakerRenamePopover = false
+        renameSpeakerAnchorSegmentId = nil
+        renameSpeakerAnchorChipId = nil
         onClickThroughChanged?(true)
         showToast("已开启鼠标穿透提词模式（按 ⌥M 或点击菜单栏图标退出）", severity: .success)
     }

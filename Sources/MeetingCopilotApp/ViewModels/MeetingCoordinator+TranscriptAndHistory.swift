@@ -600,12 +600,24 @@ extension MeetingCoordinator {
         }
     }
 
-    public func beginSpeakerRename(forLabel label: String) {
+    public func beginSpeakerRename(
+        forLabel label: String,
+        anchorSegmentId: String? = nil,
+        anchorChipId: String? = nil
+    ) {
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         renameSpeakerTargetLabel = trimmed
         renameSpeakerDraftName = trimmed
+        renameSpeakerAnchorSegmentId = anchorSegmentId
+        renameSpeakerAnchorChipId = anchorChipId
         showSpeakerRenamePopover = true
+    }
+
+    public func closeSpeakerRenamePopover() {
+        showSpeakerRenamePopover = false
+        renameSpeakerAnchorSegmentId = nil
+        renameSpeakerAnchorChipId = nil
     }
 
     public func commitSpeakerRename() {
@@ -616,16 +628,16 @@ extension MeetingCoordinator {
             return
         }
         guard from != to else {
-            showSpeakerRenamePopover = false
+            closeSpeakerRenamePopover()
             return
         }
         guard let sessionId = currentSession?.sessionId else {
-            showSpeakerRenamePopover = false
+            closeSpeakerRenamePopover()
             showToast("当前没有可重命名的会话")
             return
         }
 
-        showSpeakerRenamePopover = false
+        closeSpeakerRenamePopover()
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -984,10 +996,105 @@ extension MeetingCoordinator {
         draftAIEgressDisabled = aiEgressDisabled
     }
 
+    // MARK: - In-Transcript Search (`⌘F`) & Quick Copy
+
+    public var transcriptSearchMatchingChunkIds: [String] {
+        let query = transcriptSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        return visibleSegments.compactMap { seg in
+            if seg.text.localizedCaseInsensitiveContains(query)
+                || seg.effectiveSpeakerDisplayName.localizedCaseInsensitiveContains(query) {
+                return seg.chunkId
+            }
+            return nil
+        }
+    }
+
+    public var activeTranscriptSearchMatchChunkId: String? {
+        let matches = transcriptSearchMatchingChunkIds
+        guard !matches.isEmpty else { return nil }
+        let clamped = max(0, min(transcriptSearchMatchIndex, matches.count - 1))
+        return matches[clamped]
+    }
+
+    public func openTranscriptSearchBar() {
+        guard workbenchSessionMode != .newDraft else {
+            showToast("开始录制或打开历史会议后可按 ⌘F 搜索逐字稿", severity: .info)
+            return
+        }
+        showTranscriptSearchBar = true
+        transcriptSearchFocusRequestToken &+= 1
+    }
+
+    public func closeTranscriptSearchBar() {
+        showTranscriptSearchBar = false
+        transcriptSearchQuery = ""
+        transcriptSearchMatchIndex = 0
+    }
+
+    public func onTranscriptSearchQueryChanged() {
+        transcriptSearchMatchIndex = 0
+        scrollToActiveTranscriptSearchMatch()
+    }
+
+    public func nextTranscriptSearchMatch() {
+        let matches = transcriptSearchMatchingChunkIds
+        guard !matches.isEmpty else { return }
+        transcriptSearchMatchIndex = (transcriptSearchMatchIndex + 1) % matches.count
+        scrollToActiveTranscriptSearchMatch()
+    }
+
+    public func previousTranscriptSearchMatch() {
+        let matches = transcriptSearchMatchingChunkIds
+        guard !matches.isEmpty else { return }
+        transcriptSearchMatchIndex = (transcriptSearchMatchIndex - 1 + matches.count) % matches.count
+        scrollToActiveTranscriptSearchMatch()
+    }
+
+    public func scrollToActiveTranscriptSearchMatch() {
+        guard let chunkId = activeTranscriptSearchMatchChunkId,
+              let seg = visibleSegments.first(where: { $0.chunkId == chunkId }) else {
+            return
+        }
+        isAutoScrollEnabled = false
+        scrollJumpRequest = ScrollJumpRequest(
+            sequenceStart: seg.sequence,
+            sequenceEnd: seg.sequence,
+            chunkId: seg.chunkId
+        )
+    }
+
+    public func copyTranscriptSegment(_ seg: TranscriptSegment, includeMetadata: Bool) {
+        let clean = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let payload: String
+        if includeMetadata {
+            let startedAt = currentSession?.startedAt ?? Date()
+            let clock = MeetingCoding.formatClockTime(startedAt: startedAt, offsetSec: seg.startOffsetSec)
+            payload = "[\(clock)] \(seg.effectiveSpeakerDisplayName)：\(clean)"
+        } else {
+            payload = clean
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(payload, forType: .string)
+        showToast(
+            includeMetadata ? "已复制本句（含时间戳与说话人）" : "已复制本句原文",
+            severity: .success
+        )
+    }
+
+    public func selectDraftRecordingMode(_ mode: RecordingMode) {
+        draftRecordingMode = mode
+        hasExplicitDraftRecordingModeSelection = true
+    }
+
     func clearPreservedNewSessionDraftFields() {
         draftTitle = ""
         draftScenario = config.defaultScenario
         hasExplicitDraftScenarioSelection = false
+        draftRecordingMode = config.recordingMode
+        hasExplicitDraftRecordingModeSelection = false
         draftSteeringAnchors = []
         draftAIEgressDisabled = false
         hasStandbyAnchorsPending = false
@@ -1048,7 +1155,8 @@ extension MeetingCoordinator {
         pendingTacticalInputFocus = false
 
         currentSession = nil
-        showSpeakerRenamePopover = false
+        closeSpeakerRenamePopover()
+        closeTranscriptSearchBar()
         replaceTranscriptState(segments: [], bookmarks: [])
         insightCards = []
         lastTingwuFinalEndOffsetByTrack = [:]
@@ -1057,6 +1165,9 @@ extension MeetingCoordinator {
         sessionTitleDraft = draftTitle
         if !hasExplicitDraftScenarioSelection {
             draftScenario = config.defaultScenario
+        }
+        if !hasExplicitDraftRecordingModeSelection {
+            draftRecordingMode = config.recordingMode
         }
         elapsedSeconds = 0
         accumulatedActiveSeconds = 0
@@ -1155,7 +1266,8 @@ extension MeetingCoordinator {
             clearSelection()
 
             currentSession = loaded.metadata
-            showSpeakerRenamePopover = false
+            closeSpeakerRenamePopover()
+            closeTranscriptSearchBar()
             replaceTranscriptState(segments: loaded.segments, bookmarks: loaded.bookmarks)
             lastTingwuFinalEndOffsetByTrack = [:]
             enqueuedBackfillChunkIds = []
