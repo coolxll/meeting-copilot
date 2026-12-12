@@ -128,6 +128,12 @@ public struct TranscriptColumnView: View {
                 blockSelectableTranscriptList
             }
 
+            if coordinator.audioPlayer.isActive {
+                Divider().overlay(Color.mint.opacity(0.28))
+                audioMiniPlayerBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             if let selection = coordinator.currentSelection {
                 Divider().overlay(Color.white.opacity(0.14))
                 selectionActionBar(selection: selection)
@@ -135,6 +141,7 @@ public struct TranscriptColumnView: View {
             }
         }
         .animation(.easeInOut(duration: 0.16), value: coordinator.hasSelection)
+        .animation(.easeInOut(duration: 0.16), value: coordinator.audioPlayer.isActive)
         .onChange(of: coordinator.showBookmarkBar, initial: true) { _, shown in
             if shown {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -884,6 +891,10 @@ public struct TranscriptColumnView: View {
         let isActiveSearchMatch = !activeSearchQuery.isEmpty
             && coordinator.activeTranscriptSearchMatchChunkId == seg.chunkId
         let isHovered = coordinator.hoveredTranscriptSegmentId == seg.chunkId
+        let isPlayingThisSegment = coordinator.audioPlayer.isActive
+            && coordinator.audioPlayer.playingSegmentId == seg.chunkId
+        let isActivelyPlayingThisSegment = isPlayingThisSegment && coordinator.audioPlayer.isPlaying
+        let canPlayAudio = coordinator.currentSessionHasLocalAudioChunks || isPlayingThisSegment
         let canQuickCopy = seg.status != .failed
             && seg.status != .transcribing
             && !(seg.status == .pending && !coordinator.isSessionActive)
@@ -891,14 +902,18 @@ public struct TranscriptColumnView: View {
 
         let rowFill: Color = isJumpHighlighted
             ? Color.orange.opacity(0.22)
-            : (isSelected
-                ? Color.cyan.opacity(0.16)
-                : (isActiveSearchMatch ? Color.yellow.opacity(0.1) : Color.white.opacity(0.02)))
+            : (isPlayingThisSegment
+                ? Color.mint.opacity(0.14)
+                : (isSelected
+                    ? Color.cyan.opacity(0.16)
+                    : (isActiveSearchMatch ? Color.yellow.opacity(0.1) : Color.white.opacity(0.02))))
         let rowStroke: Color = isJumpHighlighted
             ? Color.orange.opacity(0.85)
-            : (isSelected
-                ? Color.cyan.opacity(0.65)
-                : (isActiveSearchMatch ? Color.yellow.opacity(0.55) : Color.clear))
+            : (isPlayingThisSegment
+                ? Color.mint.opacity(0.68)
+                : (isSelected
+                    ? Color.cyan.opacity(0.65)
+                    : (isActiveSearchMatch ? Color.yellow.opacity(0.55) : Color.clear)))
 
         return HStack(alignment: .top, spacing: 7) {
             Text(clock)
@@ -927,6 +942,25 @@ public struct TranscriptColumnView: View {
             .help("点击重命名「\(seg.effectiveSpeakerDisplayName)」并应用到本场全部")
 
             segmentRowBody(seg, activeSearchQuery: activeSearchQuery, isActiveSearchMatch: isActiveSearchMatch)
+
+            if canPlayAudio {
+                Button {
+                    Task { await coordinator.togglePlayback(for: seg) }
+                } label: {
+                    Image(systemName: isActivelyPlayingThisSegment ? "pause.fill" : "play.fill")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(isPlayingThisSegment ? Color.mint : Color.white.opacity(0.75))
+                        .frame(width: 20, height: 20)
+                        .background(
+                            isPlayingThisSegment ? Color.mint.opacity(0.2) : Color.white.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .opacity((isHovered || isPlayingThisSegment) ? 1 : 0)
+                .allowsHitTesting(isHovered || isPlayingThisSegment)
+                .help(isActivelyPlayingThisSegment ? "暂停回听" : "回听本句原音")
+            }
 
             if canQuickCopy {
                 Button {
@@ -972,6 +1006,17 @@ public struct TranscriptColumnView: View {
             )
         }
         .contextMenu {
+            if canPlayAudio {
+                Button {
+                    Task { await coordinator.togglePlayback(for: seg) }
+                } label: {
+                    Label(
+                        isActivelyPlayingThisSegment ? "暂停回听" : "回听本句原音",
+                        systemImage: isActivelyPlayingThisSegment ? "pause.fill" : "play.fill"
+                    )
+                }
+                Divider()
+            }
             if canQuickCopy {
                 Button {
                     coordinator.copyTranscriptSegment(seg, includeMetadata: false)
@@ -995,7 +1040,122 @@ public struct TranscriptColumnView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: isJumpHighlighted)
+        .animation(.easeInOut(duration: 0.14), value: isPlayingThisSegment)
         .animation(.easeInOut(duration: 0.12), value: isSelected)
+    }
+
+    // MARK: - Local Audio Slice Mini Player Bar
+
+    private var audioMiniPlayerBar: some View {
+        let player = coordinator.audioPlayer
+        let duration = max(0.1, player.durationSec)
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.mint)
+                    Text(player.speakerDisplayName.isEmpty ? "原音回听" : player.speakerDisplayName)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.mint)
+                        .lineLimit(1)
+                    if !player.segmentTimestampLabel.isEmpty {
+                        Text(player.segmentTimestampLabel)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.mint.opacity(0.14), in: Capsule())
+
+                Button {
+                    player.togglePlayPause()
+                } label: {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 22, height: 22)
+                        .background(Color.mint.opacity(0.75), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help(player.isPlaying ? "暂停" : "播放")
+
+                Button {
+                    player.skip(by: -5)
+                } label: {
+                    Image(systemName: "gobackward.5")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help("后退 5 秒")
+
+                Slider(
+                    value: Binding(
+                        get: { min(max(0, player.currentTimeSec), duration) },
+                        set: { player.seek(to: $0) }
+                    ),
+                    in: 0...duration
+                )
+                .controlSize(.mini)
+                .tint(.mint)
+                .frame(minWidth: 60)
+
+                Text("\(SessionAudioPlayer.formatShortTime(player.currentTimeSec))/\(SessionAudioPlayer.formatShortTime(player.durationSec))")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.68))
+                    .fixedSize()
+
+                Button {
+                    player.skip(by: 5)
+                } label: {
+                    Image(systemName: "goforward.5")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help("前进 5 秒")
+
+                Button {
+                    player.cyclePlaybackRate()
+                } label: {
+                    Text(player.playbackRateLabel)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.1), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help("切换倍速（1.0x / 1.5x / 2.0x）")
+
+                Button {
+                    player.stop()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.plain)
+                .help("关闭回听并释放音频")
+            }
+
+            if let notice = player.statusNotice, !notice.isEmpty {
+                Text(notice)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.black.opacity(0.32))
     }
 
     @ViewBuilder

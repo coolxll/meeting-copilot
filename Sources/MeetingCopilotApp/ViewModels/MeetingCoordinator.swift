@@ -56,6 +56,18 @@ public enum RightPaneTab: String, CaseIterable, Equatable, Sendable {
     case summary
 }
 
+public enum FocusModeCardItem: Identifiable {
+    case liveQA(CopilotCard)
+    case insight(InsightCard)
+
+    public var id: String {
+        switch self {
+        case .liveQA(let card): return "live_qa_\(card.id)"
+        case .insight(let card): return "insight_\(card.id)"
+        }
+    }
+}
+
 public enum ReadinessActionKind: Equatable, Sendable {
     case requestMicrophonePermission
     case openMicrophonePrivacySettings
@@ -195,6 +207,9 @@ public final class MeetingCoordinator {
     // Session & Recording state
     public let clockState = MeetingClockState()
     public let settingsDraft = SettingsDraftState()
+    public let audioPlayer = SessionAudioPlayer()
+    @ObservationIgnored var cachedAudioManifestSessionId: String? = nil
+    @ObservationIgnored var cachedAudioManifestEntries: [AudioChunkManifestEntry] = []
     public var config: AppConfig = AppConfig()
     public var currentSession: SessionMetadata?
     public var segments: [TranscriptSegment] = []
@@ -368,7 +383,17 @@ public final class MeetingCoordinator {
     var bridgePairingToken: String = ""
     public var bridgeTokenAvailable: Bool = false
     public var lastRejectedExtensionId: String?
-    public var liveQACard: CopilotCard?
+    public var liveQACard: CopilotCard? {
+        didSet {
+            if let current = liveQACard, oldValue?.id != current.id {
+                if focusModeCardIndex == 0 {
+                    focusModeCardIndex = 0
+                }
+            } else if liveQACard == nil && oldValue != nil {
+                clampFocusModeCardIndex()
+            }
+        }
+    }
     public var selectedProviderTabByCard: [String: CopilotProviderID] = [:]
     public var isCopilotRequestInFlight: Bool = false
     public var lastQARetryContext: PendingQARetryContext?
@@ -376,6 +401,8 @@ public final class MeetingCoordinator {
     public var lastSummaryResult: PostMeetingSummaryResult?
     public var currentSummaryMarkdown: String? = nil
     public var rightPaneTab: RightPaneTab = .cards
+    public var isCardFocusMode: Bool = false
+    public var focusModeCardIndex: Int = 0
     public var expiredAudioCandidates: [ExpiredAudioCandidate] = []
     public var isManagingAudioRetention: Bool = false
     public var expiredAudioBannerDismissed: Bool = false
@@ -823,6 +850,7 @@ public final class MeetingCoordinator {
         await knowledgeIndex.clear()
         knowledgeIndexedChunkCount = 0
         knowledgeIndexedFileCount = 0
+        stopAudioPlaybackAndClearManifestCache()
         await stopMicrophoneTest()
         await stopReplaySimulationInternal(showToastMessage: false)
         cancelInFlightSessionTasks()

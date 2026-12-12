@@ -1310,6 +1310,8 @@ extension MeetingCoordinator {
             return
         }
 
+        stopAudioPlaybackAndClearManifestCache()
+        focusModeCardIndex = 0
         cancelInFlightSessionTasks()
         resetIncomingQuestionDetectorState()
         clearNotchTacticalTicker()
@@ -1427,6 +1429,8 @@ extension MeetingCoordinator {
             // Preserve unsaved New Meeting Setup draft before switching into historical session view.
             captureCurrentNewSessionDraft()
 
+            stopAudioPlaybackAndClearManifestCache()
+            focusModeCardIndex = 0
             cancelInFlightSessionTasks()
             resetIncomingQuestionDetectorState()
             clearNotchTacticalTicker()
@@ -1504,6 +1508,10 @@ extension MeetingCoordinator {
             ?? (currentSession?.sessionId == sessionId ? currentSession?.title : nil)
             ?? sessionId
 
+        if audioPlayer.isActive && currentSession?.sessionId == sessionId {
+            stopAudioPlaybackAndClearManifestCache()
+        }
+
         do {
             try await store.deleteSession(sessionId: sessionId, moveToTrash: true)
         } catch {
@@ -1553,4 +1561,58 @@ extension MeetingCoordinator {
         NSWorkspace.shared.open(dir)
     }
 
+    // MARK: - Local Audio Slice Playback (声文同步回听)
+
+    func stopAudioPlaybackAndClearManifestCache() {
+        audioPlayer.stop()
+        cachedAudioManifestSessionId = nil
+        cachedAudioManifestEntries = []
+    }
+
+    public func togglePlayback(for segment: TranscriptSegment) async {
+        if audioPlayer.isActive && audioPlayer.playingSegmentId == segment.chunkId {
+            audioPlayer.togglePlayPause()
+            return
+        }
+
+        guard let session = currentSession else {
+            showToast("原音已清理或归档，无法回听", severity: .warning)
+            return
+        }
+
+        let manifest: [AudioChunkManifestEntry]
+        if !isSessionActive && cachedAudioManifestSessionId == session.sessionId {
+            manifest = cachedAudioManifestEntries
+        } else {
+            let loaded = (try? await store.loadAudioChunkManifest(sessionId: session.sessionId)) ?? []
+            cachedAudioManifestSessionId = session.sessionId
+            cachedAudioManifestEntries = loaded
+            manifest = loaded
+        }
+
+        let sessionDir = await store.sessionDirectory(for: session.sessionId)
+        guard let slice = AudioPlaybackSliceResolver.resolve(
+            for: segment,
+            sessionDirectory: sessionDir,
+            manifest: manifest
+        ) else {
+            showToast("原音已清理或归档，无法回听", severity: .warning)
+            return
+        }
+
+        let timestampLabel = MeetingCoding.formatClockTime(
+            startedAt: session.startedAt,
+            offsetSec: segment.startOffsetSec
+        )
+        do {
+            try audioPlayer.play(
+                slice: slice,
+                segmentId: segment.chunkId,
+                speakerDisplayName: segment.effectiveSpeakerDisplayName,
+                timestampLabel: timestampLabel
+            )
+        } catch {
+            showToast("音频回听失败：\(error.localizedDescription)", severity: .error)
+        }
+    }
 }

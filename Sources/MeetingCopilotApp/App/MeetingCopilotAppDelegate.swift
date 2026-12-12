@@ -74,6 +74,16 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         panel.onOpenTranscriptSearchKeyEquivalent = { [weak self] in
             self?.coordinator.openTranscriptSearchBar()
         }
+        panel.isCardFocusModeActive = { [weak self] in
+            guard let self else { return false }
+            return self.coordinator.isCardFocusMode && self.coordinator.rightPaneTab == .cards
+        }
+        panel.onFocusModeStepNewerKeyEquivalent = { [weak self] in
+            self?.coordinator.focusModeStepNewer()
+        }
+        panel.onFocusModeStepOlderKeyEquivalent = { [weak self] in
+            self?.coordinator.focusModeStepOlder()
+        }
         // Keep the fail-closed HUD panel hidden until bootstrap() loads config.json so
         // screen-share stealth and stealthNotchWhenIdle are respected with zero startup flash.
         self.hudPanel = panel
@@ -673,6 +683,38 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
+        // View Menu
+        let viewMenuItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "视图")
+        let toggleFocusModeItem = NSMenuItem(
+            title: "切换提词专注态",
+            action: #selector(toggleCardFocusModeFromMenu),
+            keyEquivalent: ""
+        )
+        toggleFocusModeItem.target = self
+        viewMenu.addItem(toggleFocusModeItem)
+
+        let focusNewerItem = NSMenuItem(
+            title: "上一条提词卡片",
+            action: #selector(focusModeStepNewerFromMenu),
+            keyEquivalent: "["
+        )
+        focusNewerItem.keyEquivalentModifierMask = [.command]
+        focusNewerItem.target = self
+        viewMenu.addItem(focusNewerItem)
+
+        let focusOlderItem = NSMenuItem(
+            title: "下一条提词卡片",
+            action: #selector(focusModeStepOlderFromMenu),
+            keyEquivalent: "]"
+        )
+        focusOlderItem.keyEquivalentModifierMask = [.command]
+        focusOlderItem.target = self
+        viewMenu.addItem(focusOlderItem)
+
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
+
         // Window Menu
         let windowMenuItem = NSMenuItem()
         let windowMenu = NSMenu(title: "窗口")
@@ -754,6 +796,18 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
 
     @objc private func toggleMaximizeFromMenu() {
         coordinator.toggleMaximized()
+    }
+
+    @objc private func toggleCardFocusModeFromMenu() {
+        coordinator.toggleCardFocusMode()
+    }
+
+    @objc private func focusModeStepNewerFromMenu() {
+        coordinator.focusModeStepNewer()
+    }
+
+    @objc private func focusModeStepOlderFromMenu() {
+        coordinator.focusModeStepOlder()
     }
 
     public func openSettingsWindow() {

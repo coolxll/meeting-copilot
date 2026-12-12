@@ -74,6 +74,8 @@ extension MeetingCoordinator {
             onLayoutStateChanged?()
         }
 
+        stopAudioPlaybackAndClearManifestCache()
+        focusModeCardIndex = 0
         await stopSecondScreenServerForSessionBoundary()
         await stopMicrophoneTest()
         if isReplaySimulating {
@@ -265,6 +267,7 @@ extension MeetingCoordinator {
         guard recordingState == .paused, var meta = currentSession else { return }
         recordingState = .starting
 
+        stopAudioPlaybackAndClearManifestCache()
         await stopMicrophoneTest()
         if committedASRTokenLoadFailed
             || (config.asrStreamingBackend == .tingwuOpenAPI && committedTingwuOfficialJoinURLLoadFailed) {

@@ -2007,6 +2007,72 @@ extension MeetingCoordinator {
             }
             return lhs.id > rhs.id
         }
+        clampFocusModeCardIndex()
+    }
+
+    // MARK: - Teleprompter Card Focus Mode (会中提词专注态)
+
+    public var focusModeCards: [FocusModeCardItem] {
+        var items: [FocusModeCardItem] = []
+        if let live = liveQACard {
+            items.append(.liveQA(live))
+        }
+
+        var seenIds: Set<String> = []
+        let sortedInsights = cachedNonDownvotedInsightCards.sorted { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt {
+                return lhs.createdAt > rhs.createdAt
+            }
+            let lhsIsP0 = (lhs.kind == .caution && lhs.priority == .p0)
+            let rhsIsP0 = (rhs.kind == .caution && rhs.priority == .p0)
+            if lhsIsP0 != rhsIsP0 {
+                return lhsIsP0
+            }
+            return lhs.id > rhs.id
+        }
+        for card in sortedInsights where seenIds.insert(card.id).inserted {
+            items.append(.insight(card))
+        }
+        return items
+    }
+
+    public func toggleCardFocusMode() {
+        isCardFocusMode.toggle()
+        if isCardFocusMode {
+            rightPaneTab = .cards
+            focusModeCardIndex = 0
+        }
+    }
+
+    public func focusModeStepOlder() {
+        guard isCardFocusMode && rightPaneTab == .cards else { return }
+        let count = focusModeCards.count
+        guard count > 0 else {
+            focusModeCardIndex = 0
+            return
+        }
+        focusModeCardIndex = min(count - 1, max(0, focusModeCardIndex) + 1)
+    }
+
+    public func focusModeStepNewer() {
+        guard isCardFocusMode && rightPaneTab == .cards else { return }
+        let count = focusModeCards.count
+        guard count > 0 else {
+            focusModeCardIndex = 0
+            return
+        }
+        focusModeCardIndex = max(0, min(count - 1, focusModeCardIndex) - 1)
+    }
+
+    func clampFocusModeCardIndex() {
+        let count = focusModeCards.count
+        if count == 0 {
+            focusModeCardIndex = 0
+        } else if focusModeCardIndex >= count {
+            focusModeCardIndex = count - 1
+        } else if focusModeCardIndex < 0 {
+            focusModeCardIndex = 0
+        }
     }
 
     func makeSidebarWebEvaluator() -> SidebarWebEvaluator {

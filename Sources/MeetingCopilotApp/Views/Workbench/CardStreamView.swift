@@ -25,6 +25,29 @@ public struct CardStreamView: View {
 
             if coordinator.rightPaneTab == .summary {
                 SummaryDocumentView(coordinator: coordinator)
+            } else if coordinator.isCardFocusMode {
+                focusModeTeleprompterView
+
+                if let incomingQuestion = coordinator.pendingIncomingQuestion {
+                    Divider().overlay(Color.orange.opacity(0.35))
+                    incomingQuestionBanner(incomingQuestion)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if let screenSnapshot = coordinator.pendingScreenSnapshot {
+                    Divider().overlay(Color.cyan.opacity(0.28))
+                    pendingScreenContextStrip(screenSnapshot)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if shouldShowSlashRecipeAutocomplete {
+                    Divider().overlay(Color.cyan.opacity(0.24))
+                    slashRecipeAutocompleteStrip
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                Divider().overlay(Color.white.opacity(0.12))
+                tacticalAdvisorDock
             } else {
                 if coordinator.canGeneratePostMeetingSummary || coordinator.canRefineOffline {
                     postMeetingSummaryBar
@@ -125,14 +148,45 @@ public struct CardStreamView: View {
                     .overlay(Color.white.opacity(0.14))
                     .padding(.horizontal, 2)
 
-                HStack(spacing: 3) {
-                    filterChip(label: "全部", kind: nil, tint: .white)
-                    filterChip(label: InsightCard.Kind.concept.displayName, kind: .concept, tint: .blue)
-                    filterChip(label: InsightCard.Kind.caution.displayName, kind: .caution, tint: .orange)
-                    filterChip(label: InsightCard.Kind.extension.displayName, kind: .extension, tint: .purple)
-                    filterChip(label: InsightCard.Kind.qa.displayName, kind: .qa, tint: .teal)
+                Button {
+                    coordinator.toggleCardFocusMode()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: coordinator.isCardFocusMode ? "list.bullet" : "scope")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(coordinator.isCardFocusMode ? "全部" : "专注")
+                            .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(coordinator.isCardFocusMode ? .white : .white.opacity(0.72))
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 3)
+                    .background(
+                        coordinator.isCardFocusMode ? Color.teal.opacity(0.68) : Color.white.opacity(0.08),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                coordinator.isCardFocusMode ? Color.teal.opacity(0.9) : Color.white.opacity(0.12),
+                                lineWidth: 0.7
+                            )
+                    )
                 }
-                .layoutPriority(1)
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help(coordinator.isCardFocusMode ? "退出提词专注态，恢复全部卡片流" : "开启会中提词专注态（仅展示最新单卡，⌘[ / ⌘] 翻页）")
+
+                if !coordinator.isCardFocusMode {
+                    HStack(spacing: 3) {
+                        filterChip(label: "全部", kind: nil, tint: .white)
+                        filterChip(label: InsightCard.Kind.concept.displayName, kind: .concept, tint: .blue)
+                        filterChip(label: InsightCard.Kind.caution.displayName, kind: .caution, tint: .orange)
+                        filterChip(label: InsightCard.Kind.extension.displayName, kind: .extension, tint: .purple)
+                        filterChip(label: InsightCard.Kind.qa.displayName, kind: .qa, tint: .teal)
+                    }
+                    .layoutPriority(1)
+                }
             }
 
             Spacer(minLength: 4)
@@ -691,6 +745,268 @@ public struct CardStreamView: View {
     }
 
     // MARK: - Card Stream
+
+    // MARK: - Teleprompter Focus Mode View (会中提词专注态)
+
+    private var focusModeTeleprompterView: some View {
+        let items = coordinator.focusModeCards
+        let total = items.count
+        let clampedIndex = total > 0 ? min(max(0, coordinator.focusModeCardIndex), total - 1) : 0
+        let activeItem: FocusModeCardItem? = total > 0 ? items[clampedIndex] : nil
+
+        return VStack(spacing: 0) {
+            if let activeItem {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        switch activeItem {
+                        case .liveQA(let card):
+                            focusModeLiveQACard(card)
+                        case .insight(let card):
+                            focusModeInsightCard(card)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                Divider().overlay(Color.white.opacity(0.08))
+
+                // Compact Focus Mode bottom navigation bar
+                HStack(spacing: 8) {
+                    Button {
+                        coordinator.focusModeStepNewer()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("上一条 (⌘[)")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(clampedIndex > 0 ? .white.opacity(0.9) : .white.opacity(0.3))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(clampedIndex > 0 ? 0.09 : 0.03), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(clampedIndex <= 0)
+
+                    Spacer(minLength: 4)
+
+                    Text("\(clampedIndex + 1) / \(total)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.75))
+
+                    if case .insight(let card) = activeItem {
+                        Button {
+                            coordinator.jumpToCardAnchor(card)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.uturn.left")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text("跳回原话")
+                                    .font(.system(size: 10, weight: .medium))
+                            }
+                            .foregroundStyle(.cyan.opacity(0.9))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(Color.cyan.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("高亮回跳左栏对应原话")
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        coordinator.focusModeStepOlder()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("下一条 (⌘])")
+                                .font(.system(size: 10, weight: .semibold))
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundStyle(clampedIndex < total - 1 ? .white.opacity(0.9) : .white.opacity(0.3))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(clampedIndex < total - 1 ? 0.09 : 0.03), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(clampedIndex >= total - 1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color.black.opacity(0.2))
+            } else {
+                VStack(spacing: 10) {
+                    Spacer()
+                    Image(systemName: "scope")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.teal.opacity(0.7))
+                    Text("提词专注态已开启")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                    Text("最新参谋结论、P0 风险提示与流式问答将自动置顶展示于此，按 ⌘[ / ⌘] 可切换历史提词。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.58))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func focusModeLiveQACard(_ card: CopilotCard) -> some View {
+        let activeTab = coordinator.selectedTab(for: card)
+        let response = card.responses[activeTab]
+        let hasAnyStreaming = card.providers.contains { card.responses[$0]?.isStreaming == true }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(hasAnyStreaming ? "流式提词" : "最新问答")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.teal.opacity(0.82), in: Capsule())
+
+                Text(card.title)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+
+                Spacer()
+
+                if coordinator.isCopilotRequestInFlight {
+                    Button {
+                        coordinator.cancelLiveQARequest()
+                    } label: {
+                        Text("取消")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if card.providers.count > 1 {
+                HStack(spacing: 5) {
+                    ForEach(card.providers) { p in
+                        let selected = p == activeTab
+                        Button {
+                            coordinator.selectTab(p, for: card)
+                        } label: {
+                            Text(p.displayName)
+                                .font(.system(size: 10.5, weight: selected ? .bold : .medium))
+                                .foregroundStyle(selected ? .white : .white.opacity(0.62))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(selected ? Color.white.opacity(0.18) : Color.white.opacity(0.05), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if let errorMsg = response?.errorMessage, !errorMsg.isEmpty {
+                Text(errorMsg)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let text = response?.text, !text.isEmpty {
+                MarkdownContentView(markdown: text, baseFontSize: 14.0, textOpacity: 0.96)
+                    .lineSpacing(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if response?.isStreaming == true {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("\(activeTab.displayName) 正在生成提词…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.72))
+                }
+                .padding(.vertical, 8)
+            }
+        }
+        .padding(16)
+        .background(Color.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.teal.opacity(0.55), lineWidth: 1.1)
+        )
+    }
+
+    private func focusModeInsightCard(_ card: InsightCard) -> some View {
+        let badgeColor = kindColor(card.kind)
+        let isP0Caution = (card.kind == .caution && card.priority == .p0)
+        let startedAt = coordinator.currentSession?.startedAt ?? card.createdAt
+        let clock = MeetingCoding.formatClockTime(startedAt: startedAt, offsetSec: card.anchor.startOffsetSec)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text(card.kind.displayName)
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(badgeColor.opacity(0.88), in: Capsule())
+
+                if card.kind == .caution, let priority = card.priority {
+                    priorityBadge(priority)
+                }
+
+                Spacer()
+
+                Text(clock)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.58))
+
+                Button {
+                    coordinator.copyInsightCard(card)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.white.opacity(0.7))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("复制提词内容")
+            }
+
+            Text(card.title)
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+
+            MarkdownContentView(markdown: card.body, baseFontSize: 14.0, textOpacity: 0.96)
+                .lineSpacing(4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16)
+        .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    isP0Caution
+                        ? Color.red.opacity(0.72)
+                        : (card.kind == .caution ? Color.orange.opacity(0.5) : Color.white.opacity(0.14)),
+                    lineWidth: isP0Caution ? 1.2 : 0.9
+                )
+        )
+    }
 
     private var cardListScrollView: some View {
         ScrollViewReader { proxy in

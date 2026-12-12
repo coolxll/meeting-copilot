@@ -259,6 +259,9 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
     public var onTogglePinnedOnTopKeyEquivalent: (@MainActor () -> Void)?
     public var onToggleMaximizeKeyEquivalent: (@MainActor () -> Void)?
     public var onOpenTranscriptSearchKeyEquivalent: (@MainActor () -> Void)?
+    public var isCardFocusModeActive: (@MainActor () -> Bool)?
+    public var onFocusModeStepNewerKeyEquivalent: (@MainActor () -> Void)?
+    public var onFocusModeStepOlderKeyEquivalent: (@MainActor () -> Void)?
 
     private static let expandedTopBarDragZoneHeight: CGFloat = 42
     private var isStealthIdleMode: Bool = false
@@ -305,6 +308,14 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
             }
             if flags == [.command, .shift], key == "f" {
                 onToggleMaximizeKeyEquivalent?()
+                return true
+            }
+            if flags == [.command], key == "[", isCardFocusModeActive?() == true {
+                onFocusModeStepNewerKeyEquivalent?()
+                return true
+            }
+            if flags == [.command], key == "]", isCardFocusModeActive?() == true {
+                onFocusModeStepOlderKeyEquivalent?()
                 return true
             }
         }
