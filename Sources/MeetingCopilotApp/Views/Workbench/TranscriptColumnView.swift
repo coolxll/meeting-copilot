@@ -80,6 +80,14 @@ public struct TranscriptColumnView: View {
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+                        if coordinator.visibleSegments.isEmpty
+                            && coordinator.bookmarks.isEmpty
+                            && coordinator.sortedLiveDraftCaptions.isEmpty {
+                            emptyTranscriptPlaceholder
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                                .allowsHitTesting(false)
+                        }
+
                         if !coordinator.isAutoScrollEnabled && !coordinator.visibleSegments.isEmpty {
                             Button {
                                 coordinator.enableAutoScroll()
@@ -660,10 +668,37 @@ public struct TranscriptColumnView: View {
             EmptyView()
 
         case .live:
+            let hasMeSignal = coordinator.meLevel > 0.015
+            let hasRemoteSignal = coordinator.remoteLevel > 0.015
+            let hasActiveSignal = coordinator.isRecording && (hasMeSignal || hasRemoteSignal)
+            let liveTitle: String = {
+                if coordinator.isPaused {
+                    return "录制已暂停 · 点击顶部「继续」恢复转写"
+                }
+                if hasMeSignal && hasRemoteSignal {
+                    return "正在收音（我 + 对方），实时转写中…"
+                }
+                if hasMeSignal {
+                    return "正在收音（我），实时转写中…"
+                }
+                if hasRemoteSignal {
+                    return "正在收音（对方），实时转写中…"
+                }
+                return "正在监听音频输入，说话后即出实时字幕…"
+            }()
             VStack(spacing: 6) {
-                Text("正在等待语音输入…")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.62))
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(
+                            coordinator.isPaused
+                                ? Color.orange.opacity(0.85)
+                                : (hasActiveSignal ? Color.mint : Color.white.opacity(0.32))
+                        )
+                        .frame(width: 7, height: 7)
+                    Text(liveTitle)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(hasActiveSignal ? .white.opacity(0.85) : .white.opacity(0.62))
+                }
                 Text("点击 / Shift+点击选中对话块，或切换「划词模式」跨段拖选，即可一键提问或直抛 Agent。")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.white.opacity(0.38))
@@ -1181,6 +1216,15 @@ public struct TranscriptColumnView: View {
                 .font(.system(size: 10, weight: .semibold))
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
+                .controlSize(.mini)
+            } else if case .asrServiceUnavailable = warning {
+                Button("前往设置") {
+                    coordinator.selectedSettingsTab = .audioAndASR
+                    onOpenSettings()
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(.indigo)
                 .controlSize(.mini)
             }
 

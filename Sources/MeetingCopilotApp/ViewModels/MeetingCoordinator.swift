@@ -465,10 +465,13 @@ public final class MeetingCoordinator {
 
     var activeTingwuSession: TingwuStreamingSession?
     var activeTingwuGeneration: UInt64 = 0
+    var activeASRHubPreview: ASRHubLivePreviewManager?
+    var activeASRHubPreviewGeneration: UInt64 = 0
     @ObservationIgnored var lastTingwuFinalEndOffsetByTrack: [SpeakerTrack: Double] = [:]
     @ObservationIgnored var enqueuedBackfillChunkIds: Set<String> = []
     @ObservationIgnored var historicalRecoverableDebounceTask: Task<Void, Never>?
     let activeTingwuForwarderLock = OSAllocatedUnfairLock<TingwuStreamingSession?>(initialState: nil)
+    let activeASRHubPreviewLock = OSAllocatedUnfairLock<ASRHubLivePreviewManager?>(initialState: nil)
     let tingwuTicketSourceLock = OSAllocatedUnfairLock<TingwuTicketSourceKind>(initialState: .auto)
     var activeOfflineRefinementTask: Task<Void, Never>?
     var activeOfflineRefinementGeneration: Int = 0

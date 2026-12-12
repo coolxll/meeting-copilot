@@ -433,6 +433,79 @@ extension MeetingCoordinator {
         }
     }
 
+    func stopASRHubLivePreview() async {
+        activeASRHubPreviewGeneration &+= 1
+        activeASRHubPreviewLock.withLock { $0 = nil }
+        let preview = activeASRHubPreview
+        activeASRHubPreview = nil
+        if !isTingwuStreamingActive {
+            liveDraftCaptions = [:]
+        }
+        if let preview {
+            await preview.stop()
+        }
+    }
+
+    func startASRHubLivePreviewProbe(for sessionId: String) {
+        let probeBaseURL = config.asrBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !probeBaseURL.isEmpty else { return }
+        let probeToken = committedASRToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let probeProvider = config.asrProvider
+        activeASRHubPreviewGeneration &+= 1
+        let previewGeneration = activeASRHubPreviewGeneration
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let client = try? ASRHubClient(baseURLString: probeBaseURL, bearerToken: probeToken) else { return }
+            do {
+                let health = try await client.checkHealth()
+                guard (self.recordingState == .recording || self.recordingState == .starting),
+                      self.currentSession?.sessionId == sessionId,
+                      !self.isTingwuStreamingActive,
+                      self.activeASRHubPreviewGeneration == previewGeneration else {
+                    return
+                }
+                if health.streamingWS {
+                    let preview = ASRHubLivePreviewManager(
+                        baseURL: client.baseURL,
+                        bearerToken: probeToken.isEmpty ? nil : probeToken,
+                        provider: probeProvider,
+                        onDraftUpdate: { [weak self] caption in
+                            Task { @MainActor [weak self] in
+                                guard let self,
+                                      (self.recordingState == .recording || self.recordingState == .starting),
+                                      !self.isTingwuStreamingActive,
+                                      self.activeASRHubPreviewGeneration == previewGeneration,
+                                      self.currentSession?.sessionId == sessionId else {
+                                    return
+                                }
+                                if caption.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    self.liveDraftCaptions.removeValue(forKey: caption.track)
+                                } else {
+                                    self.liveDraftCaptions[caption.track] = caption
+                                }
+                            }
+                        }
+                    )
+                    self.activeASRHubPreview = preview
+                    self.activeASRHubPreviewLock.withLock { $0 = preview }
+                }
+            } catch {
+                guard (self.recordingState == .recording || self.recordingState == .starting),
+                      self.currentSession?.sessionId == sessionId,
+                      !self.isTingwuStreamingActive,
+                      self.activeASRHubPreviewGeneration == previewGeneration else {
+                    return
+                }
+                let msg = "无法连接 ASR 服务（\(probeBaseURL)）：\(error.localizedDescription)。声音已在本地正常录制，请启动 asr-hub 或前往「设置 → 音频与转写」切换为千问听悟云流式。"
+                if self.warningBanner == nil {
+                    self.warningBanner = .asrServiceUnavailable(message: msg)
+                }
+                self.showToast(msg, severity: .warning)
+            }
+        }
+    }
+
     func handleTingwuStreamError(
         sessionId: String,
         track: SpeakerTrack,
@@ -451,6 +524,7 @@ extension MeetingCoordinator {
         if let failedSession {
             await failedSession.stop(drainTimeoutSeconds: 1.0)
         }
+        startASRHubLivePreviewProbe(for: sessionId)
         await backfillUnfinishedChunksAfterTingwuFallback(
             sessionId: sessionId,
             tingwuSession: failedSession

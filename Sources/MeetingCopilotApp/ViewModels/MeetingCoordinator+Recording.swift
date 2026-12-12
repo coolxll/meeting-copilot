@@ -214,6 +214,7 @@ extension MeetingCoordinator {
         } catch {
             await audioPipeline.stop()
             await stopTingwuStreaming(drainTimeoutSeconds: 0.5)
+            await stopASRHubLivePreview()
             if let created = createdMeta {
                 if let ended = try? await store.endSession(sessionId: created.sessionId),
                    currentSession?.sessionId == created.sessionId {
@@ -234,6 +235,7 @@ extension MeetingCoordinator {
 
         await audioPipeline.stop()
         await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
+        await stopASRHubLivePreview()
         stopElapsedTimer()
         if let segStart = currentSegmentStartDate {
             accumulatedActiveSeconds += Date().timeIntervalSince(segStart)
@@ -291,6 +293,7 @@ extension MeetingCoordinator {
         } catch {
             await audioPipeline.stop()
             await stopTingwuStreaming(drainTimeoutSeconds: 0.5)
+            await stopASRHubLivePreview()
             recordingState = .paused
             if pendingStopAfterTransition {
                 pendingStopAfterTransition = false
@@ -331,6 +334,7 @@ extension MeetingCoordinator {
         await sidebarEngine.stop()
         await audioPipeline.stop()
         await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
+        await stopASRHubLivePreview()
         tingwuStatusNotice = nil
         stopElapsedTimer()
         if let segStart = currentSegmentStartDate {
@@ -458,6 +462,7 @@ extension MeetingCoordinator {
 
         await audioPipeline.stop()
         await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
+        await stopASRHubLivePreview()
         meta.captureEngine = .screenCaptureKit
         currentSession = meta
         do {
@@ -579,6 +584,7 @@ extension MeetingCoordinator {
 
         await audioPipeline.stop()
         await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
+        await stopASRHubLivePreview()
         meta.audioMode = targetMode
         currentSession = meta
         do {
@@ -680,6 +686,7 @@ extension MeetingCoordinator {
             } catch {
                 await audioPipeline.stop()
                 await stopTingwuStreaming(drainTimeoutSeconds: 0.5)
+                await stopASRHubLivePreview()
             }
         }
         return false
@@ -717,6 +724,7 @@ extension MeetingCoordinator {
     ) async {
         await audioPipeline.stop()
         await stopTingwuStreaming(drainTimeoutSeconds: 1.0)
+        await stopASRHubLivePreview()
         stopElapsedTimer()
         if let segStart = currentSegmentStartDate {
             accumulatedActiveSeconds += Date().timeIntervalSince(segStart)
@@ -783,6 +791,7 @@ extension MeetingCoordinator {
         initialOffsetSec: Double
     ) async throws -> String? {
         await stopTingwuStreaming(drainTimeoutSeconds: 1.0)
+        await stopASRHubLivePreview()
 
         let chunksDir = await store.chunksDirectory(for: meta.sessionId)
         let pipelineConfig = AudioPipelineConfiguration(
@@ -896,6 +905,7 @@ extension MeetingCoordinator {
         }
 
         let forwarderLock = activeTingwuForwarderLock
+        let previewLock = activeASRHubPreviewLock
         do {
             try await audioPipeline.start(
                 chunksDirectory: chunksDir,
@@ -920,38 +930,21 @@ extension MeetingCoordinator {
                     }
                 },
                 onLivePCM: { track, samples, offset in
-                    guard let tingwu = forwarderLock.withLock({ $0 }) else { return }
-                    await tingwu.ingestPCM(track: track, samples: samples, batchEndOffsetSec: offset)
+                    if let tingwu = forwarderLock.withLock({ $0 }) {
+                        await tingwu.ingestPCM(track: track, samples: samples, batchEndOffsetSec: offset)
+                    } else if let preview = previewLock.withLock({ $0 }) {
+                        await preview.ingestPCM(track: track, samples: samples, batchEndOffsetSec: offset)
+                    }
                 }
             )
         } catch {
             await stopTingwuStreaming(drainTimeoutSeconds: 0.5)
+            await stopASRHubLivePreview()
             throw error
         }
 
         if !isTingwuStreamingActive && activeTingwuForwarderLock.withLock({ $0 == nil }) {
-            let probeBaseURL = config.asrBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            let probeSessionId = sessionId
-            let probeEngine = meta.captureEngine
-            if !probeBaseURL.isEmpty {
-                let probeToken = committedASRToken.trimmingCharacters(in: .whitespacesAndNewlines)
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    guard let client = try? ASRHubClient(baseURLString: probeBaseURL, bearerToken: probeToken) else { return }
-                    do {
-                        _ = try await client.checkHealth()
-                    } catch {
-                        guard self.isRecording,
-                              self.currentSession?.sessionId == probeSessionId,
-                              !self.isTingwuStreamingActive else { return }
-                        let msg = "无法连接 ASR 服务（\(probeBaseURL)）：声音已在本地正常录制，请启动 asr-hub 或前往「设置 → 音频与 ASR」切换为千问听悟云流式。"
-                        if self.warningBanner == nil {
-                            self.warningBanner = .captureError(engine: probeEngine, message: msg)
-                        }
-                        self.showToast(msg)
-                    }
-                }
-            }
+            startASRHubLivePreviewProbe(for: sessionId)
         }
 
         return fallbackToast
@@ -994,7 +987,7 @@ extension MeetingCoordinator {
         case .microphoneDeviceChanged(let deviceName):
             refreshAvailableMicrophones()
             showToast("麦克风已切换为：\(deviceName)")
-        case .systemAudioZeroSignal, .captureError:
+        case .systemAudioZeroSignal, .captureError, .asrServiceUnavailable:
             warningBanner = warning
         case .audioFramesDropped(_, _, _):
             warningBanner = warning

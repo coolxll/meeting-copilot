@@ -318,6 +318,11 @@ extension MeetingCoordinator {
                         await sessionToStop.stop(drainTimeoutSeconds: 3.0)
                     }
                     if let self, let fallbackSessionId {
+                        if self.isRecording
+                            && self.currentSession?.sessionId == fallbackSessionId
+                            && !self.isTingwuStreamingActive {
+                            self.startASRHubLivePreviewProbe(for: fallbackSessionId)
+                        }
                         await self.backfillUnfinishedChunksAfterTingwuFallback(
                             sessionId: fallbackSessionId,
                             tingwuSession: sessionToStop

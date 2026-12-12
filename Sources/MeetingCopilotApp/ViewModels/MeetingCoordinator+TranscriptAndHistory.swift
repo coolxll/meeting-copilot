@@ -482,6 +482,7 @@ extension MeetingCoordinator {
                     recomputeTalkRatio()
                 }
                 transcriptRevision &+= 1
+                notifyASRHubPreviewIfFinalized(segment)
                 evaluateIncomingQuestionIfNeeded(segment)
                 evaluateAutoScenarioIfNeeded(segment)
                 return
@@ -497,6 +498,7 @@ extension MeetingCoordinator {
                 recomputeTalkRatio()
             }
             transcriptRevision &+= 1
+            notifyASRHubPreviewIfFinalized(segment)
             evaluateIncomingQuestionIfNeeded(segment)
             evaluateAutoScenarioIfNeeded(segment)
             return
@@ -535,8 +537,18 @@ extension MeetingCoordinator {
             recomputeTalkRatio()
         }
         transcriptRevision &+= 1
+        notifyASRHubPreviewIfFinalized(segment)
         evaluateIncomingQuestionIfNeeded(segment)
         evaluateAutoScenarioIfNeeded(segment)
+    }
+
+    private func notifyASRHubPreviewIfFinalized(_ segment: TranscriptSegment) {
+        guard (segment.status == .done || segment.status == .skippedEmpty),
+              let preview = activeASRHubPreview else { return }
+        let track = segment.speaker
+        Task {
+            await preview.notifyFinalizedChunkArrived(for: track)
+        }
     }
 
     func evaluateAutoScenarioIfNeeded(_ segment: TranscriptSegment) {

@@ -89,6 +89,7 @@ public enum AudioCaptureWarning: Sendable, Equatable {
     case routeChanged(deviceName: String)
     case captureRecovered(engine: CaptureEngineKind)
     case captureError(engine: CaptureEngineKind, message: String)
+    case asrServiceUnavailable(message: String)
     case silenceDetected(seconds: TimeInterval)
     case audioFramesDropped(track: SpeakerTrack, droppedCount: Int, estimatedSeconds: Double)
 
@@ -106,6 +107,8 @@ public enum AudioCaptureWarning: Sendable, Equatable {
             return "\(engine.displayName) 已恢复正常采集"
         case .captureError(let engine, let msg):
             return "\(engine.displayName) 采集异常：\(msg)"
+        case .asrServiceUnavailable(let msg):
+            return msg
         case .silenceDetected(let seconds):
             let mins = max(1, Int((seconds / 60.0).rounded()))
             return "双轨已持续静音约 \(mins) 分钟，会议是否已结束？"
