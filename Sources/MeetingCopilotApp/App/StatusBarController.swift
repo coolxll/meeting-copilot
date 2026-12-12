@@ -6,6 +6,7 @@ public enum StatusBarIconState: Equatable, Sendable {
     case idle
     case recording
     case paused
+    case replay
 }
 
 /// Renders Meeting Copilot's bespoke monochrome macOS menu bar template icon,
@@ -13,6 +14,7 @@ public enum StatusBarIconState: Equatable, Sendable {
 /// - `.idle`: pure monochrome template image (`isTemplate = true`), auto-adapts to Light/Dark menu bars.
 /// - `.recording`: monochrome appearance-adaptive waveform + crisp `.systemRed` live recording dot.
 /// - `.paused`: muted monochrome waveform + `.systemOrange` badge with knocked-out pause bars.
+/// - `.replay`: monochrome appearance-adaptive waveform + `.systemPurple` simulation replay dot.
 public enum StatusBarIconRenderer {
     public static let canvasSize = NSSize(width: 18, height: 18)
 
@@ -35,6 +37,8 @@ public enum StatusBarIconRenderer {
             return "Meeting Copilot 录制中"
         case .paused:
             return "Meeting Copilot 已暂停"
+        case .replay:
+            return "Meeting Copilot 演练回放中"
         }
     }
 
@@ -100,6 +104,15 @@ public enum StatusBarIconRenderer {
             ctx.setFillColor(NSColor.systemOrange.cgColor)
             ctx.addPath(badgePath)
             ctx.fillPath(using: .evenOdd)
+
+        case .replay:
+            ctx.setFillColor(NSColor.labelColor.cgColor)
+            ctx.addPath(waveformPath)
+            ctx.fillPath()
+
+            let dotRect = CGRect(x: 14.3 - 2.65, y: 14.2 - 2.65, width: 5.3, height: 5.3)
+            ctx.setFillColor(NSColor.systemPurple.cgColor)
+            ctx.fillEllipse(in: dotRect)
         }
     }
 
@@ -172,6 +185,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private let onTogglePinnedOnTop: @MainActor () -> Void
     private let onToggleMaximize: @MainActor () -> Void
     private let onBringToFront: (@MainActor () -> Void)?
+    private let isStandardWindowMiniaturized: (@MainActor () -> Bool)?
+    private let onTacticalWhatToSay: (@MainActor () -> Void)?
     private let onQuit: @MainActor () -> Void
 
     private struct RenderedStatusSignature: Equatable {
@@ -190,6 +205,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         onTogglePinnedOnTop: @escaping @MainActor () -> Void,
         onToggleMaximize: @escaping @MainActor () -> Void,
         onBringToFront: (@MainActor () -> Void)? = nil,
+        isStandardWindowMiniaturized: (@MainActor () -> Bool)? = nil,
+        onTacticalWhatToSay: (@MainActor () -> Void)? = nil,
         onQuit: @escaping @MainActor () -> Void
     ) {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -199,6 +216,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         self.onTogglePinnedOnTop = onTogglePinnedOnTop
         self.onToggleMaximize = onToggleMaximize
         self.onBringToFront = onBringToFront
+        self.isStandardWindowMiniaturized = isStandardWindowMiniaturized
+        self.onTacticalWhatToSay = onTacticalWhatToSay
         self.onQuit = onQuit
         super.init()
 
@@ -225,29 +244,57 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     public func updateStatusButton() {
         guard let button = statusItem.button else { return }
 
-        let iconState: StatusBarIconState
-        let titleText: String
-        let toolTip: String
+        let isRecordingOrTransitioning = coordinator.isRecording
+            || coordinator.recordingState == .starting
+            || coordinator.recordingState == .switching
+        let isPausedOrPausing = coordinator.isPaused
+            || coordinator.recordingState == .pausing
 
-        if coordinator.isRecording {
+        let iconState: StatusBarIconState
+        let baseTitleText: String
+        let baseToolTip: String
+
+        if isRecordingOrTransitioning {
             let elapsed = coordinator.formattedElapsedTime
             iconState = .recording
-            titleText = " " + elapsed
-            toolTip = "Meeting Copilot · 录制中 \(elapsed)"
-        } else if coordinator.isPaused {
+            if coordinator.recordingState == .starting {
+                baseTitleText = " 启动中"
+                baseToolTip = "Meeting Copilot · 正在启动录制"
+            } else if coordinator.recordingState == .switching {
+                baseTitleText = " 切换中"
+                baseToolTip = "Meeting Copilot · 正在切换音轨"
+            } else {
+                baseTitleText = " " + elapsed
+                baseToolTip = "Meeting Copilot · 录制中 \(elapsed)"
+            }
+        } else if isPausedOrPausing {
             let elapsed = coordinator.formattedElapsedTime
             iconState = .paused
-            titleText = " " + elapsed
-            toolTip = "Meeting Copilot · 已暂停 \(elapsed)"
+            baseTitleText = " " + elapsed
+            baseToolTip = "Meeting Copilot · 已暂停 \(elapsed)"
+        } else if coordinator.isReplaySimulating {
+            let speedText = "\(Int(coordinator.replaySpeed.rounded()))x"
+            iconState = coordinator.isReplayPaused ? .paused : .replay
+            baseTitleText = coordinator.isReplayPaused ? " 回放暂停" : " \(speedText)"
+            baseToolTip = coordinator.isReplayPaused
+                ? "Meeting Copilot · 演练回放已暂停"
+                : "Meeting Copilot · 演练回放中 (\(speedText))"
         } else {
             iconState = .idle
-            titleText = ""
-            toolTip = "Meeting Copilot · 待命"
+            baseTitleText = ""
+            baseToolTip = "Meeting Copilot · 待命"
+        }
+
+        let titleText: String
+        if coordinator.isClickThroughMode {
+            titleText = baseTitleText.isEmpty ? " 穿透" : "\(baseTitleText) 穿透"
+        } else {
+            titleText = baseTitleText
         }
 
         let effectiveToolTip = coordinator.isClickThroughMode
-            ? "\(toolTip) · 鼠标穿透(⌥M)"
-            : toolTip
+            ? "\(baseToolTip) · 鼠标穿透(⌥M)"
+            : baseToolTip
 
         let signature = RenderedStatusSignature(
             iconState: iconState,
@@ -280,6 +327,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func configureMenu() {
         let menu = NSMenu()
+        menu.autoenablesItems = false
         menu.delegate = self
         statusItem.menu = menu
     }
@@ -296,13 +344,42 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
+        if !coordinator.failedHotKeys.isEmpty {
+            let summary: String
+            if coordinator.failedHotKeys.count <= 2 {
+                summary = coordinator.failedHotKeys.joined(separator: "、")
+            } else {
+                summary = "\(coordinator.failedHotKeys.prefix(2).joined(separator: "、")) 等 \(coordinator.failedHotKeys.count) 项"
+            }
+            let conflictItem = makeItem(
+                title: "⚠️ 热键冲突：\(summary)",
+                action: #selector(handleOpenSettings)
+            )
+            conflictItem.toolTip = "以下全局热键被其他应用占用：\(coordinator.failedHotKeys.joined(separator: "、"))。可通过下方菜单项操作，或点此打开偏好设置。"
+            menu.addItem(conflictItem)
+            menu.addItem(.separator())
+        }
+
         let headerTitle: String
         switch coordinator.workbenchSessionMode {
         case .live:
             let title = coordinator.currentSession?.title ?? "会议"
-            let stateText = coordinator.isReplaySimulating
-                ? "演练中"
-                : (coordinator.isRecording ? "录制中" : (coordinator.isPaused ? "已暂停" : "进行中"))
+            let stateText: String
+            if coordinator.recordingState == .starting {
+                stateText = "启动中"
+            } else if coordinator.recordingState == .switching {
+                stateText = "切换中"
+            } else if coordinator.recordingState == .pausing {
+                stateText = "暂停中"
+            } else if coordinator.isReplaySimulating {
+                stateText = coordinator.isReplayPaused ? "演练已暂停" : "演练中"
+            } else if coordinator.isRecording {
+                stateText = "录制中"
+            } else if coordinator.isPaused {
+                stateText = "已暂停"
+            } else {
+                stateText = "进行中"
+            }
             headerTitle = "\(title) · \(stateText) (\(coordinator.formattedElapsedTime))"
         case .archivedHistory:
             let title = coordinator.currentSession?.title ?? "历史会议"
@@ -330,20 +407,24 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
+        let isStandardMiniaturized = isStandardWindowMiniaturized?() ?? false
         if !coordinator.isWindowPinnedOnTop && coordinator.isExpanded && coordinator.isStandardWindowHidden {
             menu.addItem(makeItem(title: "重新打开工作台窗口 (⌥Space)", action: #selector(handleBringToFront)))
-            menu.addItem(makeItem(title: "显示顶部刘海胶囊", action: #selector(handleCollapseToPill)))
+            menu.addItem(makeItem(title: "收起为顶部刘海胶囊", action: #selector(handleCollapseToPill)))
+        } else if !coordinator.isWindowPinnedOnTop && coordinator.isExpanded && isStandardMiniaturized {
+            menu.addItem(makeItem(title: "恢复工作台窗口 (⌥Space)", action: #selector(handleToggleHUD)))
+            menu.addItem(makeItem(title: "收起为顶部刘海胶囊", action: #selector(handleCollapseToPill)))
         } else if !coordinator.isWindowPinnedOnTop && coordinator.isExpanded {
             if onBringToFront != nil {
-                menu.addItem(makeItem(title: "前置 / 恢复工作台窗口", action: #selector(handleBringToFront)))
+                menu.addItem(makeItem(title: "前置工作台窗口", action: #selector(handleBringToFront)))
             }
-            menu.addItem(makeItem(title: "收起为顶部刘海胶囊 (⌥Space)", action: #selector(handleToggleHUD)))
+            menu.addItem(makeItem(title: "收起为顶部刘海胶囊 (⌥Space)", action: #selector(handleCollapseToPill)))
         } else {
             let toggleTitle: String
             if coordinator.isExpanded {
                 toggleTitle = "收起浮窗 (⌥Space)"
             } else {
-                toggleTitle = coordinator.isWindowPinnedOnTop ? "展开置顶浮窗 (⌥Space)" : "展开普通窗口 (⌥Space)"
+                toggleTitle = coordinator.isWindowPinnedOnTop ? "展开置顶浮窗 (⌥Space)" : "展开标准窗口 (⌥Space)"
             }
             menu.addItem(makeItem(title: toggleTitle, action: #selector(handleToggleHUD)))
             if coordinator.isExpanded && !coordinator.isEffectivelyPinnedOnTop, onBringToFront != nil {
@@ -351,38 +432,81 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             }
         }
         menu.addItem(makeItem(
-            title: coordinator.isWindowPinnedOnTop ? "切换为普通窗口模式 (⌘⇧P)" : "切换为置顶浮窗模式 (⌘⇧P)",
+            title: coordinator.isWindowPinnedOnTop ? "切换为标准窗口模式（窗口内 ⌘⇧P）" : "切换为置顶浮窗模式（窗口内 ⌘⇧P）",
             action: #selector(handleTogglePinnedOnTop)
         ))
         menu.addItem(makeItem(
             title: !coordinator.isWindowPinnedOnTop
-                ? "缩放 / 最大化普通窗口 (⌘⇧F)"
-                : (coordinator.isMaximized ? "还原浮窗 · 退出沉浸最大化 (⌘⇧F)" : "沉浸最大化 / 还原浮窗 (⌘⇧F)"),
+                ? "缩放 / 退出全屏（窗口内 ⌘⇧F）"
+                : (coordinator.isMaximized ? "还原浮窗尺寸（窗口内 ⌘⇧F）" : "沉浸最大化浮窗（窗口内 ⌘⇧F）"),
             action: #selector(handleToggleMaximize)
         ))
+        let clickThroughItem = makeItem(
+            title: "鼠标穿透模式 (⌥M)",
+            action: #selector(handleToggleClickThrough)
+        )
+        clickThroughItem.state = coordinator.isClickThroughMode ? .on : .off
+        let canToggleClickThrough = coordinator.isClickThroughMode
+            || (coordinator.isExpanded && coordinator.isWindowPinnedOnTop && !coordinator.isMaximized)
+        clickThroughItem.isEnabled = canToggleClickThrough
+        if !canToggleClickThrough {
+            clickThroughItem.toolTip = "鼠标穿透提词仅在非最大化的置顶浮窗工作台可用"
+        }
+        menu.addItem(clickThroughItem)
+
+        let screenShareHideItem = makeItem(
+            title: "屏幕共享隐身",
+            action: #selector(handleToggleHideFromScreenSharing)
+        )
+        screenShareHideItem.state = coordinator.isHiddenFromScreenSharing ? .on : .off
+        menu.addItem(screenShareHideItem)
+
         let stealthNotchItem = makeItem(
             title: "待命完全隐匿刘海",
             action: #selector(handleToggleStealthNotchWhenIdle)
         )
         stealthNotchItem.state = coordinator.config.stealthNotchWhenIdle ? .on : .off
         menu.addItem(stealthNotchItem)
+
         let secondScreenItem = makeItem(
-            title: coordinator.isSecondScreenRunning ? "手机第二屏参谋（关闭）" : "手机第二屏参谋（开启）",
+            title: "手机第二屏参谋",
             action: #selector(handleToggleSecondScreen)
         )
         secondScreenItem.state = coordinator.isSecondScreenRunning ? .on : .off
         menu.addItem(secondScreenItem)
-        menu.addItem(makeItem(title: "添加微书签 (⌥B)", action: #selector(handleBookmark)))
-        menu.addItem(makeItem(title: "复制新增逐字稿（增量）", action: #selector(handleCopyDelta)))
+
+        menu.addItem(.separator())
+        let hasSession = coordinator.currentSession != nil && coordinator.workbenchSessionMode != .newDraft
+
+        let whatToSayItem = makeItem(title: "一键怎么回 (⌥↩)", action: #selector(handleTacticalWhatToSay))
+        whatToSayItem.isEnabled = hasSession
+        menu.addItem(whatToSayItem)
+
+        let focusDockItem = makeItem(title: "聚焦参谋栏 (⌥/)", action: #selector(handleFocusTacticalDock))
+        focusDockItem.isEnabled = hasSession
+        menu.addItem(focusDockItem)
+
+        let screenOCRItem = makeItem(title: "读取当前屏幕 (⌥⇧S)", action: #selector(handleCaptureScreenOCR))
+        screenOCRItem.isEnabled = hasSession
+        menu.addItem(screenOCRItem)
+
+        let bookmarkItem = makeItem(title: "添加微书签 (⌥B)", action: #selector(handleBookmark))
+        bookmarkItem.isEnabled = hasSession
+        menu.addItem(bookmarkItem)
+
+        let copyDeltaItem = makeItem(title: "复制新增逐字稿（增量）", action: #selector(handleCopyDelta))
+        copyDeltaItem.isEnabled = hasSession
+        menu.addItem(copyDeltaItem)
+
         let exportItem = makeItem(title: "导出至 Obsidian Vault", action: #selector(handleExportObsidian))
-        exportItem.isEnabled = (coordinator.currentSession != nil)
+        exportItem.isEnabled = hasSession
         menu.addItem(exportItem)
 
         menu.addItem(.separator())
         menu.addItem(makeItem(title: "打开本机会话目录", action: #selector(handleOpenDataFolder)))
         menu.addItem(makeItem(title: "偏好设置…", action: #selector(handleOpenSettings), keyEquivalent: ","))
         menu.addItem(.separator())
-        menu.addItem(makeItem(title: "退出 Meeting Copilot (0 MB)", action: #selector(handleQuit), keyEquivalent: "q"))
+        menu.addItem(makeItem(title: "退出 Meeting Copilot", action: #selector(handleQuit), keyEquivalent: "q"))
     }
 
     private func makeItem(title: String, action: Selector, keyEquivalent: String = "") -> NSMenuItem {
@@ -438,7 +562,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func handleDisableClickThrough() {
         coordinator.disableClickThroughMode()
-        coordinator.showToast("已退出鼠标穿透提词模式")
+        coordinator.showToast("已退出鼠标穿透提词模式", severity: .info)
+    }
+
+    @objc private func handleToggleClickThrough() {
+        coordinator.toggleClickThroughMode()
+    }
+
+    @objc private func handleToggleHideFromScreenSharing() {
+        coordinator.toggleHideFromScreenSharing()
     }
 
     @objc private func handleToggleStealthNotchWhenIdle() {
@@ -447,6 +579,25 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func handleToggleSecondScreen() {
         coordinator.toggleSecondScreenServer()
+    }
+
+    @objc private func handleTacticalWhatToSay() {
+        if let onTacticalWhatToSay {
+            onTacticalWhatToSay()
+        } else {
+            coordinator.triggerTacticalChip(.whatToSay)
+        }
+    }
+
+    @objc private func handleFocusTacticalDock() {
+        coordinator.focusTacticalInputBar()
+    }
+
+    @objc private func handleCaptureScreenOCR() {
+        coordinator.captureScreenContextOnDemandInternal(
+            includeImage: coordinator.includeScreenImageOnNextAsk,
+            focusTacticalDockOnSuccess: true
+        )
     }
 
     @objc private func handleBookmark() {

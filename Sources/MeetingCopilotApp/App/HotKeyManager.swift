@@ -47,7 +47,7 @@ public final class HotKeyManager {
             case .tacticalWhatToSay:
                 return "⌥↩（一键怎么回）"
             case .focusTacticalDock:
-                return "⌥/（聚焦战术输入）"
+                return "⌥/（聚焦参谋栏）"
             case .captureScreenOCR:
                 return "⌥⇧S（读取当前屏幕）"
             case .toggleClickThrough:

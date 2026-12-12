@@ -19,15 +19,57 @@ public struct SettingsView: View {
         }
         .frame(minWidth: 680, idealWidth: 780, minHeight: 520, idealHeight: 640)
         .animation(.easeInOut(duration: 0.16), value: coordinator.toastMessage)
-        .onAppear {
-            Task { await coordinator.onSettingsOpened() }
+        .onChange(of: settingsDraft.draftConfig.asrStreamingBackend) { _, _ in
+            coordinator.clearQianwenHealthCheckBanner()
+        }
+        .onChange(of: settingsDraft.draftConfig.tingwuTicketSource) { _, _ in
+            coordinator.clearQianwenHealthCheckBanner()
+        }
+        .confirmationDialog(
+            "重新生成 Chrome 伴侣插件配对 Token？",
+            isPresented: $settingsDraft.showConfirmRegenerateBridgeToken,
+            titleVisibility: .visible
+        ) {
+            Button("确认重新生成", role: .destructive) {
+                Task { await coordinator.regenerateBridgePairingToken() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("该操作会立即生效并使现有 Chrome 伴侣插件连接断开，你需要在插件设置页重新粘贴新 Token。")
+        }
+        .confirmationDialog(
+            "重新生成 HTTP MCP Token？",
+            isPresented: $settingsDraft.showConfirmRegenerateMCPToken,
+            titleVisibility: .visible
+        ) {
+            Button("确认重新生成", role: .destructive) {
+                Task { await coordinator.regenerateMCPAuthToken() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("该操作会立即生效并更新本机 mcp_token 文件，使用旧 Token 的 HTTP MCP 客户端将立即鉴权失败。")
+        }
+        .confirmationDialog(
+            "清空 MCP 只读访问审计记录？",
+            isPresented: $settingsDraft.showConfirmClearMCPAuditLog,
+            titleVisibility: .visible
+        ) {
+            Button("确认清空", role: .destructive) {
+                Task { await coordinator.clearMCPAuditLog() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("该操作会立即生效并永久删除所有本地 MCP 访问审计日志，无法撤销。")
         }
     }
 
     // MARK: - Left Category Sidebar
 
     private var categorySidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let coreTabs: [MeetingCoordinator.SettingsTab] = [.audioAndASR, .aiSidebar]
+        let optionalTabs: [MeetingCoordinator.SettingsTab] = [.contextAndTerms, .workspaceAndAgent, .storageAndPrivacy]
+
+        return VStack(alignment: .leading, spacing: 0) {
             Text("偏好设置")
                 .font(.headline)
                 .foregroundStyle(.primary)
@@ -35,8 +77,26 @@ public struct SettingsView: View {
                 .padding(.top, 14)
                 .padding(.bottom, 8)
 
-            VStack(spacing: 3) {
-                ForEach(MeetingCoordinator.SettingsTab.allCases) { tab in
+            VStack(alignment: .leading, spacing: 3) {
+                Text("核心配置")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 2)
+                    .padding(.bottom, 2)
+
+                ForEach(coreTabs) { tab in
+                    sidebarTabButton(tab)
+                }
+
+                Text("可选增强")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 10)
+                    .padding(.bottom, 2)
+
+                ForEach(optionalTabs) { tab in
                     sidebarTabButton(tab)
                 }
             }
@@ -58,7 +118,7 @@ public struct SettingsView: View {
 
     private func sidebarTabButton(_ tab: MeetingCoordinator.SettingsTab) -> some View {
         let isSelected = coordinator.selectedSettingsTab == tab
-        let badgeColor = sidebarBadgeColor(for: tab)
+        let pendingCount = coordinator.pendingReadinessItems.filter { $0.targetTab == tab }.count
 
         return Button {
             coordinator.selectedSettingsTab = tab
@@ -79,10 +139,13 @@ public struct SettingsView: View {
 
                 Spacer(minLength: 4)
 
-                if let badgeColor {
-                    Circle()
-                        .fill(badgeColor)
-                        .frame(width: 6.5, height: 6.5)
+                if pendingCount > 0 {
+                    Text("\(pendingCount)")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.orange, in: Capsule())
                 }
             }
             .padding(.horizontal, 10)
@@ -96,33 +159,9 @@ public struct SettingsView: View {
         .buttonStyle(.plain)
     }
 
-    private func sidebarBadgeColor(for tab: MeetingCoordinator.SettingsTab) -> Color? {
-        switch tab {
-        case .audioAndASR:
-            if !coordinator.isMicrophoneReady || coordinator.isActiveMicrophoneLikelyVirtualOrRemote {
-                return .orange
-            }
-            return nil
-        case .aiSidebar:
-            if !coordinator.isAnyAIEngineReady {
-                return .orange
-            }
-            return nil
-        case .storageAndPrivacy:
-            if !coordinator.expiredAudioCandidates.isEmpty {
-                return .cyan
-            }
-            return nil
-        case .contextAndTerms, .workspaceAndAgent:
-            return nil
-        }
-    }
-
     private var sidebarFooterSummary: some View {
-        let coreReady = coordinator.isMicrophoneReady
-            && !coordinator.isActiveMicrophoneLikelyVirtualOrRemote
-            && coordinator.isAnyAIEngineReady
-            && coordinator.isRealtimeASRConfigured
+        let pendingItems = coordinator.pendingReadinessItems
+        let coreReady = pendingItems.isEmpty
         let bundleVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let appVersion: String = {
@@ -133,19 +172,96 @@ public struct SettingsView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(coreReady ? Color.green : Color.orange)
-                    .frame(width: 6.5, height: 6.5)
-                Text(coreReady ? "核心配置已就绪" : "尚有待检查项")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(coreReady ? Color.secondary : Color.orange)
-                    .lineLimit(1)
+            if coreReady {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 6.5, height: 6.5)
+                    Text("核心配置已就绪")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
+                }
+            } else {
+                Button {
+                    settingsDraft.showSettingsReadinessPopover.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 6.5, height: 6.5)
+                        Text("还有 \(pendingItems.count) 项待检查")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.orange)
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Color.orange.opacity(0.85))
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $settingsDraft.showSettingsReadinessPopover, arrowEdge: .trailing) {
+                    readinessChecklistPopover(items: pendingItems)
+                }
             }
             Text("Meeting Copilot v\(appVersion)")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.tertiary)
         }
+    }
+
+    private func readinessChecklistPopover(items: [ReadinessCheckItem]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text("还有 \(items.count) 项待检查")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(items) { item in
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title)
+                                .font(.caption.weight(.semibold))
+                            Text(item.detail)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        let isTestingThis = (item.actionKind == .testQianwenConnection && coordinator.isTestingQianwenConnection)
+                        Button {
+                            coordinator.performReadinessAction(item) {
+                                settingsDraft.showSettingsReadinessPopover = false
+                            }
+                        } label: {
+                            if isTestingThis {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Text(item.actionLabel)
+                            }
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isTestingThis)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 340)
     }
 
     // MARK: - Right Detail Pane
@@ -168,6 +284,12 @@ public struct SettingsView: View {
 
     private var categoryHeader: some View {
         let tab = coordinator.selectedSettingsTab
+        let subtitle: String = {
+            if tab == .storageAndPrivacy {
+                return "Obsidian 归档、\(coordinator.settingsDraft.draftConfig.audioRetentionDays) 天本机音频留存、隐私浮窗与快捷键"
+            }
+            return tab.subtitle
+        }()
         return HStack(spacing: 10) {
             Image(systemName: tab.icon)
                 .font(.system(size: 16, weight: .semibold))
@@ -178,7 +300,7 @@ public struct SettingsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(tab.title)
                     .font(.headline)
-                Text(tab.subtitle)
+                Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -197,15 +319,15 @@ public struct SettingsView: View {
             if let toast = coordinator.toastMessage {
                 Text(toast)
                     .font(.caption)
-                    .foregroundStyle(toast.contains("失败") || toast.contains("拦截") || toast.contains("拒绝") ? .orange : .green)
+                    .foregroundStyle(Self.toastColor(for: coordinator.toastSeverity))
                     .lineLimit(2)
             } else if hasUnsaved {
-                Text("有未保存的更改，点击「保存设置」生效")
+                Text("有未保存的更改，点击「保存设置」或按 ⌘S 生效")
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .lineLimit(1)
             } else {
-                Text("更改将在点击「保存设置」后写入本机配置与 Keychain")
+                Text("更改将在点击「保存设置」(⌘S) 后写入本机配置与钥匙串；标有「即时生效」的操作除外")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -220,8 +342,9 @@ public struct SettingsView: View {
             Button("保存设置") {
                 Task { await coordinator.saveSettings() }
             }
-            .keyboardShortcut(.defaultAction)
+            .keyboardShortcut("s", modifiers: .command)
             .buttonStyle(.borderedProminent)
+            .help("保存设置 (⌘S)")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -248,8 +371,8 @@ public struct SettingsView: View {
 
     @ViewBuilder
     private var audioAndASRSections: some View {
-        // Section A: Microphone Permission, Device Selection & Live Mic Tester
-        Section("麦克风与采集测试") {
+        // Section A: Microphone & Screen Recording Permissions, Device Selection & Live Mic Tester
+        Section("麦克风与采集权限") {
             HStack(spacing: 8) {
                 Text("麦克风权限")
                 Spacer()
@@ -275,6 +398,31 @@ public struct SettingsView: View {
                 }
             }
 
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("录屏与系统录音权限")
+                    Spacer()
+                    screenCapturePermissionBadge
+
+                    Button("刷新") {
+                        coordinator.refreshScreenCapturePermissionStatus()
+                    }
+                    .controlSize(.small)
+
+                    if !settingsDraft.isScreenCaptureAuthorized {
+                        Button("打开系统隐私设置") {
+                            coordinator.openScreenRecordingPrivacySystemSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                Text("用于系统音频采集（Core Audio / ScreenCaptureKit）与 ⌥⇧S 本地屏幕 OCR；修改系统授权后点「刷新」更新状态。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(spacing: 8) {
                 let draftMicUID = coordinator.settingsDraft.draftConfig.preferredMicrophoneUID
                 Picker(
@@ -298,6 +446,7 @@ public struct SettingsView: View {
 
                 Button("刷新") {
                     coordinator.refreshAvailableMicrophones()
+                    coordinator.refreshScreenCapturePermissionStatus()
                 }
                 .controlSize(.small)
             }
@@ -342,7 +491,7 @@ public struct SettingsView: View {
                         )
                 }
 
-                Text("提示：若列表含虚拟声卡/iPhone 麦，建议明确固定内置或耳机麦；若重打包后无信号，可运行 ./scripts/setup-signing.sh 创建固定签名证书或在系统设置重开麦克风权限。")
+                Text("提示：若列表含虚拟声卡或远端麦克风，建议固定内置或耳机麦；若更新应用后无输入信号，请在系统隐私设置中重新开关麦克风权限。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -369,7 +518,7 @@ public struct SettingsView: View {
                 }
             }
 
-            Picker("外放 Echo Guard", selection: $settingsDraft.draftConfig.echoGuardMode) {
+            Picker("外放回声抑制", selection: $settingsDraft.draftConfig.echoGuardMode) {
                 ForEach(EchoGuardMode.allCases, id: \.self) { mode in
                     Text(mode.displayName).tag(mode)
                 }
@@ -398,54 +547,211 @@ public struct SettingsView: View {
             }
 
             if coordinator.settingsDraft.draftConfig.asrStreamingBackend == .tingwuQianwen {
-                Picker("票据控制面来源", selection: $settingsDraft.draftConfig.tingwuTicketSource) {
+                Picker("鉴权方式", selection: $settingsDraft.draftConfig.tingwuTicketSource) {
                     ForEach(TingwuTicketSourceKind.allCases) { source in
                         Text(source.displayName).tag(source)
                     }
                 }
 
-                let qianwenReady = coordinator.bridgeStatus.isConnected && coordinator.bridgeStatus.isQianwenRecordLoggedIn
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(qianwenReady ? Color.green : Color.orange)
-                        .frame(width: 8, height: 8)
-                    Text(qianwenReady ? "伴侣插件千问已登录" : "需在插件登录千问或使用 opencli")
+                let bridgeConnected = coordinator.bridgeStatus.isConnected
+                let bridgeQianwenReady = bridgeConnected && coordinator.bridgeStatus.isQianwenRecordLoggedIn
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(bridgeQianwenReady ? Color.green : (bridgeConnected ? Color.orange : Color.secondary.opacity(0.5)))
+                            .frame(width: 7.5, height: 7.5)
+                        Text("Chrome 伴侣插件：")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Text(
+                            bridgeQianwenReady
+                                ? "已连接 · 千问已登录"
+                                : (bridgeConnected ? "已连接 · 未检测到千问登录态" : "未连接")
+                        )
                         .font(.caption)
-                        .foregroundStyle(qianwenReady ? .green : .orange)
+                        .foregroundStyle(bridgeQianwenReady ? .green : (bridgeConnected ? .orange : .secondary))
+                        Spacer(minLength: 4)
+                        if !bridgeConnected {
+                            Button("前往配对伴侣插件") {
+                                coordinator.selectedSettingsTab = .aiSidebar
+                            }
+                            .controlSize(.mini)
+                            .buttonStyle(.bordered)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(coordinator.openCLIBinaryPath != nil ? Color.green : Color.orange)
+                            .frame(width: 7.5, height: 7.5)
+                        Text("本机 opencli：")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        if let binPath = coordinator.openCLIBinaryPath {
+                            Text("已检测到（\(binPath)）")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.green)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else {
+                            Text("未检测到（已扫描 PATH / Homebrew / nvm）")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+
+                HStack(spacing: 8) {
+                    Button {
+                        Task {
+                            await coordinator.testQianwenConnection(
+                                ticketSourceOverride: coordinator.settingsDraft.draftConfig.tingwuTicketSource
+                            )
+                        }
+                    } label: {
+                        if coordinator.isTestingQianwenConnection {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("正在测试千问连接…")
+                            }
+                        } else {
+                            Text("测试千问连接")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(coordinator.isTestingQianwenConnection)
+
+                    Button("重新扫描 opencli") {
+                        coordinator.refreshOpenCLIAvailability()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
                 }
 
-                Text("千问听悟链路会将音频/纪要暂存于个人千问空间；开启「本场关闭 AI 外发」或插件离线时自动回落自控 asr-hub。")
+                if let qianwenStatus = coordinator.qianwenHealthCheckMessage {
+                    Text(qianwenStatus)
+                        .font(.caption)
+                        .foregroundStyle(Self.healthMessageColor(qianwenStatus))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text("千问听悟链路会将音频与纪要暂存于个人千问空间；开启「本场关闭 AI 外发」或插件离线时自动回落自控 asr-hub。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             if coordinator.settingsDraft.draftConfig.asrStreamingBackend == .tingwuOpenAPI {
-                SecureField(
-                    coordinator.settingsDraft.tingwuOfficialJoinURLLoadFailed
-                        ? "Keychain 读取失败（重新输入以覆盖）"
-                        : "官方听悟 MeetingJoinUrl（存 macOS Keychain：tingwu.official_join_url）",
-                    text: Binding(
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(
+                            coordinator.settingsDraft.tingwuOfficialJoinURLLoadFailed
+                                ? "官方听悟 Join URL（钥匙串读取失败，重新输入以覆盖）"
+                                : "官方听悟 Join URL（安全存本机钥匙串）"
+                        )
+                        .font(.subheadline)
+                        Spacer()
+                        Button {
+                            settingsDraft.isTingwuJoinURLRevealed.toggle()
+                        } label: {
+                            Label(
+                                settingsDraft.isTingwuJoinURLRevealed ? "隐藏" : "显示明文",
+                                systemImage: settingsDraft.isTingwuJoinURLRevealed ? "eye.slash" : "eye"
+                            )
+                            .font(.caption)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                    }
+
+                    let joinURLBinding = Binding<String>(
                         get: { coordinator.settingsDraft.tingwuOfficialJoinURLInput },
                         set: { newValue in
                             coordinator.settingsDraft.tingwuOfficialJoinURLInput = newValue
                             coordinator.settingsDraft.tingwuOfficialJoinURLModified = true
                         }
-                    ),
-                    prompt: Text("wss://tingwu-realtime-cn-beijing.aliyuncs.com/api/ws/v1?...")
-                )
-                .textFieldStyle(.roundedBorder)
+                    )
 
-                if coordinator.settingsDraft.tingwuOfficialJoinURLLoadFailed && !coordinator.settingsDraft.tingwuOfficialJoinURLModified {
-                    Text("⚠️ 无法读取 Keychain 中已存官方听悟 MeetingJoinUrl；未编辑此栏时保存不会覆盖原值。")
+                    if settingsDraft.isTingwuJoinURLRevealed {
+                        ZStack(alignment: .topLeading) {
+                            TextEditor(text: joinURLBinding)
+                                .font(.system(.caption, design: .monospaced))
+                                .scrollContentBackground(.hidden)
+                                .padding(4)
+                                .frame(minHeight: 56, maxHeight: 96)
+                                .background(
+                                    Color(nsColor: .textBackgroundColor),
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(Color.secondary.opacity(0.3), lineWidth: 1)
+                                )
+
+                            if coordinator.settingsDraft.tingwuOfficialJoinURLInput
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                                .isEmpty {
+                                Text("wss://tingwu-realtime-cn-beijing.aliyuncs.com/api/ws/v1?...\n双轨录制可用换行或逗号分隔两条 Join URL")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 8)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                    } else if coordinator.settingsDraft.tingwuOfficialJoinURLInput.contains("\n") {
+                        let urlCount = coordinator.settingsDraft.parsedTingwuJoinURLs.count
+                        HStack(spacing: 8) {
+                            Image(systemName: "lock.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text("已填写 \(urlCount) 条多行 Join URL（已隐藏保护）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("显示并编辑") {
+                                settingsDraft.isTingwuJoinURLRevealed = true
+                            }
+                            .controlSize(.mini)
+                            .buttonStyle(.bordered)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            Color.secondary.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                    } else {
+                        SecureField(
+                            "Join URL",
+                            text: joinURLBinding,
+                            prompt: Text("wss://tingwu-realtime-cn-beijing.aliyuncs.com/api/ws/v1?...")
+                        )
+                        .textFieldStyle(.roundedBorder)
+                    }
+
+                    if coordinator.settingsDraft.tingwuOfficialJoinURLLoadFailed && !coordinator.settingsDraft.tingwuOfficialJoinURLModified {
+                        Text("⚠️ 无法读取钥匙串中已存的官方听悟 Join URL；未编辑此栏时保存不会覆盖原值。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    if let warning = coordinator.settingsDraft.tingwuJoinURLHintWarning {
+                        Text("⚠️ \(warning)")
+                            .font(.caption)
+                            .foregroundStyle(coordinator.settingsDraft.tingwuJoinURLFormatError != nil ? .red : .orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Text("支持单条 ws:// 或 wss:// Join URL；双轨录制时可点击「显示明文」用换行或逗号分别填写「对方 / 本人」两条独立流，异常时自动回落 asr-hub。")
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-
-                Text("支持单个 ws:// 或 wss:// Join URL（存 macOS Keychain，不写入 config.json）；双轨录制时也可用逗号或换行分别指定「对方 / 我」两条独立流，连接异常时自动回落 asr-hub。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Divider()
@@ -456,29 +762,36 @@ public struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            TextField("Base URL", text: $settingsDraft.draftConfig.asrBaseURL, prompt: Text("http://127.0.0.1:8765"))
+            TextField("服务地址", text: $settingsDraft.draftConfig.asrBaseURL, prompt: Text("http://127.0.0.1:8765"))
                 .textFieldStyle(.roundedBorder)
+                .onChange(of: settingsDraft.draftConfig.asrBaseURL) { _, _ in
+                    coordinator.clearASRHealthCheckMessage()
+                }
 
-            Picker("Provider / Model", selection: $settingsDraft.draftConfig.asrProvider) {
+            Picker("识别引擎", selection: $settingsDraft.draftConfig.asrProvider) {
                 ForEach(AppConfig.availableASRProviders, id: \.self) { provider in
                     Text(provider).tag(provider)
                 }
             }
+            .onChange(of: settingsDraft.draftConfig.asrProvider) { _, _ in
+                coordinator.clearASRHealthCheckMessage()
+            }
 
             SecureField(
-                coordinator.settingsDraft.asrTokenLoadFailed ? "Keychain 读取失败（重新输入以覆盖）" : "Bearer Token（可选，存 macOS Keychain）",
+                coordinator.settingsDraft.asrTokenLoadFailed ? "钥匙串读取失败（重新输入以覆盖）" : "访问令牌（可选，安全存本机钥匙串）",
                 text: Binding(
                     get: { coordinator.settingsDraft.asrTokenInput },
                     set: { newValue in
                         coordinator.settingsDraft.asrTokenInput = newValue
                         coordinator.settingsDraft.asrTokenModified = true
+                        coordinator.clearASRHealthCheckMessage()
                     }
                 )
             )
             .textFieldStyle(.roundedBorder)
 
             if coordinator.settingsDraft.asrTokenLoadFailed && !coordinator.settingsDraft.asrTokenModified {
-                Text("⚠️ 无法读取 Keychain 中已存 Token；未编辑此栏时保存不会覆盖原 Token。")
+                Text("⚠️ 无法读取钥匙串中已存令牌；未编辑此栏时保存不会覆盖原值。")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
@@ -498,57 +811,76 @@ public struct SettingsView: View {
                 if let status = coordinator.healthCheckMessage {
                     Text(status)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Self.healthMessageColor(status))
                         .lineLimit(2)
                 }
             }
         }
     }
 
-    // MARK: - Tab 2: AI Sidebar & Chrome Companion Bridge
+    // MARK: - Tab 2: AI Engines, Advisor & Dual-Lane Strategy
 
     @ViewBuilder
     private var aiSidebarSections: some View {
         // Section A: Lightweight OpenAI-Compatible API
         Section("轻量 OpenAI-Compatible API") {
-            TextField("API Base URL", text: $settingsDraft.draftConfig.openAICompatBaseURL, prompt: Text("https://api.deepseek.com/v1"))
+            TextField("API 地址", text: $settingsDraft.draftConfig.openAICompatBaseURL, prompt: Text("https://api.deepseek.com/v1"))
                 .textFieldStyle(.roundedBorder)
+                .onChange(of: settingsDraft.draftConfig.openAICompatBaseURL) { _, _ in
+                    coordinator.clearOpenAIHealthCheckMessage()
+                }
 
             if coordinator.settingsDraft.isNonLoopbackInsecureOpenAIURL {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("⚠️ 安全提示：检测到非本机明文 http:// 地址，API Key 与逐字稿可能明文传输。建议改用 https://，仅在受信内网时开启下方允许项。")
                         .font(.caption)
                         .foregroundStyle(.orange)
-                    Toggle("允许非本机明文 HTTP Base URL（不推荐）", isOn: $settingsDraft.draftConfig.allowInsecureOpenAIHTTP)
+                    Toggle("允许非本机明文 HTTP 地址（不推荐）", isOn: $settingsDraft.draftConfig.allowInsecureOpenAIHTTP)
                         .font(.caption)
+                        .onChange(of: settingsDraft.draftConfig.allowInsecureOpenAIHTTP) { _, _ in
+                            coordinator.clearOpenAIHealthCheckMessage()
+                        }
                 }
             } else {
-                Toggle("允许非本机明文 HTTP Base URL", isOn: $settingsDraft.draftConfig.allowInsecureOpenAIHTTP)
+                Toggle("允许非本机明文 HTTP 地址", isOn: $settingsDraft.draftConfig.allowInsecureOpenAIHTTP)
+                    .onChange(of: settingsDraft.draftConfig.allowInsecureOpenAIHTTP) { _, _ in
+                        coordinator.clearOpenAIHealthCheckMessage()
+                    }
             }
 
-            TextField("主模型 Model", text: $settingsDraft.draftConfig.openAICompatModel, prompt: Text("deepseek-chat"))
+            TextField("主模型", text: $settingsDraft.draftConfig.openAICompatModel, prompt: Text("deepseek-chat"))
                 .textFieldStyle(.roundedBorder)
+                .onChange(of: settingsDraft.draftConfig.openAICompatModel) { _, _ in
+                    coordinator.clearOpenAIHealthCheckMessage()
+                }
 
             TextField("快通道模型（可选，留空沿用主模型）", text: $settingsDraft.draftConfig.openAICompatFastModel, prompt: Text("deepseek-chat"))
                 .textFieldStyle(.roundedBorder)
+                .onChange(of: settingsDraft.draftConfig.openAICompatFastModel) { _, _ in
+                    coordinator.clearOpenAIHealthCheckMessage()
+                }
 
             TextField("慢通道模型（可选，留空沿用主模型）", text: $settingsDraft.draftConfig.openAICompatSlowModel, prompt: Text("deepseek-chat"))
                 .textFieldStyle(.roundedBorder)
+                .onChange(of: settingsDraft.draftConfig.openAICompatSlowModel) { _, _ in
+                    coordinator.clearOpenAIHealthCheckMessage()
+                }
 
             SecureField(
-                coordinator.settingsDraft.openAIAPIKeyLoadFailed ? "Keychain 读取失败（重新输入以覆盖）" : "API Key（存 macOS Keychain：llm.openai_compatible.api_key）",
+                coordinator.settingsDraft.openAIAPIKeyLoadFailed ? "钥匙串读取失败（重新输入以覆盖）" : "API Key（安全存本机钥匙串）",
                 text: Binding(
                     get: { coordinator.settingsDraft.openAIAPIKeyInput },
                     set: { newValue in
                         coordinator.settingsDraft.openAIAPIKeyInput = newValue
                         coordinator.settingsDraft.openAIAPIKeyModified = true
+                        coordinator.clearOpenAIHealthCheckMessage()
                     }
                 )
             )
             .textFieldStyle(.roundedBorder)
 
             if coordinator.settingsDraft.openAIAPIKeyLoadFailed && !coordinator.settingsDraft.openAIAPIKeyModified {
-                Text("⚠️ 无法读取 Keychain 中已存 API Key；未编辑此栏时保存不会覆盖原 Key。")
+                Text("⚠️ 无法读取钥匙串中已存 API Key；未编辑此栏时保存不会覆盖原值。")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
@@ -568,7 +900,7 @@ public struct SettingsView: View {
                 if let status = coordinator.openAIHealthCheckMessage {
                     Text(status)
                         .font(.caption)
-                        .foregroundStyle(status.hasPrefix("✅") ? .green : .orange)
+                        .foregroundStyle(Self.healthMessageColor(status))
                         .lineLimit(2)
                 }
             }
@@ -585,7 +917,177 @@ public struct SettingsView: View {
             }
         }
 
-        // Section B: Live In-Meeting AI Advisor Preferences (v1.6)
+        // Section B: Native Local CLI Engine
+        Section("本地 CLI 引擎（免 Chrome / 免额外 API Key）") {
+            Picker(
+                "本地 CLI 工具",
+                selection: Binding(
+                    get: { coordinator.settingsDraft.draftConfig.localCLIAgent },
+                    set: { newAgent in
+                        coordinator.settingsDraft.draftConfig.localCLIAgent = newAgent
+                        coordinator.refreshLocalCLIAvailability(clearHealthMessage: true)
+                    }
+                )
+            ) {
+                ForEach(TerminalAgentKind.allCases) { agent in
+                    Text("\(agent.displayName) (\(agent.cliBinary))").tag(agent)
+                }
+            }
+
+            TextField(
+                "指定模型（可选，留空沿用 CLI 默认模型）",
+                text: $settingsDraft.draftConfig.localCLIModel,
+                prompt: Text("如 o4-mini / haiku / gemini-2.5-flash")
+            )
+            .textFieldStyle(.roundedBorder)
+            .onChange(of: settingsDraft.draftConfig.localCLIModel) { _, _ in
+                coordinator.clearLocalCLIHealthCheckMessage()
+            }
+
+            HStack {
+                Text("超时上限")
+                Spacer()
+                Stepper(
+                    "\(Int(coordinator.settingsDraft.draftConfig.localCLITimeoutSeconds)) 秒",
+                    value: Binding(
+                        get: {
+                            let val = Int(coordinator.settingsDraft.draftConfig.localCLITimeoutSeconds.rounded())
+                            return min(300, max(30, val))
+                        },
+                        set: { newValue in
+                            coordinator.settingsDraft.draftConfig.localCLITimeoutSeconds = TimeInterval(min(300, max(30, newValue)))
+                            coordinator.clearLocalCLIHealthCheckMessage()
+                        }
+                    ),
+                    in: 30...300,
+                    step: 15
+                )
+            }
+
+            HStack {
+                Button {
+                    Task { await coordinator.testLocalCLIConnection() }
+                } label: {
+                    if coordinator.isTestingLocalCLI {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("检测本地 CLI")
+                    }
+                }
+                .disabled(coordinator.isTestingLocalCLI)
+
+                if let status = coordinator.localCLIHealthCheckMessage {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(Self.healthMessageColor(status))
+                        .lineLimit(2)
+                } else {
+                    Text(coordinator.settingsDraft.isDraftLocalCLIAvailable
+                         ? "已检测到 \(coordinator.settingsDraft.draftConfig.localCLIAgent.displayName)（\(coordinator.settingsDraft.draftConfig.localCLIAgent.cliBinary)）"
+                         : "未检测到 \(coordinator.settingsDraft.draftConfig.localCLIAgent.cliBinary)（可点击检测验证）")
+                        .font(.caption)
+                        .foregroundStyle(coordinator.settingsDraft.isDraftLocalCLIAvailable ? Color.secondary : Color.orange)
+                }
+            }
+
+            Text("推荐：快通道用轻量 API（低延迟高频），慢通道 / 划句问答 / 终稿纪要选「本地 CLI 引擎」直复用本机订阅额度，不依赖 Chrome 插件。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        // Section C: Chrome Companion Plugin
+        Section("Chrome 伴侣插件") {
+            Toggle("随主端启动本地桥接服务 (127.0.0.1)", isOn: $settingsDraft.draftConfig.bridgeEnabled)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("伴侣插件端口")
+                    Spacer()
+                    TextField(
+                        "47822",
+                        text: Binding(
+                            get: { settingsDraft.bridgePortInput },
+                            set: { settingsDraft.updateBridgePortInput($0) }
+                        )
+                    )
+                    .frame(width: 90)
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                }
+                if let portErr = settingsDraft.bridgePortValidationError {
+                    Text("⚠️ \(portErr)")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(coordinator.bridgeStatus.isConnected ? Color.green : Color.gray)
+                    .frame(width: 8, height: 8)
+                if coordinator.bridgeStatus.isConnected {
+                    let onlineNames = coordinator.bridgeStatus.loggedInProviders.map(\.displayName)
+                    Text("已连接 · 已登录网页引擎：\(onlineNames.isEmpty ? "无已登录引擎" : onlineNames.joined(separator: " / "))")
+                        .font(.caption)
+                } else {
+                    Text(coordinator.bridgeServerRunning
+                         ? "等待 Chrome 伴侣插件连接 (ws://127.0.0.1:\(String(coordinator.config.bridgePort))/ws)"
+                         : "桥接服务未运行")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("配对 Token：\(coordinator.maskedBridgePairingTokenHint)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("复制 Token") {
+                    coordinator.copyBridgePairingToken()
+                }
+                .controlSize(.small)
+                Button("重新生成") {
+                    settingsDraft.showConfirmRegenerateBridgeToken = true
+                }
+                .controlSize(.small)
+                immediateEffectBadge
+            }
+
+            TextField(
+                "已配对扩展 ID（在 chrome://extensions 中查看）",
+                text: $settingsDraft.draftConfig.pairedExtensionId,
+                prompt: Text("例如：abcdefghijklmnopabcdefghijklmnop")
+            )
+            .textFieldStyle(.roundedBorder)
+
+            if let rejectedId = coordinator.lastRejectedExtensionId, !rejectedId.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("已拦截未配对扩展 ID：\(rejectedId)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.orange)
+                        Text("确认这是你加载的 Chrome 伴侣插件后，点击右侧一键信任（即时生效）。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("信任并填入") {
+                        Task { await coordinator.trustRejectedExtensionId() }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+
+        // Section D: Live In-Meeting AI Advisor Preferences
         Section("实时会中 AI 参谋（场景 · 立场 · 介入度 · 提问点名）") {
             VStack(alignment: .leading, spacing: 4) {
                 Picker("默认会议场景", selection: $settingsDraft.draftConfig.defaultScenario) {
@@ -640,7 +1142,7 @@ public struct SettingsView: View {
             }
         }
 
-        // Section C: Built-in & Custom `/` Tactical Slash Recipes
+        // Section E: Built-in & Custom `/` Tactical Slash Recipes
         Section("内建 & 自定义 / 参谋快令") {
             VStack(alignment: .leading, spacing: 6) {
                 Text("内建快令（在参谋输入框键入 `/` 即可联想触发）")
@@ -704,6 +1206,7 @@ public struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach($settingsDraft.draftConfig.customTacticalRecipes) { $recipe in
+                        let validationError = settingsDraft.customRecipeValidationError(for: recipe)
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 6) {
                                 TextField("/指令名", text: $recipe.slashCommand, prompt: Text("/例如：/容灾评审"))
@@ -740,10 +1243,16 @@ public struct SettingsView: View {
                             .lineLimit(2...4)
                             .textFieldStyle(.roundedBorder)
                             .font(.caption)
+
+                            if let validationError {
+                                Text("⚠️ \(validationError)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                            }
                         }
                         .padding(8)
                         .background(
-                            Color.secondary.opacity(0.08),
+                            (validationError != nil ? Color.red.opacity(0.06) : Color.secondary.opacity(0.08)),
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                     }
@@ -751,7 +1260,7 @@ public struct SettingsView: View {
             }
         }
 
-        // Section D: Fast & Slow Dual-Lane Sidebar Strategy
+        // Section F: Fast & Slow Dual-Lane Sidebar Strategy
         Section("快慢双通道侧边栏策略") {
             Toggle("快通道（概念解释 / 延伸扩展 · 20–40s 句末触发）", isOn: $settingsDraft.draftConfig.fastLaneConfig.enabled)
 
@@ -843,7 +1352,7 @@ public struct SettingsView: View {
             if (coordinator.settingsDraft.draftConfig.fastLaneChannel.webProviderID != nil
                 || coordinator.settingsDraft.draftConfig.slowLaneChannel.webProviderID != nil)
                 && !coordinator.bridgeStatus.isConnected {
-                Text("提示：侧边栏通道已选择网页模型，需保持 P1B Chrome 伴侣插件已连接且对应网页已登录；未连接或未登录时将每轮自动回落轻量 API（连续 3 次失败后本场切回 API）。")
+                Text("提示：侧边栏通道已选择网页模型，需保持 Chrome 伴侣插件已连接且对应网页已登录；未连接或未登录时将每轮自动回落轻量 API（连续 3 次失败后本场切回 API）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -852,7 +1361,7 @@ public struct SettingsView: View {
             if (coordinator.settingsDraft.draftConfig.fastLaneChannel == .localCLI
                 || coordinator.settingsDraft.draftConfig.slowLaneChannel == .localCLI)
                 && !coordinator.settingsDraft.isDraftLocalCLIAvailable {
-                Text("提示：侧边栏通道已选择本地 CLI 引擎，但当前尚未检测到 \(coordinator.settingsDraft.draftConfig.localCLIAgent.cliBinary)；请在下方点击「检测本地 CLI」或在终端确认已安装登录（不可用时将尝试回落轻量 API）。")
+                Text("提示：侧边栏通道已选择本地 CLI 引擎，但当前尚未检测到 \(coordinator.settingsDraft.draftConfig.localCLIAgent.cliBinary)；请在上方点击「检测本地 CLI」或在终端确认已安装登录（不可用时将尝试回落轻量 API）。")
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -895,179 +1404,10 @@ public struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Text("面试 / 线下模式默认关闭慢通道，会中可在右侧栏点击「注意雷达」按场次一键开启。严格执行 NO_INSIGHT 静默门控与整场去重；连续 3 次 API 失败自动暂停 60s；收起态仅新增「注意」卡时轻亮 💡。")
+            Text("面试 / 线下模式默认关闭慢通道，会中可在右侧栏点击「注意雷达」按场次一键开启。无新洞察时保持静默并自动整场去重；连续 3 次 API 失败自动暂停 60s；收起态仅新增「注意」卡时轻亮 💡。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-        }
-
-        // Section C: Native Local CLI Engine (Milestone A)
-        Section("本地 CLI 引擎（免 Chrome / 免额外 API Key）") {
-            Picker(
-                "本地 CLI 工具",
-                selection: Binding(
-                    get: { coordinator.settingsDraft.draftConfig.localCLIAgent },
-                    set: { newAgent in
-                        coordinator.settingsDraft.draftConfig.localCLIAgent = newAgent
-                        coordinator.refreshLocalCLIAvailability(clearHealthMessage: true)
-                    }
-                )
-            ) {
-                ForEach(TerminalAgentKind.allCases) { agent in
-                    Text("\(agent.displayName) (\(agent.cliBinary))").tag(agent)
-                }
-            }
-
-            TextField(
-                "指定模型（可选，留空沿用 CLI 默认模型）",
-                text: $settingsDraft.draftConfig.localCLIModel,
-                prompt: Text("如 o4-mini / haiku / gemini-2.5-flash")
-            )
-            .textFieldStyle(.roundedBorder)
-
-            HStack {
-                Text("超时上限")
-                Spacer()
-                Stepper(
-                    "\(Int(coordinator.settingsDraft.draftConfig.localCLITimeoutSeconds)) 秒",
-                    value: Binding(
-                        get: {
-                            let val = Int(coordinator.settingsDraft.draftConfig.localCLITimeoutSeconds.rounded())
-                            return min(300, max(30, val))
-                        },
-                        set: { newValue in
-                            coordinator.settingsDraft.draftConfig.localCLITimeoutSeconds = TimeInterval(min(300, max(30, newValue)))
-                        }
-                    ),
-                    in: 30...300,
-                    step: 15
-                )
-            }
-
-            HStack {
-                Button {
-                    Task { await coordinator.testLocalCLIConnection() }
-                } label: {
-                    if coordinator.isTestingLocalCLI {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("检测本地 CLI")
-                    }
-                }
-                .disabled(coordinator.isTestingLocalCLI)
-
-                if let status = coordinator.localCLIHealthCheckMessage {
-                    Text(status)
-                        .font(.caption)
-                        .foregroundStyle(status.hasPrefix("✅") ? .green : .orange)
-                        .lineLimit(2)
-                } else {
-                    Text(coordinator.settingsDraft.isDraftLocalCLIAvailable
-                         ? "已检测到 \(coordinator.settingsDraft.draftConfig.localCLIAgent.displayName)（\(coordinator.settingsDraft.draftConfig.localCLIAgent.cliBinary)）"
-                         : "未检测到 \(coordinator.settingsDraft.draftConfig.localCLIAgent.cliBinary)（可点击检测验证）")
-                        .font(.caption)
-                        .foregroundStyle(coordinator.settingsDraft.isDraftLocalCLIAvailable ? Color.secondary : Color.orange)
-                }
-            }
-
-            Text("推荐：快通道用轻量 API（低延迟高频），慢通道 / 划句问答 / 终稿纪要选「本地 CLI 引擎」直复用本机订阅额度，完全不依赖 Chrome 扩展。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-
-        // Section D: Chrome Companion Bridge (P1B)
-        Section("Chrome 伴侣插件桥接（P1B）") {
-            Toggle("随主端启动本地 WebSocket Bridge (127.0.0.1)", isOn: $settingsDraft.draftConfig.bridgeEnabled)
-
-            HStack {
-                Text("Bridge 端口")
-                Spacer()
-                TextField(
-                    "47822",
-                    value: $settingsDraft.draftConfig.bridgePort,
-                    format: .number.grouping(.never)
-                )
-                .frame(width: 90)
-                .textFieldStyle(.roundedBorder)
-            }
-
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(coordinator.bridgeStatus.isConnected ? Color.green : Color.gray)
-                    .frame(width: 8, height: 8)
-                if coordinator.bridgeStatus.isConnected {
-                    let onlineNames = coordinator.bridgeStatus.loggedInProviders.map(\.displayName)
-                    Text("已连接 · 已登录网页引擎：\(onlineNames.isEmpty ? "无已登录引擎" : onlineNames.joined(separator: " / "))")
-                        .font(.caption)
-                } else {
-                    Text(coordinator.bridgeServerRunning
-                         ? "等待 Chrome 伴侣插件连接 (ws://127.0.0.1:\(String(coordinator.config.bridgePort))/ws)"
-                         : "桥接服务未运行")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            HStack(spacing: 8) {
-                Text("配对 Token：\(coordinator.maskedBridgePairingTokenHint)")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("复制 Token") {
-                    coordinator.copyBridgePairingToken()
-                }
-                .controlSize(.small)
-                Button("重新生成") {
-                    Task { await coordinator.regenerateBridgePairingToken() }
-                }
-                .controlSize(.small)
-            }
-
-            TextField(
-                "已配对扩展 ID（Origin 白名单，chrome://extensions 中查看）",
-                text: $settingsDraft.draftConfig.pairedExtensionId,
-                prompt: Text("例如：abcdefghijklmnopabcdefghijklmnop")
-            )
-            .textFieldStyle(.roundedBorder)
-
-            if let rejectedId = coordinator.lastRejectedExtensionId, !rejectedId.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.shield.fill")
-                        .foregroundStyle(.orange)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("已拦截未配对扩展 ID：\(rejectedId)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.orange)
-                        Text("确认这是你加载的 Meeting Copilot 伴侣插件后，点击右侧一键信任。")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("信任并填入该扩展 ID") {
-                        Task { await coordinator.trustRejectedExtensionId() }
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                }
-                .padding(8)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-        }
-
-        // Section G: Global Tactical Hotkey Reference
-        Section("全局战术热键一览") {
-            VStack(alignment: .leading, spacing: 6) {
-                hotkeyReferenceRow(keys: "⌥Space", description: "展开 / 收起工作台与顶部刘海胶囊")
-                hotkeyReferenceRow(keys: "⌥B", description: "快速打红旗微书签")
-                hotkeyReferenceRow(keys: "⌥↩", description: "一键「怎么回」（基于近 90 秒速出 3 条口播提纲）")
-                hotkeyReferenceRow(keys: "⌥/", description: "展开并聚焦参谋输入框（扩写想法或输入 / 快令）")
-                hotkeyReferenceRow(keys: "⌥⇧S", description: "按需抓取当前屏幕本地 OCR 上下文入参")
-                hotkeyReferenceRow(keys: "⌥M", description: "鼠标穿透提词模式（浮窗不挡下方点击）")
-                hotkeyReferenceRow(keys: "⌘⇧P", description: "置顶浮窗 ↔ 标准 macOS 窗口切换")
-            }
-            .padding(.vertical, 2)
         }
     }
 
@@ -1100,7 +1440,7 @@ public struct SettingsView: View {
     @ViewBuilder
     private var contextAndTermsSections: some View {
         // Section A: Domain Glossary & ASR Homophone Correction
-        Section("专有词表与 ASR 谐音纠偏（Domain Glossary）") {
+        Section("领域术语表与谐音纠偏") {
             VStack(alignment: .leading, spacing: 6) {
                 Text("每行一条，支持「术语」或「正确术语（常被误识为 谐音词）」，自动注入快/慢通道与会后纪要，上限 2000 字且不会被长附件截断。")
                     .font(.caption)
@@ -1136,10 +1476,10 @@ public struct SettingsView: View {
             }
         }
 
-        // Section B: Pre-Meeting Context & Mounted Files
-        Section("会前资料与默认挂载文件") {
+        // Section B: Pre-Meeting Context & Default Mounted Files
+        Section("会前背景与默认挂载文件") {
             VStack(alignment: .leading, spacing: 6) {
-                Text("默认会前补充说明（Bootstrap）")
+                Text("默认开场背景说明")
                     .font(.subheadline)
 
                 ZStack(alignment: .topLeading) {
@@ -1172,21 +1512,22 @@ public struct SettingsView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("会前挂载本地纯文本 / Markdown 文件")
+                    Text("默认挂载的本地纯文本 / Markdown 文件")
                         .font(.subheadline)
                     Spacer()
                     Button("添加文件…") {
-                        coordinator.pickContextFiles()
+                        coordinator.pickDefaultContextFilesForDraft()
                     }
                     .controlSize(.small)
                 }
 
-                if coordinator.activeContextFiles.isEmpty {
-                    Text("未挂载文件（支持 .md / .txt / 源码，纯文本安全读取，零录屏权限）")
+                let draftContextFiles = coordinator.settingsDraft.draftConfig.attachedContextFiles
+                if draftContextFiles.isEmpty {
+                    Text("未挂载默认文件（支持 .md / .txt / 源码，点击底部「保存设置」后对新会议生效，不会修改已归档历史会议）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(coordinator.activeContextFiles, id: \.self) { filePath in
+                    ForEach(draftContextFiles, id: \.self) { filePath in
                         HStack(spacing: 6) {
                             Image(systemName: "doc.text")
                                 .font(.caption)
@@ -1197,7 +1538,7 @@ public struct SettingsView: View {
                                 .truncationMode(.middle)
                             Spacer()
                             Button {
-                                coordinator.removeContextFile(filePath)
+                                coordinator.removeDefaultContextFileFromDraft(filePath)
                             } label: {
                                 Image(systemName: "minus.circle.fill")
                                     .foregroundStyle(.secondary)
@@ -1205,19 +1546,41 @@ public struct SettingsView: View {
                             .buttonStyle(.plain)
                         }
                     }
+                    Text("点击底部「保存设置」后生效，不会修改已归档的历史会议。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
 
-        // Section C: Zero-Daemon Launch-Time Calendar Prefill (EventKit)
-        Section("启动日历预填（零常驻 EventKit）") {
+        // Section C: Launch-Time Calendar Prefill
+        Section("日历日程预填（可选）") {
             HStack(spacing: 8) {
                 calendarAccessBadge
                 Spacer()
-                Button("授权并刷新当前日程") {
-                    coordinator.refreshCalendarPrefill(requestPermission: true)
+                switch coordinator.calendarAccessState {
+                case .denied:
+                    Button("打开系统隐私设置") {
+                        coordinator.openCalendarPrivacySystemSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("刷新") {
+                        coordinator.refreshCalendarPrefill(requestPermission: false)
+                    }
+                    .controlSize(.small)
+                case .notDetermined:
+                    Button("授权并刷新日程") {
+                        coordinator.refreshCalendarPrefill(requestPermission: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                case .authorized:
+                    Button("刷新当前日程") {
+                        coordinator.refreshCalendarPrefill(requestPermission: false)
+                    }
+                    .controlSize(.small)
                 }
-                .controlSize(.small)
             }
 
             if let meeting = coordinator.activeUpcomingCalendarMeeting {
@@ -1240,19 +1603,27 @@ public struct SettingsView: View {
                 }
             }
 
-            Text("零后台定时器与常驻进程：仅在启动已授权或手动点击刷新时按需读取 macOS 日历，用于一键预填会议标题与发言人改名快选。")
+            Text("纯可选功能，不授权不影响录音与 AI。授权后仅在打开新建会议时一次性读取当前/即将开始的日程标题与参会人，帮你免手打预填。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
 
-        // Section D: Cross-Meeting Known Terms (`known_terms.json`)
-        Section("已掌握术语表（known_terms.json · 跨会议不再解释）") {
+        // Section D: Cross-Meeting Known Terms
+        Section("已掌握术语表（跨会议不再解释）") {
             if coordinator.knownTerms.isEmpty {
                 Text("暂无忽略术语。在右侧栏「概念」卡片点击「不再解释」即可加入此表，后续会议自动跳过。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
+                HStack {
+                    Text("点击术语右侧 × 移除后立即生效")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    immediateEffectBadge
+                }
+
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 150), spacing: 8)],
                     alignment: .leading,
@@ -1278,7 +1649,7 @@ public struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
-                            .help("从已掌握术语表中移除")
+                            .help("从已掌握术语表中移除（即时生效）")
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
@@ -1336,17 +1707,18 @@ public struct SettingsView: View {
                         .font(.subheadline)
                     Spacer()
                     Button("添加目录…") {
-                        coordinator.pickBoundDirectories()
+                        coordinator.pickDefaultBoundDirectoriesForDraft()
                     }
                     .controlSize(.small)
                 }
 
-                if coordinator.activeBoundDirs.isEmpty {
-                    Text("未绑定目录（不绑定也可正常问答；绑定后直抛 agy/终端 Agent 自动切入对应仓库）")
+                let draftBoundDirs = coordinator.settingsDraft.draftConfig.boundDirs
+                if draftBoundDirs.isEmpty {
+                    Text("未绑定默认目录（不绑定也可正常问答；点击底部「保存设置」后对新会议生效，不会修改已归档历史会议）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(Array(coordinator.activeBoundDirs.enumerated()), id: \.element) { idx, dirPath in
+                    ForEach(Array(draftBoundDirs.enumerated()), id: \.element) { idx, dirPath in
                         HStack(spacing: 6) {
                             if idx == 0 {
                                 Text("主")
@@ -1357,7 +1729,7 @@ public struct SettingsView: View {
                                     .background(Color.indigo, in: Capsule())
                             } else {
                                 Button("设为主") {
-                                    coordinator.promoteBoundDirectoryToPrimary(dirPath)
+                                    coordinator.promoteDefaultBoundDirectoryInDraft(dirPath)
                                 }
                                 .font(.caption2)
                                 .buttonStyle(.bordered)
@@ -1369,7 +1741,7 @@ public struct SettingsView: View {
                                 .truncationMode(.middle)
                             Spacer()
                             Button {
-                                coordinator.removeBoundDirectory(dirPath)
+                                coordinator.removeDefaultBoundDirectoryFromDraft(dirPath)
                             } label: {
                                 Image(systemName: "minus.circle.fill")
                                     .foregroundStyle(.secondary)
@@ -1377,6 +1749,9 @@ public struct SettingsView: View {
                             .buttonStyle(.plain)
                         }
                     }
+                    Text("点击底部「保存设置」后生效，不会修改已归档的历史会议。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -1493,16 +1868,26 @@ public struct SettingsView: View {
                 .foregroundStyle(.secondary)
             }
 
-            HStack {
-                Text("HTTP MCP 端口")
-                Spacer()
-                TextField(
-                    "47821",
-                    value: $settingsDraft.draftConfig.mcpPort,
-                    format: .number.grouping(.never)
-                )
-                .frame(width: 90)
-                .textFieldStyle(.roundedBorder)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("HTTP MCP 端口")
+                    Spacer()
+                    TextField(
+                        "47821",
+                        text: Binding(
+                            get: { settingsDraft.mcpPortInput },
+                            set: { settingsDraft.updateMCPPortInput($0) }
+                        )
+                    )
+                    .frame(width: 90)
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                }
+                if let portErr = settingsDraft.mcpPortValidationError {
+                    Text("⚠️ \(portErr)")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
 
             HStack(spacing: 8) {
@@ -1515,9 +1900,10 @@ public struct SettingsView: View {
                 }
                 .controlSize(.small)
                 Button("重新生成") {
-                    Task { await coordinator.regenerateMCPAuthToken() }
+                    settingsDraft.showConfirmRegenerateMCPToken = true
                 }
                 .controlSize(.small)
+                immediateEffectBadge
             }
 
             Text("本机 CLI/Agent 可读取 ~/Library/Application Support/MeetingCopilot/mcp_token（0600 权限）传入 Authorization: Bearer")
@@ -1538,42 +1924,95 @@ public struct SettingsView: View {
                 .textSelection(.enabled)
         }
 
-        // Section D: Session-Scoped Second-Screen LAN Teleprompter (v1.7)
+        // Section D: Session-Scoped Second-Screen LAN Teleprompter
         Section("会话级手机第二屏（局域网提词）") {
+            let activePort = coordinator.activeSecondScreenPort ?? coordinator.config.secondScreenPort
+            let canStartSecondScreen = coordinator.currentSession != nil
+                && settingsDraft.secondScreenPortValidationError == nil
+
             HStack(spacing: 8) {
                 Circle()
                     .fill(coordinator.isSecondScreenRunning ? Color.green : Color.gray)
                     .frame(width: 8, height: 8)
                 Text(
                     coordinator.isSecondScreenRunning
-                        ? "手机第二屏运行中（端口 \(String(coordinator.config.secondScreenPort))）"
-                        : "手机第二屏未开启（默认端口 \(String(settingsDraft.draftConfig.secondScreenPort))）"
+                        ? "手机第二屏运行中（端口 \(String(activePort))）"
+                        : "手机第二屏未开启（端口 \(settingsDraft.secondScreenPortInput)）"
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 Spacer()
                 Button(coordinator.isSecondScreenRunning ? "关闭第二屏" : "开启手机第二屏") {
-                    coordinator.toggleSecondScreenServer()
+                    coordinator.toggleSecondScreenServer(
+                        portOverride: coordinator.isSecondScreenRunning ? nil : settingsDraft.parsedSecondScreenPort
+                    )
                 }
                 .controlSize(.small)
-                if coordinator.isSecondScreenRunning && !coordinator.secondScreenPairingURL.isEmpty {
-                    Button("复制链接") {
-                        coordinator.copySecondScreenPairingURL()
-                    }
-                    .controlSize(.small)
-                }
+                .disabled(!coordinator.isSecondScreenRunning && !canStartSecondScreen)
             }
 
-            HStack {
-                Text("局域网提词端口")
-                Spacer()
-                TextField(
-                    "47823",
-                    value: $settingsDraft.draftConfig.secondScreenPort,
-                    format: .number.grouping(.never)
+            if !coordinator.isSecondScreenRunning && coordinator.currentSession == nil {
+                Text("需先开始录制或打开一场会议后开启。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if coordinator.isSecondScreenRunning && !coordinator.secondScreenPairingURL.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("局域网访问链接（端口 \(String(activePort))）")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        immediateEffectBadge
+                    }
+                    HStack(spacing: 6) {
+                        Text(coordinator.secondScreenPairingURL)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Spacer(minLength: 4)
+                        Button("复制链接") {
+                            coordinator.copySecondScreenPairingURL()
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        Button("刷新口令") {
+                            coordinator.regenerateSecondScreenToken()
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(8)
+                .background(
+                    Color.green.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                 )
-                .frame(width: 90)
-                .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("局域网提词端口")
+                    Spacer()
+                    TextField(
+                        "47823",
+                        text: Binding(
+                            get: { settingsDraft.secondScreenPortInput },
+                            set: { settingsDraft.updateSecondScreenPortInput($0) }
+                        )
+                    )
+                    .frame(width: 90)
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                }
+                if let portErr = settingsDraft.secondScreenPortValidationError {
+                    Text("⚠️ \(portErr)")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
 
             Text("仅限可信局域网明文 HTTP 传输（无 HTTPS 加密），使用一次性随机令牌，关闭会话或退出 App 即销毁（0 MB 常驻）。")
@@ -1603,10 +2042,11 @@ public struct SettingsView: View {
                 }
                 .controlSize(.small)
                 Button("清空") {
-                    Task { await coordinator.clearMCPAuditLog() }
+                    settingsDraft.showConfirmClearMCPAuditLog = true
                 }
                 .controlSize(.small)
                 .disabled(coordinator.recentMCPAuditEntries.isEmpty)
+                immediateEffectBadge
             }
 
             let visibleAuditEntries = Array(coordinator.recentMCPAuditEntries.prefix(10))
@@ -1660,15 +2100,25 @@ public struct SettingsView: View {
     private var storageAndPrivacySections: some View {
         // Section A: Obsidian Vault Export
         Section("Obsidian Vault 归档（音文严格分离）") {
-            TextField("Obsidian Vault 目录路径", text: $settingsDraft.draftConfig.obsidianVaultPath, prompt: Text("~/Documents/md_document"))
-                .textFieldStyle(.roundedBorder)
+            HStack(spacing: 6) {
+                TextField("Obsidian Vault 目录路径", text: $settingsDraft.draftConfig.obsidianVaultPath, prompt: Text("~/Documents/md_document"))
+                    .textFieldStyle(.roundedBorder)
+                Button("选择…") {
+                    coordinator.pickObsidianVaultDirectory()
+                }
+            }
 
             TextField("Vault 子目录", text: $settingsDraft.draftConfig.obsidianSubdirectory, prompt: Text("Meetings"))
                 .textFieldStyle(.roundedBorder)
 
             HStack {
-                Button("原子导出当前会话至 Obsidian") {
-                    Task { await coordinator.exportCurrentSessionToObsidian() }
+                Button("导出当前会话至 Obsidian") {
+                    Task {
+                        await coordinator.exportCurrentSessionToObsidian(
+                            vaultPathOverride: coordinator.settingsDraft.draftConfig.obsidianVaultPath,
+                            subdirectoryOverride: coordinator.settingsDraft.draftConfig.obsidianSubdirectory
+                        )
+                    }
                 }
                 .disabled(coordinator.currentSession == nil)
 
@@ -1679,8 +2129,8 @@ public struct SettingsView: View {
             }
         }
 
-        // Section B: 30-Day Local Audio Retention & Independent Cloud Archive
-        Section("30 天本机音频留存与独立云归档") {
+        // Section B: Local Audio Retention & Independent Cloud Archive
+        Section("\(coordinator.settingsDraft.draftConfig.audioRetentionDays) 天本机音频留存与独立云归档") {
             HStack {
                 Text("本机音频保留天数（仅会后/设置页提醒，绝不静默删档）")
                 Spacer()
@@ -1744,7 +2194,8 @@ public struct SettingsView: View {
                         Task {
                             await coordinator.archiveExpiredAudioToCloud(
                                 retentionDaysOverride: coordinator.settingsDraft.draftConfig.audioRetentionDays,
-                                archivePathOverride: coordinator.settingsDraft.draftConfig.cloudAudioArchivePath
+                                archivePathOverride: coordinator.settingsDraft.draftConfig.cloudAudioArchivePath,
+                                obsidianVaultPathOverride: coordinator.settingsDraft.draftConfig.obsidianVaultPath
                             )
                         }
                     }
@@ -1757,7 +2208,7 @@ public struct SettingsView: View {
 
         // Section C: Privacy & Workbench Preferences
         Section("隐私与工作台偏好") {
-            Toggle("屏幕共享隐藏窗口（基础 sharingType = .none）", isOn: $settingsDraft.draftConfig.hideFromScreenSharing)
+            Toggle("屏幕共享时隐藏窗口", isOn: $settingsDraft.draftConfig.hideFromScreenSharing)
             Toggle("待命时完全隐匿刘海（隐藏两侧微耳，点物理刘海或 ⌥Space 展开）", isOn: $settingsDraft.draftConfig.stealthNotchWhenIdle)
             Toggle("展开工作台时默认显示右侧 AI 侧边栏", isOn: $settingsDraft.draftConfig.sidebarVisibleByDefault)
             Toggle("默认使用浮窗模式（刘海胶囊 + 置顶浮窗）", isOn: $settingsDraft.draftConfig.workbenchAlwaysOnTop)
@@ -1782,9 +2233,7 @@ public struct SettingsView: View {
                     in: AppConfig.workbenchOpacityRange
                 )
                 .onChange(of: settingsDraft.draftConfig.workbenchOpacity) { _, newValue in
-                    if abs(coordinator.workbenchOpacity - newValue) > 0.001 {
-                        coordinator.setWorkbenchOpacity(newValue)
-                    }
+                    coordinator.previewWorkbenchOpacity(newValue)
                 }
 
                 HStack(spacing: 6) {
@@ -1793,22 +2242,120 @@ public struct SettingsView: View {
                         let isSelected = abs(settingsDraft.draftConfig.workbenchOpacity - preset) < 0.02
                         Button("\(String(presetPercent))%") {
                             settingsDraft.draftConfig.workbenchOpacity = preset
-                            coordinator.setWorkbenchOpacity(preset)
+                            coordinator.previewWorkbenchOpacity(preset)
                         }
                         .controlSize(.mini)
                         .buttonStyle(.bordered)
                         .tint(isSelected ? .accentColor : .secondary)
                     }
                     Spacer()
-                    Text("支持 45%–100%，可搭配 ⌥M 鼠标穿透提词")
+                    Text("支持 45%–100%，点击「保存设置」后持久化；放弃或关闭将恢复原值")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
         }
+
+        // Section D: Hotkeys Reference (Global vs In-Window)
+        Section("快捷键一览") {
+            if !coordinator.failedHotKeys.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                    Text("以下全局热键在启动时注册冲突：\(coordinator.failedHotKeys.joined(separator: "、"))。可通过菜单栏图标或界面按钮操作。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("全局热键（任意应用前台可用）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                hotkeyReferenceRow(keys: "⌥Space", description: "展开 / 收起工作台与顶部刘海胶囊")
+                hotkeyReferenceRow(keys: "⌥B", description: "快速打红旗微书签")
+                hotkeyReferenceRow(keys: "⌥↩", description: "一键「怎么回」（基于近 90 秒速出 3 条口播提纲）")
+                hotkeyReferenceRow(keys: "⌥/", description: "展开并聚焦参谋输入框（扩写想法或输入 / 快令）")
+                hotkeyReferenceRow(keys: "⌥⇧S", description: "按需抓取当前屏幕本地 OCR 上下文入参")
+                hotkeyReferenceRow(keys: "⌥M", description: "鼠标穿透提词模式（浮窗不挡下方点击）")
+            }
+            .padding(.vertical, 2)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("窗口内快捷键（应用处于前台时可用）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                hotkeyReferenceRow(keys: "⌘⇧P", description: "置顶浮窗 ↔ 普通窗口切换")
+                hotkeyReferenceRow(keys: "⌘⇧F", description: "工作台 ↔ 沉浸最大化切换")
+                hotkeyReferenceRow(keys: "⌘N", description: "新建会议草稿")
+                hotkeyReferenceRow(keys: "⌘,", description: "打开偏好设置")
+                hotkeyReferenceRow(keys: "⌘S", description: "保存设置（在偏好设置窗口内）")
+                hotkeyReferenceRow(keys: "⌘W", description: "关闭当前窗口")
+            }
+            .padding(.vertical, 2)
+        }
     }
 
     // MARK: - Helpers
+
+    private var immediateEffectBadge: some View {
+        Text("即时生效")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(Color.secondary.opacity(0.12), in: Capsule())
+    }
+
+    private var screenCapturePermissionBadge: some View {
+        let authorized = settingsDraft.isScreenCaptureAuthorized
+        let label = authorized ? "已授权" : "未授权"
+        let color: Color = authorized ? .green : .orange
+        let icon = authorized ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+
+        return HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.caption2)
+            Text(label)
+                .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(color.opacity(0.14), in: Capsule())
+    }
+
+    private static func toastColor(for severity: ToastSeverity) -> Color {
+        switch severity {
+        case .success:
+            return .green
+        case .info:
+            return .accentColor
+        case .warning:
+            return .orange
+        case .error:
+            return .red
+        }
+    }
+
+    private static func healthMessageColor(_ status: String) -> Color {
+        if status.hasPrefix("✅") {
+            return .green
+        }
+        if status.hasPrefix("❌") {
+            return .red
+        }
+        if status.hasPrefix("⚠️") {
+            return .orange
+        }
+        return .secondary
+    }
 
     private var calendarAccessBadge: some View {
         let (label, color, icon): (String, Color, String) = {

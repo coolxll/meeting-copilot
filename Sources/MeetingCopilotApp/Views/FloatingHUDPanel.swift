@@ -13,11 +13,12 @@ public struct NotchGeometry: Equatable, Sendable {
 
     public static let standbyEarWidth: CGFloat = 34
     public static let activeEarWidth: CGFloat = 112
+    public static let activeTickerRightEarWidth: CGFloat = 196
     public static let nonNotchedActiveCenterGap: CGFloat = 24
     public static let nonNotchedStealthWidth: CGFloat = 76
     public static let nonNotchedStealthHeight: CGFloat = 24
     public static let nonNotchedHiddenWidth: CGFloat = 120
-    public static let nonNotchedHiddenHeight: CGFloat = 8
+    public static let nonNotchedHiddenHeight: CGFloat = 14
     public static let topConcaveCornerRadius: CGFloat = 8
     public static let bottomCornerRadius: CGFloat = 12
 
@@ -99,11 +100,16 @@ public struct NotchGeometry: Equatable, Sendable {
         }
     }
 
-    public func collapsedSize(activeEars: Bool, stealthIdle: Bool = false) -> NSSize {
+    public func collapsedSize(
+        activeEars: Bool,
+        stealthIdle: Bool = false,
+        tickerExpanded: Bool = false
+    ) -> NSSize {
         if activeEars {
-            let rawWidth = hasHardwareNotch
-                ? (Self.activeEarWidth + notchWidth + Self.activeEarWidth)
-                : (Self.activeEarWidth + Self.nonNotchedActiveCenterGap + Self.activeEarWidth)
+            let leftWidth = Self.activeEarWidth
+            let rightWidth = tickerExpanded ? Self.activeTickerRightEarWidth : Self.activeEarWidth
+            let centerGap = hasHardwareNotch ? notchWidth : Self.nonNotchedActiveCenterGap
+            let rawWidth = leftWidth + centerGap + rightWidth
             return NSSize(width: min(rawWidth, screenFrame.width), height: notchHeight)
         }
         if stealthIdle {
@@ -122,9 +128,32 @@ public struct NotchGeometry: Equatable, Sendable {
         )
     }
 
-    public func collapsedFrame(activeEars: Bool, stealthIdle: Bool = false) -> NSRect {
-        let size = collapsedSize(activeEars: activeEars, stealthIdle: stealthIdle)
-        let originX = notchCenterX - size.width / 2.0
+    public func collapsedFrame(
+        activeEars: Bool,
+        stealthIdle: Bool = false,
+        tickerExpanded: Bool = false,
+        nonNotchedHorizontalOffset: CGFloat = 0
+    ) -> NSRect {
+        let size = collapsedSize(
+            activeEars: activeEars,
+            stealthIdle: stealthIdle,
+            tickerExpanded: tickerExpanded
+        )
+        let rawOriginX: CGFloat
+        if activeEars && hasHardwareNotch {
+            // Keep the center camera spacer strictly aligned with the physical MacBook notch
+            // even when the right ear temporarily widens for a tactical ticker or collapsed toast.
+            rawOriginX = notchCenterX - (notchWidth / 2.0) - Self.activeEarWidth
+        } else if activeEars && !hasHardwareNotch {
+            rawOriginX = (notchCenterX - size.width / 2.0) + nonNotchedHorizontalOffset
+        } else {
+            rawOriginX = notchCenterX - size.width / 2.0
+        }
+        let minX = hasHardwareNotch ? screenFrame.minX : (screenFrame.minX + 8)
+        let maxX = hasHardwareNotch
+            ? (screenFrame.maxX - size.width)
+            : max(minX, screenFrame.maxX - size.width - 8)
+        let originX = min(max(rawOriginX, minX), maxX)
         let originY = topEdgeY - size.height
         return NSRect(x: originX, y: originY, width: size.width, height: size.height)
     }
@@ -226,8 +255,17 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
     public private(set) var isActiveNotchEarsMode: Bool = false
     public private(set) var currentNotchGeometry: NotchGeometry
     public var onNotchGeometryChanged: (@MainActor (NotchGeometry) -> Void)?
+    public var onRequestCollapseFromKeyEquivalent: (@MainActor () -> Void)?
+    public var onTogglePinnedOnTopKeyEquivalent: (@MainActor () -> Void)?
+    public var onToggleMaximizeKeyEquivalent: (@MainActor () -> Void)?
 
+    private static let expandedTopBarDragZoneHeight: CGFloat = 42
     private var isStealthIdleMode: Bool = false
+    private var isTickerExpandedMode: Bool = false
+    private var nonNotchedActiveHorizontalOffset: CGFloat = 0
+    private var pillDragStartScreenPoint: NSPoint?
+    private var pillDragStartOriginX: CGFloat = 0
+    private var isPillHorizontalDragging: Bool = false
     private var isTransitioningLayout: Bool = false
     private var layoutTransitionGeneration: Int = 0
     private var needsFrameRefreshOnShow: Bool = false
@@ -239,7 +277,100 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
     }
 
     public override var canBecomeMain: Bool {
-        isExpandedMode && (!isPinnedOnTop || isMaximizedMode)
+        isExpandedMode && !isPinnedOnTop
+    }
+
+    public override func performClose(_ sender: Any?) {
+        if isExpandedMode {
+            onRequestCollapseFromKeyEquivalent?()
+        }
+    }
+
+    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if isExpandedMode, event.type == .keyDown {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            if flags == [.command], key == "w" {
+                onRequestCollapseFromKeyEquivalent?()
+                return true
+            }
+            if flags == [.command, .shift], key == "p" {
+                onTogglePinnedOnTopKeyEquivalent?()
+                return true
+            }
+            if flags == [.command, .shift], key == "f" {
+                onToggleMaximizeKeyEquivalent?()
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    public override func sendEvent(_ event: NSEvent) {
+        // Scope expanded Floating HUD window dragging strictly to the top control bar (~42pt)
+        // so dragging inside transcript text or the split-pane divider is never hijacked.
+        if event.type == .leftMouseDown {
+            if isExpandedMode && isPinnedOnTop && !isMaximizedMode && !clickThroughEnabled {
+                let inTopBar = event.locationInWindow.y >= (self.frame.height - Self.expandedTopBarDragZoneHeight)
+                self.isMovableByWindowBackground = inTopBar
+            } else {
+                self.isMovableByWindowBackground = false
+            }
+        }
+
+        // Allow horizontal dragging of the active collapsed pill on non-notched displays
+        // so users can slide it out of the way of centered browser/meeting tabs.
+        if !isExpandedMode && isActiveNotchEarsMode && !currentNotchGeometry.hasHardwareNotch {
+            switch event.type {
+            case .leftMouseDown:
+                pillDragStartScreenPoint = NSEvent.mouseLocation
+                pillDragStartOriginX = self.frame.origin.x
+                isPillHorizontalDragging = false
+            case .leftMouseDragged:
+                if let start = pillDragStartScreenPoint {
+                    let dx = NSEvent.mouseLocation.x - start.x
+                    if !isPillHorizontalDragging && abs(dx) >= 6 {
+                        isPillHorizontalDragging = true
+                    }
+                    if isPillHorizontalDragging {
+                        let minX = currentNotchGeometry.screenFrame.minX + 8
+                        let maxX = max(minX, currentNotchGeometry.screenFrame.maxX - self.frame.width - 8)
+                        let clampedX = min(max(pillDragStartOriginX + dx, minX), maxX)
+                        let originY = currentNotchGeometry.topEdgeY - self.frame.height
+                        self.setFrameOrigin(NSPoint(x: clampedX, y: originY))
+                        nonNotchedActiveHorizontalOffset = clampedX - (currentNotchGeometry.notchCenterX - self.frame.width / 2.0)
+                        return
+                    }
+                }
+            case .leftMouseUp:
+                if isPillHorizontalDragging {
+                    pillDragStartScreenPoint = nil
+                    isPillHorizontalDragging = false
+                    if let syntheticUp = NSEvent.mouseEvent(
+                        with: .leftMouseUp,
+                        location: NSPoint(x: -10_000, y: -10_000),
+                        modifierFlags: event.modifierFlags,
+                        timestamp: event.timestamp,
+                        windowNumber: self.windowNumber,
+                        context: nil,
+                        eventNumber: event.eventNumber,
+                        clickCount: 0,
+                        pressure: 0
+                    ) {
+                        super.sendEvent(syntheticUp)
+                    }
+                    return
+                }
+                pillDragStartScreenPoint = nil
+            default:
+                break
+            }
+        } else if pillDragStartScreenPoint != nil || isPillHorizontalDragging {
+            pillDragStartScreenPoint = nil
+            isPillHorizontalDragging = false
+        }
+
+        super.sendEvent(event)
     }
 
     public override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
@@ -279,7 +410,8 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
             .stationary,
             .ignoresCycle
         ]
-        self.sharingType = .readOnly
+        // Fail-closed on screen-share visibility until config.json explicitly loads.
+        self.sharingType = .none
 
         let hostingView = NSHostingView(rootView: rootView)
         hostingView.sizingOptions = []
@@ -306,6 +438,8 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
     public func hideForStandardWindow() {
         layoutTransitionGeneration &+= 1
         isTransitioningLayout = false
+        pillDragStartScreenPoint = nil
+        isPillHorizontalDragging = false
         needsFrameRefreshOnShow = true
         self.orderOut(nil)
     }
@@ -317,19 +451,23 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         allowsKeyInput: Bool,
         activeNotchEars: Bool = false,
         stealthIdle: Bool = false,
+        tickerExpanded: Bool = false,
         animated: Bool = true,
         preferredScreen: NSScreen? = nil
     ) {
         self.allowsKeyInput = allowsKeyInput
+        pillDragStartScreenPoint = nil
+        isPillHorizontalDragging = false
         let targetScreen = preferredScreen ?? self.screen ?? NSScreen.main ?? NSScreen.screens.first
         let resolvedNotchGeometry = NotchGeometry.detect(for: targetScreen)
         let notchGeometryChanged = (resolvedNotchGeometry != currentNotchGeometry)
         updateNotchGeometry(resolvedNotchGeometry)
 
         let targetMaximized = expanded && maximized
-        let targetEffectivePinned = !expanded || (pinnedOnTop && !targetMaximized)
+        let targetEffectivePinned = !expanded || pinnedOnTop
         let targetActiveNotchEars = !expanded && activeNotchEars
         let targetStealthIdle = stealthIdle
+        let targetTickerExpanded = targetActiveNotchEars && tickerExpanded
 
         let wasHidden = !self.isVisible || needsFrameRefreshOnShow
         needsFrameRefreshOnShow = false
@@ -338,11 +476,15 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         let wasMaximized = isMaximizedMode
         let wasActiveNotchEars = isActiveNotchEarsMode
         let wasStealthIdle = isStealthIdleMode
-        let wasEffectivePinned = !wasExpanded || (isPinnedOnTop && !wasMaximized)
+        let wasTickerExpanded = isTickerExpandedMode
+        let wasEffectivePinned = !wasExpanded || isPinnedOnTop
 
         let geometryChanged = (wasExpanded != expanded)
             || (wasMaximized != targetMaximized)
-            || (!expanded && (wasActiveNotchEars != targetActiveNotchEars || (!targetActiveNotchEars && wasStealthIdle != targetStealthIdle) || notchGeometryChanged))
+            || (!expanded && (wasActiveNotchEars != targetActiveNotchEars
+                || (targetActiveNotchEars && wasTickerExpanded != targetTickerExpanded)
+                || (!targetActiveNotchEars && wasStealthIdle != targetStealthIdle)
+                || notchGeometryChanged))
             || wasHidden
         let pinModeChanged = (wasEffectivePinned != targetEffectivePinned) || (isPinnedOnTop != pinnedOnTop) || wasHidden
 
@@ -356,6 +498,7 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         isPinnedOnTop = pinnedOnTop
         isActiveNotchEarsMode = targetActiveNotchEars
         isStealthIdleMode = targetStealthIdle
+        isTickerExpandedMode = targetTickerExpanded
 
         if geometryChanged || pinModeChanged {
             if !expanded {
@@ -379,7 +522,8 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
                     NSApp.setActivationPolicy(.accessory)
                 }
             } else if targetEffectivePinned {
-                // Expanded Floating HUD
+                // Expanded Floating HUD (both normal and immersive maximized stay floating on
+                // full-screen Spaces without switching NSApp to .regular).
                 self.styleMask = [.borderless, .nonactivatingPanel, .resizable]
                 self.isFloatingPanel = true
                 self.level = .floating
@@ -389,19 +533,19 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
                     .stationary,
                     .ignoresCycle
                 ]
-                self.isMovableByWindowBackground = true
-                self.ignoresMouseEvents = clickThroughEnabled
+                self.isMovableByWindowBackground = false
+                self.ignoresMouseEvents = targetMaximized ? false : clickThroughEnabled
                 self.hasShadow = true
                 if NSApp.activationPolicy() != .accessory {
                     NSApp.setActivationPolicy(.accessory)
                 }
             } else {
-                // Floating HUD Immersive Fill-Screen Maximize
+                // Fallback non-pinned panel mode
                 self.styleMask = [.borderless, .resizable]
                 self.isFloatingPanel = false
                 self.level = .normal
                 self.collectionBehavior = [.moveToActiveSpace, .managed]
-                self.isMovableByWindowBackground = !targetMaximized
+                self.isMovableByWindowBackground = false
                 self.ignoresMouseEvents = false
                 self.hasShadow = true
                 if NSApp.activationPolicy() != .regular {
@@ -430,7 +574,9 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
             } else {
                 targetFrame = resolvedNotchGeometry.collapsedFrame(
                     activeEars: targetActiveNotchEars,
-                    stealthIdle: targetStealthIdle
+                    stealthIdle: targetStealthIdle,
+                    tickerExpanded: targetTickerExpanded,
+                    nonNotchedHorizontalOffset: nonNotchedActiveHorizontalOffset
                 )
             }
 
@@ -516,7 +662,7 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
     }
 
     public func bringNormalWindowToFront() {
-        guard isVisible && isExpandedMode && (!isPinnedOnTop || isMaximizedMode) else { return }
+        guard isVisible && isExpandedMode else { return }
         NSApp.activate(ignoringOtherApps: true)
         self.makeKeyAndOrderFront(nil)
     }
@@ -528,7 +674,8 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
     public func snapToNotchTopCenter(
         expanded: Bool = false,
         activeNotchEars: Bool? = nil,
-        stealthIdle: Bool? = nil
+        stealthIdle: Bool? = nil,
+        tickerExpanded: Bool? = nil
     ) {
         let targetScreen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
         let geometry = NotchGeometry.detect(for: targetScreen)
@@ -541,14 +688,21 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         } else {
             let showEars = activeNotchEars ?? isActiveNotchEarsMode
             let useStealthIdle = stealthIdle ?? isStealthIdleMode
+            let useTickerExpanded = showEars && (tickerExpanded ?? isTickerExpandedMode)
             isActiveNotchEarsMode = showEars
             isStealthIdleMode = useStealthIdle
+            isTickerExpandedMode = useTickerExpanded
             self.level = Self.collapsedNotchWindowLevel
             self.hasShadow = false
             self.isMovableByWindowBackground = false
             self.ignoresMouseEvents = false
             self.alphaValue = 1.0
-            frame = geometry.collapsedFrame(activeEars: showEars, stealthIdle: useStealthIdle)
+            frame = geometry.collapsedFrame(
+                activeEars: showEars,
+                stealthIdle: useStealthIdle,
+                tickerExpanded: useTickerExpanded,
+                nonNotchedHorizontalOffset: nonNotchedActiveHorizontalOffset
+            )
         }
 
         self.minSize = NSSize(width: 1, height: 1)
@@ -573,7 +727,9 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         if !isExpandedMode {
             targetFrame = geometry.collapsedFrame(
                 activeEars: isActiveNotchEarsMode,
-                stealthIdle: isStealthIdleMode
+                stealthIdle: isStealthIdleMode,
+                tickerExpanded: isTickerExpandedMode,
+                nonNotchedHorizontalOffset: nonNotchedActiveHorizontalOffset
             )
         } else if isMaximizedMode {
             targetFrame = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)

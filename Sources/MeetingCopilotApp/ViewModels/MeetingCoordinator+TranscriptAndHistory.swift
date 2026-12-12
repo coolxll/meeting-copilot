@@ -53,6 +53,14 @@ extension MeetingCoordinator {
     }
 
     public func openBookmarkBar() {
+        guard workbenchSessionMode != .newDraft, currentSession != nil else {
+            if showBookmarkBar {
+                showBookmarkBar = false
+                onLayoutStateChanged?()
+            }
+            showToast("请先开始录制或打开历史会话", severity: .warning)
+            return
+        }
         disableClickThroughMode()
         if !isExpanded {
             isExpanded = true
@@ -63,6 +71,14 @@ extension MeetingCoordinator {
     }
 
     public func toggleBookmarkBar() {
+        guard workbenchSessionMode != .newDraft, currentSession != nil else {
+            if showBookmarkBar {
+                showBookmarkBar = false
+                onLayoutStateChanged?()
+            }
+            showToast("请先开始录制或打开历史会话", severity: .warning)
+            return
+        }
         if !isExpanded || isStandardWindowHidden {
             disableClickThroughMode()
             isExpanded = true
@@ -79,7 +95,7 @@ extension MeetingCoordinator {
 
     public func submitBookmark(noteOverride: String? = nil) async {
         guard let session = currentSession else {
-            showToast("请先开始一场会议录制")
+            showToast("请先开始录制或打开历史会话", severity: .warning)
             return
         }
         let rawNote = noteOverride ?? bookmarkDraft
@@ -144,7 +160,7 @@ extension MeetingCoordinator {
                 }
             }
         } catch {
-            showToast("写入微书签失败：\(error.localizedDescription)")
+            showToast("写入微书签失败：\(error.localizedDescription)", severity: .error)
         }
     }
 
@@ -312,6 +328,14 @@ extension MeetingCoordinator {
         showToast("已设为主目录：\(URL(fileURLWithPath: path).lastPathComponent)")
     }
 
+    public func setDefaultBoundDirs(_ paths: [String]) {
+        settingsDraft.draftConfig.boundDirs = SessionMetadata.normalizePathList(paths)
+    }
+
+    public func setDefaultContextFiles(_ paths: [String]) {
+        settingsDraft.draftConfig.attachedContextFiles = SessionMetadata.normalizePathList(paths)
+    }
+
     func applyBoundDirs(_ dirs: [String]) {
         let normalized = SessionMetadata.normalizePathList(dirs)
         config.boundDirs = normalized
@@ -319,9 +343,24 @@ extension MeetingCoordinator {
         if var meta = currentSession {
             meta.boundDirs = normalized
             currentSession = meta
-            Task { try? await store.updateSessionMetadata(meta) }
+            let updatedMeta = meta
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.store.updateSessionMetadata(updatedMeta)
+                } catch {
+                    self.showToast("保存会话绑定目录失败：\(error.localizedDescription)", severity: .error)
+                }
+            }
         }
-        Task { try? await store.saveConfig(config) }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.store.updateConfig { $0.boundDirs = normalized }
+            } catch {
+                self.showToast("保存绑定目录配置失败：\(error.localizedDescription)", severity: .error)
+            }
+        }
         reloadContextPack()
         rebuildSessionKnowledgeIndex()
     }
@@ -361,9 +400,24 @@ extension MeetingCoordinator {
         if var meta = currentSession {
             meta.contextFiles = normalized
             currentSession = meta
-            Task { try? await store.updateSessionMetadata(meta) }
+            let updatedMeta = meta
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.store.updateSessionMetadata(updatedMeta)
+                } catch {
+                    self.showToast("保存会话参考文件失败：\(error.localizedDescription)", severity: .error)
+                }
+            }
         }
-        Task { try? await store.saveConfig(config) }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.store.updateConfig { $0.attachedContextFiles = normalized }
+            } catch {
+                self.showToast("保存参考文件配置失败：\(error.localizedDescription)", severity: .error)
+            }
+        }
         reloadContextPack()
         rebuildSessionKnowledgeIndex()
     }
@@ -911,11 +965,56 @@ extension MeetingCoordinator {
         }
     }
 
+    func captureCurrentNewSessionDraft() {
+        guard workbenchSessionMode == .newDraft else { return }
+        draftTitle = sessionTitleDraft
+        draftSteeringAnchors = steeringAnchors
+        draftAIEgressDisabled = aiEgressDisabled
+    }
+
+    func clearPreservedNewSessionDraftFields() {
+        draftTitle = ""
+        draftScenario = config.defaultScenario
+        hasExplicitDraftScenarioSelection = false
+        draftSteeringAnchors = []
+        draftAIEgressDisabled = false
+        hasStandbyAnchorsPending = false
+        setupCalendarBannerDismissed = false
+        showSetupAnchorComposer = false
+        setupAnchorDraft = ""
+        pendingCalendarTitle = nil
+    }
+
+    public func clearNewSessionDraft() {
+        clearPreservedNewSessionDraftFields()
+        if workbenchSessionMode == .newDraft {
+            sessionTitleDraft = ""
+            steeringAnchors = []
+            aiEgressDisabled = false
+            let defaultSlowEnabled = config.proactiveRadarEnabled && draftScenario.defaultSlowLaneEnabled
+            let defaultPaused = !config.effectiveFastLaneEnabled(for: draftScenario) && !defaultSlowEnabled
+            isSlowLaneEnabled = defaultSlowEnabled
+            isSidebarPaused = defaultPaused
+            syncSteeringAnchorsToSidebarEngine()
+        }
+    }
+
     public func prepareNewSessionDraft() async {
         guard !isSessionActive && !isReplaySimulating else {
-            showToast("请先停止当前录制或演练，再新建会议")
+            showToast("请先停止当前录制或演练，再新建会议", severity: .warning)
             return
         }
+
+        // Idempotent no-op when already in `.newDraft`: preserve the user's in-progress setup fields.
+        if workbenchSessionMode == .newDraft {
+            showBookmarkBar = false
+            pendingTacticalInputFocus = false
+            tacticalFocusRetryTask?.cancel()
+            tacticalFocusRetryTask = nil
+            captureCurrentNewSessionDraft()
+            return
+        }
+
         if secondScreenBoundSessionId != nil {
             await stopSecondScreenServerForSessionBoundary(reason: "已切换至新建会议，手机第二屏已自动断开")
         }
@@ -931,6 +1030,10 @@ extension MeetingCoordinator {
         highlightedSequenceRange = nil
         scrollJumpRequest = nil
         clearSelection()
+        tacticalFocusRetryTask?.cancel()
+        tacticalFocusRetryTask = nil
+        showBookmarkBar = false
+        pendingTacticalInputFocus = false
 
         currentSession = nil
         showSpeakerRenamePopover = false
@@ -938,12 +1041,11 @@ extension MeetingCoordinator {
         insightCards = []
         lastTingwuFinalEndOffsetByTrack = [:]
         enqueuedBackfillChunkIds = []
-        sessionTitleDraft = ""
-        draftScenario = config.defaultScenario
-        setupCalendarBannerDismissed = false
-        showSetupAnchorComposer = false
-        setupAnchorDraft = ""
-        pendingCalendarTitle = nil
+        // Restore preserved New Meeting Setup draft fields seamlessly across History peeks.
+        sessionTitleDraft = draftTitle
+        if !hasExplicitDraftScenarioSelection {
+            draftScenario = config.defaultScenario
+        }
         elapsedSeconds = 0
         accumulatedActiveSeconds = 0
         talkRatioSnapshot = .empty
@@ -971,7 +1073,7 @@ extension MeetingCoordinator {
         let defaultPaused = !config.effectiveFastLaneEnabled(for: draftScenario) && !defaultSlowEnabled
         isSlowLaneEnabled = defaultSlowEnabled
         isSidebarPaused = defaultPaused
-        aiEgressDisabled = false
+        aiEgressDisabled = draftAIEgressDisabled
         isAutoScrollEnabled = true
 
         reloadContextPack()
@@ -1005,15 +1107,15 @@ extension MeetingCoordinator {
             }
             await refreshSessionHistory()
             cancelRenamingSession()
-            showToast("已重命名为「\(trimmed)」")
+            showToast("已重命名为「\(trimmed)」", severity: .success)
         } catch {
-            showToast("重命名失败：\(error.localizedDescription)")
+            showToast("重命名失败：\(error.localizedDescription)", severity: .error)
         }
     }
 
     public func selectHistoricalSession(_ sessionId: String) async {
         guard !isSessionActive && !isReplaySimulating else {
-            showToast("请先停止当前录制或演练，再切换历史会议")
+            showToast("请先停止当前录制或演练，再切换历史会议", severity: .warning)
             return
         }
 
@@ -1028,6 +1130,9 @@ extension MeetingCoordinator {
             guard !isSessionActive && !isReplaySimulating else {
                 return
             }
+            // Preserve unsaved New Meeting Setup draft before switching into historical session view.
+            captureCurrentNewSessionDraft()
+
             cancelInFlightSessionTasks()
             resetIncomingQuestionDetectorState()
             clearNotchTacticalTicker()
@@ -1081,13 +1186,13 @@ extension MeetingCoordinator {
             reloadContextPack()
             await syncSessionAnchorsAndKnowledge(for: loaded.metadata)
         } catch {
-            showToast("加载历史会议失败：\(error.localizedDescription)")
+            showToast("加载历史会议失败：\(error.localizedDescription)", severity: .error)
         }
     }
 
     public func deleteHistoricalSession(_ sessionId: String) async {
         guard !(currentSession?.sessionId == sessionId && (isSessionActive || isReplaySimulating)) else {
-            showToast("正在进行中的会议不能删除，请先停止")
+            showToast("正在进行中的会议不能删除，请先停止", severity: .warning)
             return
         }
 
@@ -1098,7 +1203,7 @@ extension MeetingCoordinator {
         do {
             try await store.deleteSession(sessionId: sessionId, moveToTrash: true)
         } catch {
-            showToast("删除会议失败：\(error.localizedDescription)")
+            showToast("删除会议失败：\(error.localizedDescription)", severity: .error)
             return
         }
 
@@ -1120,12 +1225,12 @@ extension MeetingCoordinator {
             }
         }
 
-        showToast("已将「\(title)」移至废纸篓")
+        showToast("已将「\(title)」移至废纸篓", severity: .info)
     }
 
     public func revealSessionInFinder(_ sessionId: String) {
         guard SessionStore.isValidSessionId(sessionId) else {
-            showToast("无效的会话 ID")
+            showToast("无效的会话 ID", severity: .error)
             return
         }
         let dir = store.baseDirectory
@@ -1134,7 +1239,7 @@ extension MeetingCoordinator {
         if FileManager.default.fileExists(atPath: dir.path) {
             NSWorkspace.shared.activateFileViewerSelecting([dir])
         } else {
-            showToast("会话目录不存在")
+            showToast("会话目录不存在", severity: .warning)
         }
     }
 

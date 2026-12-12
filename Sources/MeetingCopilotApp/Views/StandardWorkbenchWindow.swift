@@ -14,11 +14,15 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
         styleMask.contains(.fullScreen)
     }
 
+    public var isExitingOrInFullScreen: Bool {
+        isInFullScreen || isTransitioningFullScreen
+    }
+
     private var isTransitioningLayout: Bool = false
     private var isTransitioningFullScreen: Bool = false
     private var pendingAfterExitFullScreen: (@MainActor () -> Void)?
     private var hasMountedWorkbenchContent: Bool = false
-    private var lastAppliedSharingType: NSWindow.SharingType = .readOnly
+    private var lastAppliedSharingType: NSWindow.SharingType = .none
     private var preferredOpacity: Double = 1.0
 
     public init() {
@@ -45,7 +49,7 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
         self.collectionBehavior = [.fullScreenPrimary, .managed, .moveToActiveSpace]
         self.appearance = NSAppearance(named: .darkAqua)
         self.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 1.0)
-        self.sharingType = .readOnly
+        self.sharingType = .none
         self.tabbingMode = .disallowed
 
         let placeholder = NSView(frame: NSRect(origin: .zero, size: contentRect(forFrameRect: initialFrame).size))
@@ -66,6 +70,7 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
     }
 
     public func detachWorkbenchContent() {
+        StealthHUDPopoverState.shared.isPresented = false
         guard hasMountedWorkbenchContent else { return }
         let placeholder = NSView(frame: NSRect(origin: .zero, size: contentRect(forFrameRect: self.frame).size))
         placeholder.autoresizingMask = [.width, .height]
@@ -102,7 +107,7 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
             NSApp.activate(ignoringOtherApps: true)
             self.makeKeyAndOrderFront(nil)
         } else {
-            self.orderFront(nil)
+            self.orderFrontRegardless()
         }
     }
 
@@ -141,6 +146,7 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
     }
 
     public func hideAndDetach() {
+        StealthHUDPopoverState.shared.isPresented = false
         pendingAfterExitFullScreen = nil
         saveWorkbenchFrameIfNormal()
         self.orderOut(nil)
@@ -195,6 +201,7 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
     // MARK: - NSWindowDelegate
 
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        StealthHUDPopoverState.shared.isPresented = false
         // Red Close button hides the window cleanly without terminating the app or interrupting recording/ASR/replay.
         if isInFullScreen || isTransitioningFullScreen {
             exitFullScreenIfNeeded { [weak self] in
@@ -214,6 +221,7 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
     }
 
     public func windowWillMiniaturize(_ notification: Notification) {
+        StealthHUDPopoverState.shared.isPresented = false
         saveWorkbenchFrameIfNormal()
     }
 

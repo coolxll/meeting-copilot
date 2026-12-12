@@ -44,6 +44,47 @@ public struct PendingQARetryContext: Sendable {
     }
 }
 
+public enum ToastSeverity: Equatable, Sendable {
+    case success
+    case info
+    case warning
+    case error
+}
+
+public enum ReadinessActionKind: Equatable, Sendable {
+    case requestMicrophonePermission
+    case openMicrophonePrivacySettings
+    case openScreenCapturePrivacySettings
+    case testQianwenConnection
+    case enableSlowLaneLocalCLI
+    case openSettingsTab(MeetingCoordinator.SettingsTab)
+}
+
+public struct ReadinessCheckItem: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let detail: String
+    public let targetTab: MeetingCoordinator.SettingsTab
+    public let actionLabel: String
+    public let actionKind: ReadinessActionKind
+
+    public init(
+        id: String,
+        title: String,
+        detail: String,
+        targetTab: MeetingCoordinator.SettingsTab,
+        actionLabel: String,
+        actionKind: ReadinessActionKind
+    ) {
+        self.id = id
+        self.title = title
+        self.detail = detail
+        self.targetTab = targetTab
+        self.actionLabel = actionLabel
+        self.actionKind = actionKind
+    }
+}
+
 @MainActor
 @Observable
 public final class MeetingClockState {
@@ -177,8 +218,9 @@ public final class MeetingCoordinator {
     public var meLevel: Float = 0
     public var activeOutputRoute: AudioOutputRouteKind = .unknown
 
-    // Workbench & HUD UI State (all mutable state lives here; zero @State macros in Views)
+    // Workbench & HUD UI State (all mutable state lives here; zero SwiftUI State macros in Views)
     public var activeNotchGeometry: NotchGeometry = NotchGeometry.detect(for: nil)
+    public var isHoveringNotch: Bool = false
     public var isExpanded: Bool = false
     public var isMaximized: Bool = false
     public var isWindowPinnedOnTop: Bool = true
@@ -186,8 +228,20 @@ public final class MeetingCoordinator {
     @ObservationIgnored public var onToggleStandardWindowZoom: (@MainActor () -> Void)?
     public var isRightSidebarVisible: Bool = true
     public var workbenchSplitRatio: CGFloat = 0.56
+    public var isHoveringSplitDivider: Bool = false
+    @ObservationIgnored public var suppressNextTopTitleBlurCommit: Bool = false
     public var isAutoScrollEnabled: Bool = true
     public var isTextSelectionMode: Bool = false
+    public var renamePresentedAsSheet: Bool = false
+    @ObservationIgnored public var suppressAutoDisableUntil: Date = .distantPast
+    @ObservationIgnored public var suppressAutoResumeUntil: Date = .distantPast
+    public var selectedSlashIndex: Int = 0
+    public var isSlashAutocompleteDismissed: Bool = false
+    public var showResetThreadsConfirm: Bool = false
+    public var showSetupBoundDirsPopover: Bool = false
+    public var showSetupContextFilesPopover: Bool = false
+    public var confirmClearSetupBoundDirs: Bool = false
+    public var confirmClearSetupContextFiles: Bool = false
     public var showBookmarkBar: Bool = false {
         didSet {
             if oldValue != showBookmarkBar {
@@ -200,13 +254,25 @@ public final class MeetingCoordinator {
     public var readinessBannerDismissed: Bool = false
     public var selectedSettingsTab: SettingsTab = .aiSidebar
     public var bookmarkDraft: String = ""
-    public var sessionTitleDraft: String = ""
+    public var sessionTitleDraft: String = "" {
+        didSet {
+            if currentSession == nil && !isSessionActive && !isReplaySimulating && draftTitle != sessionTitleDraft {
+                draftTitle = sessionTitleDraft
+            }
+        }
+    }
+    public var draftTitle: String = ""
     public var draftScenario: ScenarioProfile = .auto
+    var hasExplicitDraftScenarioSelection: Bool = false
+    public var draftSteeringAnchors: [SteeringAnchor] = []
+    public var draftAIEgressDisabled: Bool = false
     public var setupCalendarBannerDismissed: Bool = false
     public var showSetupAnchorComposer: Bool = false
     public var setupAnchorDraft: String = ""
     public var followUpDraft: String = ""
     public var toastMessage: String?
+    public var toastSeverity: ToastSeverity = .info
+    public var failedHotKeys: [String] = []
     public var warningBanner: AudioCaptureWarning?
     public var silenceNudgeActive: Bool = false
 
@@ -306,6 +372,11 @@ public final class MeetingCoordinator {
     public var currentSessionHasLocalAudioChunks: Bool = false
     var committedTingwuOfficialJoinURL: String = ""
     var committedTingwuOfficialJoinURLLoadFailed: Bool = false
+    public var openCLIBinaryPath: String? = nil
+    public var isTestingQianwenConnection: Bool = false
+    public var qianwenHealthCheckMessage: String? = nil
+    public var qianwenHealthCheckPassed: Bool? = nil
+    public var qianwenHealthCheckUsedOpenCLI: Bool = false
 
     // v1.4.1 Microphone Selection & Live Mic Tester
     public var availableMicrophones: [AudioInputDeviceInfo] = []
@@ -390,6 +461,7 @@ public final class MeetingCoordinator {
     @ObservationIgnored public var onRequestKeyWindowFocus: (@MainActor (Bool) -> Void)?
     @ObservationIgnored public var onOpacityChanged: (@MainActor (Double) -> Void)?
     @ObservationIgnored public var onClickThroughChanged: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored public var onCollapsedToast: (@MainActor (String, ToastSeverity) -> Void)?
 
     var activeTingwuSession: TingwuStreamingSession?
     var activeTingwuGeneration: UInt64 = 0
@@ -636,6 +708,8 @@ public final class MeetingCoordinator {
 
         activeOutputRoute = EchoGuard.detectDefaultOutputRoute()
         refreshAvailableMicrophones()
+        refreshOpenCLIAvailability()
+        settingsDraft.refreshScreenCaptureAccess()
         onSharingTypeChanged?(config.hideFromScreenSharing)
         onOpacityChanged?(workbenchOpacity)
         onClickThroughChanged?(isClickThroughMode)
@@ -647,8 +721,16 @@ public final class MeetingCoordinator {
         // Start cleanly in `.newDraft` mode so launching the app is immediately ready for a new meeting,
         // while keeping full session history 1 click away in the session drawer.
         currentSession = nil
+        showBookmarkBar = false
+        pendingTacticalInputFocus = false
+        tacticalFocusRetryTask?.cancel()
+        tacticalFocusRetryTask = nil
+        draftTitle = ""
         sessionTitleDraft = ""
         draftScenario = config.defaultScenario
+        draftSteeringAnchors = []
+        draftAIEgressDisabled = false
+        hasStandbyAnchorsPending = false
         setupCalendarBannerDismissed = false
         showSetupAnchorComposer = false
         setupAnchorDraft = ""
@@ -862,10 +944,164 @@ public final class MeetingCoordinator {
         isSidebarChannelAvailable || activeLocalCLIBackend != nil
     }
 
+    public var pendingReadinessItems: [ReadinessCheckItem] {
+        var items: [ReadinessCheckItem] = []
+
+        // 1. Microphone permission / virtual microphone (always checked, even when aiEgressDisabled)
+        if !isMicrophoneReady {
+            if micAuthorizationStatus == .notDetermined {
+                items.append(ReadinessCheckItem(
+                    id: "mic_permission",
+                    title: "麦克风未授权",
+                    detail: "录制本机人声需要授予麦克风访问权限",
+                    targetTab: .audioAndASR,
+                    actionLabel: "请求授权",
+                    actionKind: .requestMicrophonePermission
+                ))
+            } else {
+                items.append(ReadinessCheckItem(
+                    id: "mic_permission",
+                    title: "麦克风权限被拒",
+                    detail: "请在系统「隐私与安全性 → 麦克风」中勾选 Meeting Copilot",
+                    targetTab: .audioAndASR,
+                    actionLabel: "打开隐私设置",
+                    actionKind: .openMicrophonePrivacySettings
+                ))
+            }
+        } else if isActiveMicrophoneLikelyVirtualOrRemote {
+            items.append(ReadinessCheckItem(
+                id: "mic_virtual",
+                title: "当前为虚拟/iPhone 麦克风",
+                detail: "“\(activeMicrophoneDisplayName)”可能导致无声或回声，建议切换为本机物理麦",
+                targetTab: .audioAndASR,
+                actionLabel: "切换麦克风",
+                actionKind: .openSettingsTab(.audioAndASR)
+            ))
+        }
+
+        // 2. System audio / ScreenCapture permission (always checked for dual-track recording)
+        if config.recordingMode == .dual && !settingsDraft.isScreenCaptureAuthorized {
+            items.append(ReadinessCheckItem(
+                id: "screen_capture",
+                title: "缺少系统录屏与音频权限",
+                detail: "双轨录制（捕获远端参会人声音）需开启系统「录屏与系统录音」权限",
+                targetTab: .audioAndASR,
+                actionLabel: "打开录屏权限",
+                actionKind: .openScreenCapturePrivacySettings
+            ))
+        }
+
+        // 3. Realtime ASR engine (skipped when aiEgressDisabled)
+        if !aiEgressDisabled && !isRealtimeASRConfigured {
+            switch config.asrStreamingBackend {
+            case .tingwuQianwen:
+                let canProbeDirectly = (openCLIBinaryPath != nil) || bridgeStatus.isConnected
+                let detail: String
+                if qianwenHealthCheckPassed == false {
+                    detail = "千问连接实测未通过，请确认已在浏览器登录千问后重测，或切换鉴权方式"
+                } else if bridgeStatus.isConnected && !bridgeStatus.isQianwenRecordLoggedIn {
+                    detail = "Chrome 伴侣插件已连接但未检测到千问登录态，请在浏览器登录 www.qianwen.com 后测试"
+                } else if config.tingwuTicketSource == .opencli {
+                    detail = "未检测到本机 opencli，请先安装 opencli 或切换为伴侣插件 / asr-hub"
+                } else if config.tingwuTicketSource == .companionExtension {
+                    detail = "当前限定仅 Chrome 伴侣插件，请先在「AI 引擎与卡片」配对插件并登录千问"
+                } else {
+                    detail = "Chrome 伴侣插件未连接且未检测到本机 opencli，请配对插件或安装 opencli"
+                }
+                items.append(ReadinessCheckItem(
+                    id: "realtime_asr",
+                    title: "实时转写未就绪（\(realtimeASRReadinessLabel)）",
+                    detail: detail,
+                    targetTab: .audioAndASR,
+                    actionLabel: canProbeDirectly ? "测试千问连接" : "配置转写",
+                    actionKind: canProbeDirectly ? .testQianwenConnection : .openSettingsTab(.audioAndASR)
+                ))
+            case .tingwuOpenAPI:
+                items.append(ReadinessCheckItem(
+                    id: "realtime_asr",
+                    title: "听悟 OpenAPI 未配置",
+                    detail: "尚未填写官方通义听悟实时转写 Join URL",
+                    targetTab: .audioAndASR,
+                    actionLabel: "去配置",
+                    actionKind: .openSettingsTab(.audioAndASR)
+                ))
+            case .asrHub:
+                items.append(ReadinessCheckItem(
+                    id: "realtime_asr",
+                    title: "asr-hub 地址未配置",
+                    detail: "请填写自控 asr-hub 服务地址以启用实时转写",
+                    targetTab: .audioAndASR,
+                    actionLabel: "去配置",
+                    actionKind: .openSettingsTab(.audioAndASR)
+                ))
+            }
+        }
+
+        // 4. AI Advisor engine (skipped when aiEgressDisabled)
+        if !aiEgressDisabled && !isAnyAIEngineReady {
+            items.append(ReadinessCheckItem(
+                id: "ai_engine",
+                title: "AI 参谋引擎未配置",
+                detail: "配置轻量 API、本机 CLI（Codex / Claude / Gemini / agy）或配对 Chrome 插件以启用实时卡片与问答",
+                targetTab: .aiSidebar,
+                actionLabel: "去配置 AI",
+                actionKind: .openSettingsTab(.aiSidebar)
+            ))
+        }
+
+        // 5. Global hotkey conflicts
+        if !failedHotKeys.isEmpty {
+            items.append(ReadinessCheckItem(
+                id: "hotkey_conflict",
+                title: "全局热键存在冲突",
+                detail: "以下快捷键被其他应用占用：\(failedHotKeys.joined(separator: "、"))",
+                targetTab: .storageAndPrivacy,
+                actionLabel: "查看冲突",
+                actionKind: .openSettingsTab(.storageAndPrivacy)
+            ))
+        }
+
+        return items
+    }
+
+    public func performReadinessAction(
+        _ item: ReadinessCheckItem,
+        openSettings: @escaping () -> Void
+    ) {
+        switch item.actionKind {
+        case .requestMicrophonePermission:
+            Task { await requestMicrophonePermissionDirectly() }
+        case .openMicrophonePrivacySettings:
+            openMicrophonePrivacySystemSettings()
+        case .openScreenCapturePrivacySettings:
+            openScreenRecordingPrivacySystemSettings()
+        case .testQianwenConnection:
+            Task { await testQianwenConnection() }
+        case .enableSlowLaneLocalCLI:
+            switchSlowLaneToLocalCLI()
+        case .openSettingsTab(let tab):
+            selectedSettingsTab = tab
+            openSettings()
+        }
+    }
+
+    public func switchSlowLaneToLocalCLI() {
+        config.slowLaneChannel = .localCLI
+        settingsDraft.syncLiveConfigField(\.slowLaneChannel, newValue: .localCLI, forceUpdateDraft: true)
+        rebuildLocalCLIBackend()
+        if isSidebarChannelAvailable {
+            replayMissingAINotice = nil
+        }
+        let snapshot = config
+        Task {
+            try? await store.saveConfig(snapshot)
+            await syncSidebarEngineState()
+        }
+        showToast("已将慢通道切换为本地 CLI", severity: .success)
+    }
+
     public var shouldShowReadinessGuide: Bool {
-        !readinessBannerDismissed
-            && !aiEgressDisabled
-            && (!isAnyAIEngineReady || !isMicrophoneReady || isActiveMicrophoneLikelyVirtualOrRemote)
+        !readinessBannerDismissed && !pendingReadinessItems.isEmpty
     }
 
     public func dismissReadinessGuide() {
@@ -915,6 +1151,45 @@ public final class MeetingCoordinator {
         !isExpanded || (isWindowPinnedOnTop && !isMaximized)
     }
 
+    public var isHiddenFromScreenSharing: Bool {
+        config.hideFromScreenSharing
+    }
+
+    public func toggleHideFromScreenSharing() {
+        let next = !config.hideFromScreenSharing
+        config.hideFromScreenSharing = next
+        settingsDraft.syncLiveConfigField(\.hideFromScreenSharing, newValue: next, forceUpdateDraft: true)
+        onSharingTypeChanged?(next)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.store.updateConfig { $0.hideFromScreenSharing = next }
+            } catch {
+                self.showToast("保存屏幕共享隐身设置失败：\(error.localizedDescription)", severity: .error)
+            }
+        }
+        showToast(
+            next ? "已开启屏幕共享隐身" : "已关闭屏幕共享隐身",
+            severity: next ? .success : .info
+        )
+    }
+
+    public func previewWorkbenchOpacity(_ opacity: Double) {
+        let clamped = AppConfig.clampWorkbenchOpacity(opacity)
+        opacitySaveTask?.cancel()
+        opacitySaveTask = nil
+        workbenchOpacity = clamped
+        onOpacityChanged?(clamped)
+    }
+
+    public func restoreCommittedWorkbenchOpacity() {
+        let committed = AppConfig.clampWorkbenchOpacity(config.workbenchOpacity)
+        opacitySaveTask?.cancel()
+        opacitySaveTask = nil
+        workbenchOpacity = committed
+        onOpacityChanged?(committed)
+    }
+
     public func setWorkbenchOpacity(_ value: Double) {
         let clamped = AppConfig.clampWorkbenchOpacity(value)
         let changed = abs(workbenchOpacity - clamped) > 0.0001 || abs(config.workbenchOpacity - clamped) > 0.0001
@@ -927,23 +1202,25 @@ public final class MeetingCoordinator {
         opacitySaveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard !Task.isCancelled, let self else { return }
-            _ = try? await self.store.updateConfig { $0.workbenchOpacity = clamped }
-            await MainActor.run { [weak self] in
-                self?.opacitySaveTask = nil
+            do {
+                _ = try await self.store.updateConfig { $0.workbenchOpacity = clamped }
+            } catch {
+                self.showToast("保存窗口不透明度失败：\(error.localizedDescription)", severity: .error)
             }
+            self.opacitySaveTask = nil
         }
     }
 
     public func toggleClickThroughMode() {
         if isClickThroughMode {
             disableClickThroughMode()
-            showToast("已退出鼠标穿透提词模式")
+            showToast("已退出鼠标穿透提词模式", severity: .info)
             return
         }
         guard isExpanded && isWindowPinnedOnTop && !isMaximized else {
             isClickThroughMode = false
             onClickThroughChanged?(false)
-            showToast("鼠标穿透提词仅在置顶浮窗工作台可用")
+            showToast("鼠标穿透提词仅在置顶浮窗工作台可用", severity: .warning)
             return
         }
         isClickThroughMode = true
@@ -953,7 +1230,7 @@ public final class MeetingCoordinator {
         showSecondScreenPopover = false
         showSpeakerRenamePopover = false
         onClickThroughChanged?(true)
-        showToast("已开启鼠标穿透提词模式（按 ⌥M 或点击菜单栏图标退出）")
+        showToast("已开启鼠标穿透提词模式（按 ⌥M 或点击菜单栏图标退出）", severity: .success)
     }
 
     public func disableClickThroughMode() {
@@ -983,12 +1260,20 @@ public final class MeetingCoordinator {
         let pinned = isWindowPinnedOnTop
         config.workbenchAlwaysOnTop = pinned
         settingsDraft.syncLiveConfigField(\.workbenchAlwaysOnTop, newValue: pinned)
-        Task { _ = try? await store.updateConfig { $0.workbenchAlwaysOnTop = pinned } }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.store.updateConfig { $0.workbenchAlwaysOnTop = pinned }
+            } catch {
+                self.showToast("保存窗口置顶偏好失败：\(error.localizedDescription)", severity: .error)
+            }
+        }
         onLayoutStateChanged?()
         showToast(
             isWindowPinnedOnTop
                 ? "已切换为置顶浮窗模式（刘海胶囊 + 始终浮于最前）"
-                : "已切换为普通窗口模式（带原生红黄绿最小化/最大化栏，支持 ⌘Tab）"
+                : "已切换为普通窗口模式（带原生红黄绿最小化/最大化栏，支持 ⌘Tab）",
+            severity: .info
         )
     }
 
@@ -997,11 +1282,19 @@ public final class MeetingCoordinator {
         config.stealthNotchWhenIdle = next
         settingsDraft.syncLiveConfigField(\.stealthNotchWhenIdle, newValue: next, forceUpdateDraft: true)
         onLayoutStateChanged?()
-        Task { _ = try? await self.store.updateConfig { $0.stealthNotchWhenIdle = next } }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.store.updateConfig { $0.stealthNotchWhenIdle = next }
+            } catch {
+                self.showToast("保存刘海隐匿设置失败：\(error.localizedDescription)", severity: .error)
+            }
+        }
         showToast(
             next
                 ? "已开启待命完全隐匿刘海（点刘海或 ⌥Space 展开）"
-                : "已恢复待命刘海状态微耳"
+                : "已恢复待命刘海状态微耳",
+            severity: .info
         )
     }
 
@@ -1045,7 +1338,14 @@ public final class MeetingCoordinator {
         let visible = isRightSidebarVisible
         config.sidebarVisibleByDefault = visible
         settingsDraft.syncLiveConfigField(\.sidebarVisibleByDefault, newValue: visible)
-        Task { _ = try? await store.updateConfig { $0.sidebarVisibleByDefault = visible } }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.store.updateConfig { $0.sidebarVisibleByDefault = visible }
+            } catch {
+                self.showToast("保存侧边栏显示偏好失败：\(error.localizedDescription)", severity: .error)
+            }
+        }
     }
 
     func buildCurrentLoadedSession() -> LoadedSession? {
@@ -1067,14 +1367,57 @@ public final class MeetingCoordinator {
         pasteboard.setString(text, forType: .string)
     }
 
-    public func showToast(_ message: String) {
+    public static func inferToastSeverity(for message: String) -> ToastSeverity {
+        let errorKeywords = ["失败", "拦截", "拒绝", "错误", "无法", "无效", "中断", "异常", "未找到"]
+        if errorKeywords.contains(where: { message.contains($0) }) || message.hasPrefix("❌") {
+            return .error
+        }
+        let warningKeywords = ["请先", "未授予", "冲突", "注意：", "不能为空", "重复", "未配置", "不能", "暂不可用", "没有", "暂无", "仅在", "已在", "正在进行中", "进行中，请稍候"]
+        if warningKeywords.contains(where: { message.contains($0) }) || message.hasPrefix("⚠️") {
+            return .warning
+        }
+        let successKeywords = ["已保存", "已导出", "已完成", "完成：", "已创建", "已复制", "已开启", "已切换", "已更新", "已绑定", "已挂载", "已重命名", "已恢复", "已归档", "已云归档", "已清理", "已打微书签", "已钉为", "已暂存", "开始录制", "✅"]
+        if successKeywords.contains(where: { message.contains($0) }) {
+            return .success
+        }
+        return .info
+    }
+
+    public func showToast(
+        _ message: String,
+        severity: ToastSeverity? = nil,
+        durationSeconds: TimeInterval = 3.0
+    ) {
+        let resolvedSeverity = severity ?? Self.inferToastSeverity(for: message)
+        toastSeverity = resolvedSeverity
         toastMessage = message
         toastDismissTask?.cancel()
+        let sleepNanoseconds = UInt64(max(0.5, durationSeconds) * 1_000_000_000)
         toastDismissTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: sleepNanoseconds)
             guard !Task.isCancelled else { return }
             if self.toastMessage == message {
                 self.toastMessage = nil
+            }
+        }
+
+        if !isExpanded {
+            if let onCollapsedToast {
+                onCollapsedToast(message, resolvedSeverity)
+            } else {
+                let prefix: String
+                switch resolvedSeverity {
+                case .error: prefix = "❌ "
+                case .warning: prefix = "⚠️ "
+                case .success, .info: prefix = ""
+                }
+                let tickerText: String
+                if !prefix.isEmpty && !message.hasPrefix("⚠️") && !message.hasPrefix("❌") && !message.hasPrefix("🔴") {
+                    tickerText = prefix + message
+                } else {
+                    tickerText = message
+                }
+                flashNotchTacticalTicker(tickerText)
             }
         }
     }

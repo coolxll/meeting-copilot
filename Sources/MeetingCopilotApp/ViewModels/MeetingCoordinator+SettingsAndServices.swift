@@ -35,15 +35,15 @@ extension MeetingCoordinator {
         public var subtitle: String {
             switch self {
             case .audioAndASR:
-                return "麦克风权限授权与测麦、系统音频采集及实时转写引擎"
+                return "麦克风与系统录音权限、采集设备测试及实时语音转写"
             case .aiSidebar:
-                return "轻量 OpenAI-Compatible API、快慢双通道侧边栏、本地 CLI 引擎与 Chrome 伴侣插件"
+                return "AI 模型连接（API / 本地 CLI / Chrome 插件）、实时参谋与快慢通道"
             case .contextAndTerms:
-                return "专有词表纠偏、会前资料上下文与跨会议已掌握术语"
+                return "领域术语纠偏、会前参考资料、日历预填与已掌握术语"
             case .workspaceAndAgent:
-                return "本地项目目录绑定、终端 Agent / Herdr 直抛、回眸只读 MCP (stdio / HTTP) 与 URL Scheme"
+                return "本地项目目录、终端 Agent 直抛、只读 MCP、手机第二屏与 URL Scheme"
             case .storageAndPrivacy:
-                return "Obsidian 音文分离归档、30 天本机音频留存与隐私浮窗偏好"
+                return "Obsidian 归档、本机音频留存、隐私浮窗与快捷键"
             }
         }
     }
@@ -94,22 +94,37 @@ extension MeetingCoordinator {
 
     /// Invoked whenever Settings opens (both initial open and subsequent reopen).
     public func onSettingsOpened() async {
+        guard !settingsDraft.isOpeningSettings else { return }
+        settingsDraft.isOpeningSettings = true
+        defer { settingsDraft.isOpeningSettings = false }
+
+        let alreadyOpenWithDirtyDraft = settingsDraft.isSettingsWindowOpen
+            && settingsDraft.hasUnsavedChanges(comparedTo: config)
+        settingsDraft.isSettingsWindowOpen = true
+
         disableClickThroughMode()
         calendarAccessState = calendarService.currentAuthorizationState()
+        settingsDraft.refreshScreenCaptureAccess()
+        refreshOpenCLIAvailability()
         await loadOrMigrateTingwuOfficialJoinURL()
         rebuildLocalCLIBackend()
-        settingsDraft.snapshot(
-            config: config,
-            asrToken: committedASRToken,
-            asrTokenLoadFailed: committedASRTokenLoadFailed,
-            openAIAPIKey: committedOpenAIAPIKey,
-            openAIAPIKeyLoadFailed: committedOpenAIAPIKeyLoadFailed,
-            tingwuOfficialJoinURL: committedTingwuOfficialJoinURL,
-            tingwuOfficialJoinURLLoadFailed: committedTingwuOfficialJoinURLLoadFailed,
-            isLocalCLIAvailable: isLocalCLIAvailable
-        )
+
+        if !alreadyOpenWithDirtyDraft {
+            settingsDraft.snapshot(
+                config: config,
+                asrToken: committedASRToken,
+                asrTokenLoadFailed: committedASRTokenLoadFailed,
+                openAIAPIKey: committedOpenAIAPIKey,
+                openAIAPIKeyLoadFailed: committedOpenAIAPIKeyLoadFailed,
+                tingwuOfficialJoinURL: committedTingwuOfficialJoinURL,
+                tingwuOfficialJoinURLLoadFailed: committedTingwuOfficialJoinURLLoadFailed,
+                isLocalCLIAvailable: isLocalCLIAvailable
+            )
+        } else {
+            settingsDraft.isDraftLocalCLIAvailable = isLocalCLIAvailable
+        }
         refreshAvailableMicrophones()
-        await refreshExpiredAudioCandidates()
+        await refreshExpiredAudioCandidates(retentionDaysOverride: settingsDraft.draftConfig.audioRetentionDays)
         await refreshCurrentSessionLocalChunksFlag()
         await refreshHerdrAgents(forceProbe: true)
         await loadKnownTerms()
@@ -117,9 +132,16 @@ extension MeetingCoordinator {
         await refreshMCPAuditLog()
     }
 
-    /// Invoked when Settings window closes; stops mic tester and discards unsaved draft edits cleanly.
+    /// Invoked when Settings window closes; stops mic tester, restores live opacity preview, and discards unsaved draft edits cleanly.
     public func onSettingsClosed() async {
+        settingsDraft.isSettingsWindowOpen = false
+        settingsDraft.showSettingsReadinessPopover = false
         await stopMicrophoneTest()
+        restoreCommittedWorkbenchOpacity()
+        healthCheckMessage = nil
+        openAIHealthCheckMessage = nil
+        localCLIHealthCheckMessage = nil
+        clearQianwenHealthCheckBanner()
         if settingsDraft.hasUnsavedChanges(comparedTo: config) {
             settingsDraft.snapshot(
                 config: config,
@@ -131,7 +153,6 @@ extension MeetingCoordinator {
                 tingwuOfficialJoinURLLoadFailed: committedTingwuOfficialJoinURLLoadFailed,
                 isLocalCLIAvailable: isLocalCLIAvailable
             )
-            localCLIHealthCheckMessage = nil
             await refreshExpiredAudioCandidates()
         }
     }
@@ -148,11 +169,15 @@ extension MeetingCoordinator {
             tingwuOfficialJoinURLLoadFailed: committedTingwuOfficialJoinURLLoadFailed,
             isLocalCLIAvailable: isLocalCLIAvailable
         )
+        restoreCommittedWorkbenchOpacity()
+        healthCheckMessage = nil
+        openAIHealthCheckMessage = nil
         localCLIHealthCheckMessage = nil
+        clearQianwenHealthCheckBanner()
         Task {
             await refreshExpiredAudioCandidates()
         }
-        showToast("已放弃未保存的设置更改")
+        showToast("已放弃未保存的设置更改", severity: .info)
     }
 
     public var maskedBridgePairingTokenHint: String {
@@ -175,11 +200,11 @@ extension MeetingCoordinator {
 
     public func copyBridgePairingToken() {
         guard bridgeTokenAvailable && !bridgePairingToken.isEmpty else {
-            showToast("配对 Token 未初始化")
+            showToast("配对 Token 未初始化", severity: .warning)
             return
         }
         writeToPasteboard(bridgePairingToken)
-        showToast("已复制配对 Token（请粘贴至 Chrome 伴侣插件设置页）")
+        showToast("已复制配对 Token（请粘贴至 Chrome 伴侣插件设置页）", severity: .success)
     }
 
     public func regenerateBridgePairingToken() async {
@@ -194,19 +219,19 @@ extension MeetingCoordinator {
             if let bridge = bridgeServer {
                 await bridge.updatePairingToken(newToken)
             }
-            showToast("已重新生成配对 Token，请在 Chrome 扩展中同步更新")
+            showToast("已重新生成配对 Token，请在 Chrome 伴侣插件中同步更新", severity: .success)
         } catch {
-            showToast("重新生成配对 Token 失败：\(error.localizedDescription)")
+            showToast("重新生成配对 Token 失败：\(error.localizedDescription)", severity: .error)
         }
     }
 
     public func copyMCPAuthToken() {
         guard mcpAuthTokenAvailable && !currentMCPAuthToken.isEmpty else {
-            showToast("HTTP MCP Token 未初始化")
+            showToast("HTTP MCP Token 未初始化", severity: .warning)
             return
         }
         writeToPasteboard(currentMCPAuthToken)
-        showToast("已复制 HTTP MCP Bearer Token")
+        showToast("已复制 HTTP MCP Bearer Token", severity: .success)
     }
 
     public func regenerateMCPAuthToken() async {
@@ -220,9 +245,9 @@ extension MeetingCoordinator {
             mcpAuthTokenAvailable = !fresh.isEmpty
             await mcpServer?.updateAuthToken(fresh)
             try await store.writeMCPTokenFile(fresh)
-            showToast("已重新生成 HTTP MCP Token 并更新 mcp_token 文件")
+            showToast("已重新生成 HTTP MCP Token 并更新 mcp_token 文件", severity: .success)
         } catch {
-            showToast("重新生成 HTTP MCP Token 失败：\(error.localizedDescription)")
+            showToast("重新生成 HTTP MCP Token 失败：\(error.localizedDescription)", severity: .error)
         }
     }
 
@@ -234,7 +259,7 @@ extension MeetingCoordinator {
 
     public func copyMCPHelperPath() {
         writeToPasteboard(resolvedMCPHelperBinaryPath)
-        showToast("已复制 stdio MCP 辅助进程路径")
+        showToast("已复制 stdio MCP 辅助进程路径", severity: .success)
     }
 
     public func copyMCPClientSnippet(target: MCPClientTarget) {
@@ -243,7 +268,7 @@ extension MeetingCoordinator {
             binaryPath: resolvedMCPHelperBinaryPath
         )
         writeToPasteboard(snippet)
-        showToast("已复制 \(target.displayName) MCP 配置")
+        showToast("已复制 \(target.displayName) MCP 配置", severity: .success)
     }
 
     public func copyMCPClaudeCodeCommand() {
@@ -251,7 +276,7 @@ extension MeetingCoordinator {
             binaryPath: resolvedMCPHelperBinaryPath
         )
         writeToPasteboard(command)
-        showToast("已复制 Claude Code CLI 注册命令")
+        showToast("已复制 Claude Code CLI 注册命令", severity: .success)
     }
 
     public func refreshMCPAuditLog() async {
@@ -261,7 +286,7 @@ extension MeetingCoordinator {
     public func clearMCPAuditLog() async {
         await mcpAuditStore.clear()
         recentMCPAuditEntries = []
-        showToast("已清空 MCP 只读访问审计记录")
+        showToast("已清空 MCP 只读访问审计记录", severity: .info)
     }
 
     public func trustRejectedExtensionId() async {
@@ -275,9 +300,60 @@ extension MeetingCoordinator {
         do {
             try await store.saveConfig(config)
             await bridgeServer?.updateAllowedExtensionId(rejected)
-            showToast("已信任扩展 ID：\(rejected)，请在 Chrome 伴侣插件重连")
+            showToast("已信任扩展 ID：\(rejected)，请在 Chrome 伴侣插件重连", severity: .success)
         } catch {
-            showToast("保存扩展 ID 失败：\(error.localizedDescription)")
+            showToast("保存扩展 ID 失败：\(error.localizedDescription)", severity: .error)
+        }
+    }
+
+    // MARK: - Settings Draft-Only Pickers & Privacy Deep Links
+
+    public func pickDefaultContextFilesForDraft() {
+        let panel = NSOpenPanel()
+        panel.title = "选择默认挂载的本地纯文本 / Markdown / 源码文件"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK {
+            let incoming = panel.urls.map(\.path)
+            setDefaultContextFiles(settingsDraft.draftConfig.attachedContextFiles + incoming)
+        }
+    }
+
+    public func removeDefaultContextFileFromDraft(_ path: String) {
+        setDefaultContextFiles(settingsDraft.draftConfig.attachedContextFiles.filter { $0 != path })
+    }
+
+    public func pickDefaultBoundDirectoriesForDraft() {
+        let panel = NSOpenPanel()
+        panel.title = "选择默认绑定的本地项目目录（支持多选，首个为主目录）"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK {
+            let incoming = panel.urls.map(\.path)
+            setDefaultBoundDirs(settingsDraft.draftConfig.boundDirs + incoming)
+        }
+    }
+
+    public func removeDefaultBoundDirectoryFromDraft(_ path: String) {
+        setDefaultBoundDirs(settingsDraft.draftConfig.boundDirs.filter { $0 != path })
+    }
+
+    public func promoteDefaultBoundDirectoryInDraft(_ path: String) {
+        var dirs = settingsDraft.draftConfig.boundDirs.filter { $0 != path }
+        dirs.insert(path, at: 0)
+        setDefaultBoundDirs(dirs)
+    }
+
+    public func pickObsidianVaultDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 Obsidian Vault 根目录"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            settingsDraft.draftConfig.obsidianVaultPath = url.path
         }
     }
 
@@ -292,42 +368,156 @@ extension MeetingCoordinator {
         }
     }
 
+    public func openCalendarPrivacySystemSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func openScreenRecordingPrivacySystemSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func refreshScreenCapturePermissionStatus() {
+        settingsDraft.refreshScreenCaptureAccess()
+    }
+
+    public func clearASRHealthCheckMessage() {
+        healthCheckMessage = nil
+    }
+
+    public func clearOpenAIHealthCheckMessage() {
+        openAIHealthCheckMessage = nil
+    }
+
+    public func clearLocalCLIHealthCheckMessage() {
+        localCLIHealthCheckMessage = nil
+    }
+
     // MARK: - Settings & Health Checks
 
     public func saveSettings() async {
         var candidate = settingsDraft.draftConfig
-        guard candidate.mcpPort >= 1024 else {
-            showToast("保存失败：HTTP MCP 端口须在 1024–65535 之间")
+
+        guard let parsedBridgePort = settingsDraft.parsedBridgePort else {
+            selectedSettingsTab = .aiSidebar
+            showToast("保存失败：Chrome 伴侣插件端口须在 1024–65535 之间", severity: .error)
             return
         }
-        guard candidate.bridgePort >= 1024 else {
-            showToast("保存失败：伴侣插件 Bridge 端口须在 1024–65535 之间")
+        candidate.bridgePort = parsedBridgePort
+
+        guard let parsedMCPPort = settingsDraft.parsedMCPPort else {
+            selectedSettingsTab = .workspaceAndAgent
+            showToast("保存失败：HTTP MCP 端口须在 1024–65535 之间", severity: .error)
             return
         }
-        guard candidate.secondScreenPort >= 1024 && candidate.secondScreenPort <= 65535 else {
-            showToast("保存失败：手机第二屏服务端口须在 1024–65535 之间")
+        candidate.mcpPort = parsedMCPPort
+
+        guard let parsedSecondScreenPort = settingsDraft.parsedSecondScreenPort else {
+            selectedSettingsTab = .workspaceAndAgent
+            showToast("保存失败：手机第二屏服务端口须在 1024–65535 之间", severity: .error)
             return
         }
+        candidate.secondScreenPort = parsedSecondScreenPort
+
         if candidate.mcpEnabled && candidate.bridgeEnabled && candidate.mcpPort == candidate.bridgePort {
-            showToast("保存失败：HTTP MCP 端口与伴侣插件 Bridge 端口不能相同")
+            selectedSettingsTab = .workspaceAndAgent
+            showToast("保存失败：HTTP MCP 端口与 Chrome 伴侣插件端口不能相同", severity: .error)
             return
         }
-        if (candidate.mcpEnabled && candidate.secondScreenPort == candidate.mcpPort)
-            || (candidate.bridgeEnabled && candidate.secondScreenPort == candidate.bridgePort) {
-            showToast("保存失败：手机第二屏服务端口不能与 HTTP MCP 或伴侣 Bridge 端口冲突")
-            return
-        }
-        let trimmedASRURL = candidate.asrBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsedASRURL = URL(string: trimmedASRURL),
-              let asrScheme = parsedASRURL.scheme?.lowercased(),
-              (asrScheme == "http" || asrScheme == "https"),
-              let asrHost = parsedASRURL.host, !asrHost.isEmpty else {
-            showToast("保存失败：asr-hub Base URL 无效（须以 http:// 或 https:// 开头）")
+        if (candidate.mcpEnabled && candidate.secondScreenPort == Int(candidate.mcpPort))
+            || (candidate.bridgeEnabled && candidate.secondScreenPort == Int(candidate.bridgePort)) {
+            selectedSettingsTab = .workspaceAndAgent
+            showToast("保存失败：手机第二屏服务端口不能与 HTTP MCP 或 Chrome 伴侣插件端口冲突", severity: .error)
             return
         }
 
+        let trimmedASRURL = candidate.asrBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if candidate.asrStreamingBackend == .asrHub {
+            guard let parsedASRURL = URL(string: trimmedASRURL),
+                  let asrScheme = parsedASRURL.scheme?.lowercased(),
+                  (asrScheme == "http" || asrScheme == "https"),
+                  let asrHost = parsedASRURL.host, !asrHost.isEmpty else {
+                selectedSettingsTab = .audioAndASR
+                showToast("保存失败：asr-hub 服务地址无效（须以 http:// 或 https:// 开头）", severity: .error)
+                return
+            }
+        }
+        if candidate.asrStreamingBackend == .tingwuOpenAPI,
+           let joinURLError = settingsDraft.tingwuJoinURLFormatError {
+            selectedSettingsTab = .audioAndASR
+            showToast("保存失败：\(joinURLError)", severity: .error)
+            return
+        }
+
+        let trimmedOpenAIURL = candidate.openAICompatBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedOpenAIURL.isEmpty {
+            guard let parsedOpenAIURL = URL(string: trimmedOpenAIURL),
+                  let openAIScheme = parsedOpenAIURL.scheme?.lowercased(),
+                  (openAIScheme == "http" || openAIScheme == "https"),
+                  let openAIHost = parsedOpenAIURL.host, !openAIHost.isEmpty else {
+                selectedSettingsTab = .aiSidebar
+                showToast("保存失败：AI API 地址无效（须以 http:// 或 https:// 开头）", severity: .error)
+                return
+            }
+            if openAIScheme == "http"
+                && !candidate.allowInsecureOpenAIHTTP
+                && !OpenAICompatibleCopilotBackend.isLoopbackHost(openAIHost) {
+                selectedSettingsTab = .aiSidebar
+                showToast("保存失败：非本机地址禁止使用明文 HTTP，请改用 HTTPS 或显式开启允许非本机 HTTP", severity: .error)
+                return
+            }
+        }
+
+        let builtInRecipeKeys = Set(
+            TacticalRecipe.builtInRecipes
+                .map { TacticalRecipe.normalizeSlashCommand($0.slashCommand).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        var seenCustomCommands: Set<String> = []
+        var validatedRecipes: [TacticalRecipe] = []
+        validatedRecipes.reserveCapacity(candidate.customTacticalRecipes.count)
+        for recipe in candidate.customTacticalRecipes {
+            let normalizedCmd = TacticalRecipe.normalizeSlashCommand(recipe.slashCommand)
+            guard !normalizedCmd.isEmpty else {
+                selectedSettingsTab = .aiSidebar
+                showToast("保存失败：自定义 / 指令名称不能为空", severity: .error)
+                return
+            }
+            let cmdKey = normalizedCmd.lowercased()
+            if builtInRecipeKeys.contains(cmdKey) {
+                selectedSettingsTab = .aiSidebar
+                showToast("保存失败：自定义指令 \(normalizedCmd) 与内建指令重名，请更换指令名", severity: .error)
+                return
+            }
+            if !seenCustomCommands.insert(cmdKey).inserted {
+                selectedSettingsTab = .aiSidebar
+                showToast("保存失败：存在重复的自定义指令 \(normalizedCmd)", severity: .error)
+                return
+            }
+            let trimmedPrompt = recipe.promptTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPrompt.isEmpty else {
+                selectedSettingsTab = .aiSidebar
+                showToast("保存失败：自定义指令 \(normalizedCmd) 的提示词模板不能为空", severity: .error)
+                return
+            }
+            let trimmedTitle = recipe.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? String(normalizedCmd.dropFirst()) : trimmedTitle
+            validatedRecipes.append(
+                TacticalRecipe(
+                    id: recipe.id,
+                    slashCommand: normalizedCmd,
+                    title: resolvedTitle,
+                    promptTemplate: trimmedPrompt,
+                    windowSeconds: recipe.windowSeconds
+                )
+            )
+        }
+
         candidate.asrBaseURL = trimmedASRURL
-        candidate.openAICompatBaseURL = candidate.openAICompatBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        candidate.openAICompatBaseURL = trimmedOpenAIURL
         candidate.openAICompatModel = candidate.openAICompatModel.trimmingCharacters(in: .whitespacesAndNewlines)
         candidate.openAICompatFastModel = candidate.openAICompatFastModel.trimmingCharacters(in: .whitespacesAndNewlines)
         candidate.openAICompatSlowModel = candidate.openAICompatSlowModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -344,17 +534,7 @@ extension MeetingCoordinator {
         candidate.preferredMicrophoneUID = candidate.preferredMicrophoneUID.trimmingCharacters(in: .whitespacesAndNewlines)
         candidate.incomingQuestionKeywords = candidate.incomingQuestionKeywords.trimmingCharacters(in: .whitespacesAndNewlines)
         candidate.workbenchOpacity = AppConfig.clampWorkbenchOpacity(candidate.workbenchOpacity)
-        candidate.customTacticalRecipes = candidate.customTacticalRecipes
-            .map { recipe in
-                TacticalRecipe(
-                    id: recipe.id,
-                    slashCommand: recipe.slashCommand,
-                    title: recipe.title,
-                    promptTemplate: recipe.promptTemplate,
-                    windowSeconds: recipe.windowSeconds
-                )
-            }
-            .filter { !$0.slashCommand.isEmpty }
+        candidate.customTacticalRecipes = validatedRecipes
 
         let previousConfig = config
 
@@ -466,7 +646,7 @@ extension MeetingCoordinator {
                     candidate.tingwuOfficialJoinURL = ""
                 }
             } catch {
-                showToast("保存 Keychain 密钥失败：\(error.localizedDescription)")
+                showToast("保存 Keychain 密钥失败：\(error.localizedDescription)", severity: .error)
                 return
             }
         }
@@ -513,12 +693,18 @@ extension MeetingCoordinator {
             await sidebarEngine.setInterventionLevel(activeInterventionLevel)
             let ticketSource = config.tingwuTicketSource
             tingwuTicketSourceLock.withLock { $0 = ticketSource }
+            if previousConfig.asrStreamingBackend != config.asrStreamingBackend
+                || previousConfig.tingwuTicketSource != config.tingwuTicketSource {
+                clearQianwenHealthCheckState()
+            }
             settingsDraft.syncCommittedConfig(config, resetDraft: true)
-            if previousConfig.defaultScenario != config.defaultScenario && currentSession == nil {
+            if previousConfig.defaultScenario != config.defaultScenario && !hasExplicitDraftScenarioSelection {
                 draftScenario = config.defaultScenario
-                let defaultSlowEnabled = config.proactiveRadarEnabled && draftScenario.defaultSlowLaneEnabled
-                isSlowLaneEnabled = defaultSlowEnabled
-                isSidebarPaused = !config.effectiveFastLaneEnabled(for: draftScenario) && !defaultSlowEnabled
+                if currentSession == nil {
+                    let defaultSlowEnabled = config.proactiveRadarEnabled && draftScenario.defaultSlowLaneEnabled
+                    isSlowLaneEnabled = defaultSlowEnabled
+                    isSidebarPaused = !config.effectiveFastLaneEnabled(for: draftScenario) && !defaultSlowEnabled
+                }
             }
 
             if var meta = currentSession, meta.status != .ended {
@@ -584,7 +770,8 @@ extension MeetingCoordinator {
             }
             onSharingTypeChanged?(config.hideFromScreenSharing)
 
-            if isSecondScreenRunning && previousConfig.secondScreenPort != config.secondScreenPort {
+            if isSecondScreenRunning,
+               (activeSecondScreenPort ?? previousConfig.secondScreenPort) != config.secondScreenPort {
                 await restartRunningSecondScreenServer()
             }
 
@@ -593,23 +780,23 @@ extension MeetingCoordinator {
                 failedLocalServices.append("本地 MCP(:\(String(config.mcpPort)))")
             }
             if config.bridgeEnabled && !bridgeServerRunning {
-                failedLocalServices.append("伴侣 Bridge(:\(String(config.bridgePort)))")
+                failedLocalServices.append("Chrome 伴侣插件(:\(String(config.bridgePort)))")
             }
 
             if !failedLocalServices.isEmpty {
                 let servicesText = failedLocalServices.joined(separator: "、")
                 if let initErr = openAIBackendInitError {
-                    showToast("设置已保存，但\(servicesText)启动失败（请检查端口占用后再次点击保存），且轻量 API 异常：\(initErr)")
+                    showToast("设置已保存，但\(servicesText)启动失败（请检查端口占用后再次点击保存），且 AI API 异常：\(initErr)", severity: .warning)
                 } else {
-                    showToast("设置已保存，但\(servicesText)启动失败（请检查端口占用后再次点击保存）")
+                    showToast("设置已保存，但\(servicesText)启动失败（请检查端口占用后再次点击保存）", severity: .warning)
                 }
             } else if let initErr = openAIBackendInitError {
-                showToast("设置已保存（注意：\(initErr)）")
+                showToast("设置已保存（注意：\(initErr)）", severity: .warning)
             } else {
-                showToast("设置已保存")
+                showToast("设置已保存", severity: .success)
             }
         } catch {
-            showToast("保存设置失败：\(error.localizedDescription)")
+            showToast("保存设置失败：\(error.localizedDescription)", severity: .error)
         }
     }
 
@@ -702,7 +889,10 @@ extension MeetingCoordinator {
     // MARK: - URL Scheme Handling
 
     public func handleURLScheme(_ url: URL) async {
-        guard config.launchToRecordURLSchemeEnabled else { return }
+        guard config.launchToRecordURLSchemeEnabled else {
+            showToast("URL Scheme 联动未开启，可在设置页「工作区与 Agent」中启用", severity: .warning)
+            return
+        }
         guard let action = URLSchemeRouter.parse(url) else { return }
 
         switch action {
@@ -712,11 +902,11 @@ extension MeetingCoordinator {
                     isStandardWindowHidden = false
                     onLayoutStateChanged?()
                 }
-                showToast("当前已在录制中")
+                showToast("当前已在录制中", severity: .info)
                 return
             }
             if isTransitioningSession {
-                showToast("当前录制状态切换中，请稍后再试")
+                showToast("当前录制状态切换中，请稍后再试", severity: .warning)
                 return
             }
             guard confirmURLSchemeStartRecording(mode: mode, title: title, scenario: scenario) else {
@@ -765,6 +955,8 @@ extension MeetingCoordinator {
         """
         alert.addButton(withTitle: "确认开始录制")
         alert.addButton(withTitle: "取消")
+        alert.layout()
+        alert.window.sharingType = config.hideFromScreenSharing ? .none : .readOnly
         NSApp.activate(ignoringOtherApps: true)
         return alert.runModal() == .alertFirstButtonReturn
     }
@@ -787,20 +979,20 @@ extension MeetingCoordinator {
             }
 
             if updatedState == .denied {
-                self.showToast("日历访问权限被拒绝，可在「系统设置 → 隐私与安全性 → 日历」中开启")
+                self.showToast("日历访问权限被拒绝，可在「系统设置 → 隐私与安全性 → 日历」中开启", severity: .error)
             } else if let meeting {
-                self.showToast("📅 已读取日程：\(meeting.title)")
+                self.showToast("📅 已读取日程：\(meeting.title)", severity: .success)
             } else if updatedState == .authorized {
-                self.showToast("未来 30 分钟内暂无进行中或即将开始的日程")
+                self.showToast("未来 30 分钟内暂无进行中或即将开始的日程", severity: .info)
             } else if requestPermission {
-                self.showToast("未授予日历访问权限")
+                self.showToast("未授予日历访问权限", severity: .warning)
             }
         }
     }
 
     public func applyCalendarPrefillTitle() {
         guard let meeting = activeUpcomingCalendarMeeting else {
-            showToast("当前没有可套用的日程标题")
+            showToast("当前没有可套用的日程标题", severity: .warning)
             return
         }
         let trimmed = meeting.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -815,11 +1007,11 @@ extension MeetingCoordinator {
                 try? await store.updateSessionMetadata(meta)
                 await refreshSessionHistory()
             }
-            showToast("📅 已套用日程标题：\(trimmed)")
+            showToast("📅 已套用日程标题：\(trimmed)", severity: .success)
         } else {
             pendingCalendarTitle = trimmed
             sessionTitleDraft = trimmed
-            showToast("📅 已预填下场会议标题：\(trimmed)")
+            showToast("📅 已预填下场会议标题：\(trimmed)", severity: .success)
         }
     }
 
@@ -843,7 +1035,15 @@ extension MeetingCoordinator {
         return formatter
     }()
 
-    public func toggleSecondScreenServer() {
+    public var activeSecondScreenPort: Int? {
+        guard isSecondScreenRunning else { return nil }
+        if let url = URL(string: secondScreenPairingURL), let port = url.port {
+            return port
+        }
+        return config.secondScreenPort
+    }
+
+    public func toggleSecondScreenServer(portOverride: Int? = nil) {
         secondScreenLifecycleGeneration &+= 1
         let generation = secondScreenLifecycleGeneration
 
@@ -857,17 +1057,29 @@ extension MeetingCoordinator {
             Task {
                 await existing?.stop()
             }
-            showToast("已关闭手机第二屏参谋")
+            showToast("已关闭手机第二屏参谋", severity: .info)
             return
         }
 
         guard let boundId = currentSession?.sessionId else {
-            showToast("请先开始或选择一场会议，再开启手机第二屏")
+            showToast("请先开始或选择一场会议，再开启手机第二屏", severity: .warning)
             return
         }
 
+        let effectivePort = portOverride ?? config.secondScreenPort
+        guard (1024...65535).contains(effectivePort) else {
+            showToast("手机第二屏服务端口须在 1024–65535 之间", severity: .error)
+            return
+        }
+        if (mcpServerRunning && effectivePort == Int(config.mcpPort))
+            || (bridgeServerRunning && effectivePort == Int(config.bridgePort)) {
+            showToast("手机第二屏端口 \(effectivePort) 与本地运行中的服务端口冲突", severity: .error)
+            return
+        }
+
+        let usingUnsavedDraftPort = (portOverride != nil && effectivePort != config.secondScreenPort)
         secondScreenBoundSessionId = boundId
-        let server = makeSecondScreenServer(port: config.secondScreenPort, boundSessionId: boundId)
+        let server = makeSecondScreenServer(port: effectivePort, boundSessionId: boundId)
         Task { @MainActor [weak self] in
             guard let self,
                   self.secondScreenLifecycleGeneration == generation,
@@ -887,8 +1099,14 @@ extension MeetingCoordinator {
                 self.secondScreenServer = server
                 self.isSecondScreenRunning = true
                 self.secondScreenPairingURL = await server.pairingURL
-                self.showSecondScreenPopover = true
-                self.showToast("📱 第二屏已启动，手机扫码即可同步查看")
+                if !self.settingsDraft.isSettingsWindowOpen {
+                    self.showSecondScreenPopover = true
+                }
+                if usingUnsavedDraftPort {
+                    self.showToast("📱 第二屏已按当前端口 \(effectivePort) 启动（点击「保存设置」以持久化）", severity: .success)
+                } else {
+                    self.showToast("📱 第二屏已启动，手机扫码即可同步查看", severity: .success)
+                }
             } catch {
                 await server.stop()
                 guard self.secondScreenLifecycleGeneration == generation else { return }
@@ -896,7 +1114,7 @@ extension MeetingCoordinator {
                 self.secondScreenBoundSessionId = nil
                 self.isSecondScreenRunning = false
                 self.secondScreenPairingURL = ""
-                self.showToast("启动手机第二屏失败：\(error.localizedDescription)")
+                self.showToast("启动手机第二屏失败：\(error.localizedDescription)", severity: .error)
             }
         }
     }
@@ -912,31 +1130,31 @@ extension MeetingCoordinator {
         showSecondScreenPopover = false
         await existing?.stop()
         if wasActive, let reason, !reason.isEmpty {
-            showToast(reason)
+            showToast(reason, severity: .info)
         }
     }
 
     public func regenerateSecondScreenToken() {
         guard let server = secondScreenServer, isSecondScreenRunning else {
-            showToast("手机第二屏参谋尚未启动")
+            showToast("手机第二屏参谋尚未启动", severity: .warning)
             return
         }
         Task { @MainActor [weak self] in
             guard let self, self.secondScreenServer === server else { return }
             _ = await server.regenerateToken()
             self.secondScreenPairingURL = await server.pairingURL
-            self.showToast("已刷新第二屏配对口令，旧手机连接已失效")
+            self.showToast("已刷新第二屏配对口令，旧手机连接已失效", severity: .success)
         }
     }
 
     public func copySecondScreenPairingURL() {
         let url = secondScreenPairingURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !url.isEmpty else {
-            showToast("手机第二屏尚未启动")
+            showToast("手机第二屏尚未启动", severity: .warning)
             return
         }
         writeToPasteboard(url)
-        showToast("已复制手机第二屏访问链接")
+        showToast("已复制手机第二屏访问链接", severity: .success)
     }
 
     func restartRunningSecondScreenServer() async {
@@ -981,7 +1199,7 @@ extension MeetingCoordinator {
             secondScreenBoundSessionId = nil
             isSecondScreenRunning = false
             secondScreenPairingURL = ""
-            showToast("按新端口重启手机第二屏失败：\(error.localizedDescription)")
+            showToast("按新端口重启手机第二屏失败：\(error.localizedDescription)", severity: .error)
         }
     }
 
@@ -1350,7 +1568,7 @@ extension MeetingCoordinator {
             mcpServerRunning = true
         } catch {
             mcpServerRunning = false
-            showToast("本地 MCP 监听端口 \(String(config.mcpPort)) 失败：\(error.localizedDescription)")
+            showToast("本地 MCP 监听端口 \(String(config.mcpPort)) 失败：\(error.localizedDescription)", severity: .error)
         }
     }
 
@@ -1406,13 +1624,13 @@ extension MeetingCoordinator {
         } catch {
             bridgeServerRunning = false
             bridgeStatus = .disconnected
-            showToast("伴侣插件 Bridge 监听端口 \(config.bridgePort) 失败：\(error.localizedDescription)")
+            showToast("Chrome 伴侣插件监听端口 \(config.bridgePort) 失败：\(error.localizedDescription)", severity: .error)
         }
     }
 
     func handleRejectedExtensionOrigin(_ rejectedId: String) {
         lastRejectedExtensionId = rejectedId
-        showToast("已拦截未配对扩展 ID：\(rejectedId)，请在设置页填入后重连")
+        showToast("已拦截未配对扩展 ID：\(rejectedId)，请在设置页填入后重连", severity: .warning)
     }
 
     func rebuildOpenAIBackend() {

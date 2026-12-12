@@ -1306,14 +1306,17 @@ public struct PathAugmentedCommandRunner: CommandRunning {
 public struct OpenCLIQianwenRecordProvider: TingwuTicketProviding {
     private let commandRunner: any CommandRunning
     private let explicitBinaryPath: String?
+    private let binaryResolver: (@Sendable () -> String?)?
 
     public init(
         commandRunner: (any CommandRunning)? = nil,
-        opencliPath: String? = nil
+        opencliPath: String? = nil,
+        binaryResolver: (@Sendable () -> String?)? = nil
     ) {
         self.commandRunner = commandRunner ?? PathAugmentedCommandRunner()
         let trimmed = opencliPath?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.explicitBinaryPath = (trimmed?.isEmpty == false) ? trimmed : nil
+        self.binaryResolver = binaryResolver
     }
 
     public static func resolveOpenCLIBinary(
@@ -1530,11 +1533,62 @@ public struct OpenCLIQianwenRecordProvider: TingwuTicketProviding {
         )
     }
 
+    public func checkConnection() async throws -> String {
+        try Task.checkCancellation()
+        let bin = try requireBinary()
+        let args = ["qianwen-record", "list", "--limit", "1", "-f", "json"]
+        let res = await commandRunner.run(executable: bin, arguments: args, timeoutSeconds: 25)
+        try Task.checkCancellation()
+        guard res.succeeded else {
+            throw QianwenRecordError.commandFailed(
+                command: "opencli qianwen-record list",
+                exitCode: res.exitCode,
+                detail: Self.sanitizedFailureDetail(stdout: res.stdout, stderr: res.stderr, timedOut: res.timedOut)
+            )
+        }
+        let json = try Self.extractJSONValue(from: res.stdout)
+        switch json {
+        case .array:
+            break
+        case .object(let dict):
+            if dict["ok"]?.boolValue == false || dict["success"]?.boolValue == false {
+                let errDetail = BridgeQianwenRecordProvider.readString(dict, keys: ["error", "message", "msg"])
+                    ?? "opencli returned ok=false"
+                throw QianwenRecordError.commandFailed(
+                    command: "opencli qianwen-record list",
+                    exitCode: 1,
+                    detail: errDetail
+                )
+            }
+            if let errorValue = dict["error"], errorValue != .null {
+                let errDetail = errorValue.stringValue
+                    ?? BridgeQianwenRecordProvider.readString(errorValue.objectValue ?? [:], keys: ["message", "msg", "code"])
+                    ?? "opencli returned error payload"
+                if !errDetail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    throw QianwenRecordError.commandFailed(
+                        command: "opencli qianwen-record list",
+                        exitCode: 1,
+                        detail: errDetail
+                    )
+                }
+            }
+        default:
+            throw QianwenRecordError.invalidResponse("opencli qianwen-record list returned unexpected JSON primitive")
+        }
+        return "opencli 通道正常（\(bin)）"
+    }
+
     private func requireBinary() throws -> String {
         if let explicitBinaryPath {
             return explicitBinaryPath
         }
-        guard let resolved = Self.resolveOpenCLIBinary() else {
+        let resolved: String?
+        if let binaryResolver {
+            resolved = binaryResolver()
+        } else {
+            resolved = Self.resolveOpenCLIBinary()
+        }
+        guard let resolved, !resolved.isEmpty else {
             throw QianwenRecordError.opencliNotFound
         }
         return resolved

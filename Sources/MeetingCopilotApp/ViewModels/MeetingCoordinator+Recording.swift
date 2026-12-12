@@ -53,17 +53,20 @@ extension MeetingCoordinator {
     public func startNewSession(
         titleOverride: String? = nil,
         modeOverride: RecordingMode? = nil,
-        scenarioOverride: ScenarioProfile? = nil
+        scenarioOverride: ScenarioProfile? = nil,
+        aiEgressDisabledOverride: Bool? = nil
     ) async {
         guard !isTransitioningSession else { return }
         if recordingState == .recording {
-            showToast("当前已在录制中")
+            showToast("当前已在录制中", severity: .warning)
             return
         }
         let wasPaused = (recordingState == .paused)
-        let standbyAnchorsToCarry: [SteeringAnchor] = (currentSession == nil && hasStandbyAnchorsPending && !steeringAnchors.isEmpty)
-            ? steeringAnchors
-            : []
+        let wasInNewDraft = (currentSession == nil)
+        let standbyAnchorsToCarry: [SteeringAnchor] = wasInNewDraft
+            ? (!steeringAnchors.isEmpty ? steeringAnchors : draftSteeringAnchors)
+            : (wasPaused ? [] : draftSteeringAnchors)
+        let initialAIEgressDisabled = aiEgressDisabledOverride ?? (wasPaused ? false : draftAIEgressDisabled)
         pendingStopAfterTransition = false
         recordingState = .starting
         if isStandardWindowHidden {
@@ -89,15 +92,17 @@ extension MeetingCoordinator {
         // Session-scoped overrides: apply ONLY to this session's metadata and AudioPipelineConfiguration
         // without mutating global `config.recordingMode` or `config.defaultScenario`.
         let effectiveMode = modeOverride ?? config.recordingMode
-        let effectiveScenario = scenarioOverride ?? draftScenario
+        let effectiveScenario = scenarioOverride
+            ?? (wasPaused ? config.defaultScenario : (hasExplicitDraftScenarioSelection ? draftScenario : config.defaultScenario))
 
         let resolvedTitle: String
-        let trimmedDraft = sessionTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDraft = (wasInNewDraft ? sessionTitleDraft : (wasPaused ? "" : draftTitle))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedPendingCalendar = pendingCalendarTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let titleOverride, !titleOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             resolvedTitle = titleOverride.trimmingCharacters(in: .whitespacesAndNewlines)
         } else if !trimmedDraft.isEmpty
-                    && (trimmedDraft != currentSession?.title || trimmedDraft == trimmedPendingCalendar) {
+                    && (wasInNewDraft || trimmedDraft != currentSession?.title || trimmedDraft == trimmedPendingCalendar) {
             resolvedTitle = trimmedDraft
         } else if let trimmedPendingCalendar, !trimmedPendingCalendar.isEmpty {
             resolvedTitle = trimmedPendingCalendar
@@ -128,7 +133,7 @@ extension MeetingCoordinator {
                 boundDirs: config.boundDirs,
                 contextFiles: config.attachedContextFiles,
                 sidebarPaused: defaultPaused,
-                aiEgressDisabled: false
+                aiEgressDisabled: initialAIEgressDisabled
             )
             if !standbyAnchorsToCarry.isEmpty {
                 if let persistedWithAnchors = try? await store.updateSteeringAnchors(
@@ -140,7 +145,7 @@ extension MeetingCoordinator {
                     meta.steeringAnchors = standbyAnchorsToCarry
                 }
             }
-            hasStandbyAnchorsPending = false
+            clearPreservedNewSessionDraftFields()
             createdMeta = meta
             currentSession = meta
             showSpeakerRenamePopover = false
@@ -158,7 +163,7 @@ extension MeetingCoordinator {
             lastSummarySessionId = nil
             isSlowLaneEnabled = defaultSlowEnabled
             isSidebarPaused = defaultPaused
-            aiEgressDisabled = false
+            aiEgressDisabled = meta.aiEgressDisabled
             liveDraftCaptions = [:]
             isTingwuStreamingActive = false
             tingwuStatusNotice = nil
@@ -219,7 +224,7 @@ extension MeetingCoordinator {
             recordingState = .idle
             await refreshSessionHistory()
             warningBanner = .captureError(engine: config.captureEngine, message: error.localizedDescription)
-            showToast("启动录制失败：\(error.localizedDescription)")
+            showToast("启动录制失败：\(error.localizedDescription)", severity: .error)
         }
     }
 
@@ -375,6 +380,7 @@ extension MeetingCoordinator {
         guard var meta = currentSession else {
             // In `.newDraft`, preserve the trimmed draft title for the upcoming meeting without reverting.
             sessionTitleDraft = trimmed
+            draftTitle = trimmed
             return
         }
         guard !trimmed.isEmpty else {
@@ -384,9 +390,14 @@ extension MeetingCoordinator {
         guard trimmed != meta.title else { return }
         meta.title = trimmed
         currentSession = meta
-        try? await store.updateSessionMetadata(meta)
+        do {
+            try await store.updateSessionMetadata(meta)
+        } catch {
+            showToast("保存会议标题失败：\(error.localizedDescription)", severity: .error)
+            return
+        }
         await refreshSessionHistory()
-        showToast("已更新会议标题")
+        showToast("已更新会议标题", severity: .success)
     }
 
     public func switchToScreenCaptureKit() async {
@@ -395,33 +406,53 @@ extension MeetingCoordinator {
         let previousEngine = (stateBeforeSwitch == .idle) ? config.captureEngine : (currentSession?.captureEngine ?? config.captureEngine)
         let previousGlobalMode = config.recordingMode
         let previousSessionMode = activeRecordingMode
+
+        if stateBeforeSwitch == .idle {
+            config.captureEngine = .screenCaptureKit
+            settingsDraft.syncLiveConfigField(\.captureEngine, newValue: .screenCaptureKit)
+            warningBanner = nil
+            pendingStopAfterTransition = false
+            do {
+                _ = try await store.updateConfig { $0.captureEngine = .screenCaptureKit }
+                showToast("系统音频引擎已切换为 ScreenCaptureKit", severity: .success)
+            } catch {
+                showToast("保存音频引擎配置失败：\(error.localizedDescription)", severity: .error)
+            }
+            return
+        }
+
         recordingState = .switching
 
         config.captureEngine = .screenCaptureKit
         settingsDraft.syncLiveConfigField(\.captureEngine, newValue: .screenCaptureKit)
-        try? await store.saveConfig(config)
+        do {
+            _ = try await store.updateConfig { $0.captureEngine = .screenCaptureKit }
+        } catch {
+            showToast("保存音频引擎配置失败：\(error.localizedDescription)", severity: .error)
+        }
         warningBanner = nil
 
         if stateBeforeSwitch == .paused, var pausedMeta = currentSession {
             pausedMeta.captureEngine = .screenCaptureKit
             currentSession = pausedMeta
-            try? await store.updateSessionMetadata(pausedMeta)
+            do {
+                try await store.updateSessionMetadata(pausedMeta)
+            } catch {
+                showToast("保存会话音频引擎失败：\(error.localizedDescription)", severity: .error)
+            }
             recordingState = .paused
             if pendingStopAfterTransition {
                 pendingStopAfterTransition = false
                 await stopSession()
                 return
             }
-            showToast("系统音频引擎已切换为 ScreenCaptureKit（恢复录制后生效）")
+            showToast("系统音频引擎已切换为 ScreenCaptureKit（恢复录制后生效）", severity: .success)
             return
         }
 
         guard stateBeforeSwitch == .recording, var meta = currentSession else {
             recordingState = stateBeforeSwitch
-            if stateBeforeSwitch == .idle {
-                pendingStopAfterTransition = false
-            }
-            showToast("系统音频引擎已切换为 ScreenCaptureKit")
+            showToast("系统音频引擎已切换为 ScreenCaptureKit", severity: .success)
             return
         }
 
@@ -429,7 +460,11 @@ extension MeetingCoordinator {
         await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
         meta.captureEngine = .screenCaptureKit
         currentSession = meta
-        try? await store.updateSessionMetadata(meta)
+        do {
+            try await store.updateSessionMetadata(meta)
+        } catch {
+            showToast("保存会话音频引擎失败：\(error.localizedDescription)", severity: .error)
+        }
         let nextSeq = await nextSequenceForSession(meta)
         let resumeOffset = sessionTimelineOffset(for: meta)
         do {
@@ -444,7 +479,7 @@ extension MeetingCoordinator {
             if let captureNotice {
                 showToast(captureNotice)
             } else {
-                showToast("已切换至 ScreenCaptureKit 系统音频采集")
+                showToast("已切换至 ScreenCaptureKit 系统音频采集", severity: .success)
             }
         } catch let switchError {
             if await attemptRollbackCapture(
@@ -464,7 +499,7 @@ extension MeetingCoordinator {
                     engine: .screenCaptureKit,
                     message: "切换 ScreenCaptureKit 失败，已自动回退继续录制：\(switchError.localizedDescription)"
                 )
-                showToast("切换 SCK 失败，已自动回退继续录制")
+                showToast("切换 SCK 失败，已自动回退继续录制", severity: .warning)
             } else {
                 await transitionToPausedAfterSwitchFailure(
                     restoringEngine: previousEngine,
@@ -482,7 +517,7 @@ extension MeetingCoordinator {
                     engine: .screenCaptureKit,
                     message: "切换失败且回退失败，已安全暂停录制：\(switchError.localizedDescription)"
                 )
-                showToast("切换失败，已自动暂停录制")
+                showToast("切换失败，已自动暂停录制", severity: .error)
             }
         }
     }
@@ -493,33 +528,52 @@ extension MeetingCoordinator {
         let previousEngine = (stateBeforeSwitch == .idle) ? config.captureEngine : (currentSession?.captureEngine ?? config.captureEngine)
         let previousGlobalMode = config.recordingMode
         let previousSessionMode = activeRecordingMode
+        let targetMode: RecordingMode = (previousSessionMode == .dual) ? .micOnly : .dual
+
+        if stateBeforeSwitch == .idle {
+            config.recordingMode = targetMode
+            settingsDraft.syncLiveConfigField(\.recordingMode, newValue: targetMode)
+            pendingStopAfterTransition = false
+            do {
+                _ = try await store.updateConfig { $0.recordingMode = targetMode }
+                showToast("录音模式：\(config.recordingMode.displayName)", severity: .info)
+            } catch {
+                showToast("保存录音模式失败：\(error.localizedDescription)", severity: .error)
+            }
+            return
+        }
+
         recordingState = .switching
 
-        let targetMode: RecordingMode = (previousSessionMode == .dual) ? .micOnly : .dual
         config.recordingMode = targetMode
         settingsDraft.syncLiveConfigField(\.recordingMode, newValue: targetMode)
-        try? await store.saveConfig(config)
+        do {
+            _ = try await store.updateConfig { $0.recordingMode = targetMode }
+        } catch {
+            showToast("保存录音模式失败：\(error.localizedDescription)", severity: .error)
+        }
 
         if stateBeforeSwitch == .paused, var pausedMeta = currentSession {
             pausedMeta.audioMode = targetMode
             currentSession = pausedMeta
-            try? await store.updateSessionMetadata(pausedMeta)
+            do {
+                try await store.updateSessionMetadata(pausedMeta)
+            } catch {
+                showToast("保存会话录音模式失败：\(error.localizedDescription)", severity: .error)
+            }
             recordingState = .paused
             if pendingStopAfterTransition {
                 pendingStopAfterTransition = false
                 await stopSession()
                 return
             }
-            showToast("录音模式已切换为\(targetMode.displayName)（恢复录制后生效）")
+            showToast("录音模式已切换为\(targetMode.displayName)（恢复录制后生效）", severity: .info)
             return
         }
 
         guard stateBeforeSwitch == .recording, var meta = currentSession else {
             recordingState = stateBeforeSwitch
-            if stateBeforeSwitch == .idle {
-                pendingStopAfterTransition = false
-            }
-            showToast("录音模式：\(config.recordingMode.displayName)")
+            showToast("录音模式：\(config.recordingMode.displayName)", severity: .info)
             return
         }
 
@@ -527,7 +581,11 @@ extension MeetingCoordinator {
         await stopTingwuStreaming(drainTimeoutSeconds: 3.0)
         meta.audioMode = targetMode
         currentSession = meta
-        try? await store.updateSessionMetadata(meta)
+        do {
+            try await store.updateSessionMetadata(meta)
+        } catch {
+            showToast("保存会话录音模式失败：\(error.localizedDescription)", severity: .error)
+        }
         let nextSeq = await nextSequenceForSession(meta)
         let resumeOffset = sessionTimelineOffset(for: meta)
         do {
@@ -542,7 +600,7 @@ extension MeetingCoordinator {
             if let captureNotice {
                 showToast(captureNotice)
             } else {
-                showToast("已切换为\(targetMode.displayName)模式")
+                showToast("已切换为\(targetMode.displayName)模式", severity: .success)
             }
         } catch let switchError {
             if await attemptRollbackCapture(
@@ -561,7 +619,7 @@ extension MeetingCoordinator {
                     engine: config.captureEngine,
                     message: "切换\(targetMode.displayName)模式失败，已回退继续录制：\(switchError.localizedDescription)"
                 )
-                showToast("模式切换失败，已回退继续录制")
+                showToast("模式切换失败，已回退继续录制", severity: .warning)
             } else {
                 await transitionToPausedAfterSwitchFailure(
                     restoringEngine: previousEngine,
@@ -579,7 +637,7 @@ extension MeetingCoordinator {
                     engine: previousEngine,
                     message: "模式切换与回退均失败，已安全暂停录制：\(switchError.localizedDescription)"
                 )
-                showToast("模式切换失败，已自动暂停录制")
+                showToast("模式切换失败，已自动暂停录制", severity: .error)
             }
         }
     }
@@ -700,6 +758,7 @@ extension MeetingCoordinator {
             }
             await refreshSessionHistory()
         } else {
+            hasExplicitDraftScenarioSelection = true
             guard draftScenario != scenario else { return }
             draftScenario = scenario
         }

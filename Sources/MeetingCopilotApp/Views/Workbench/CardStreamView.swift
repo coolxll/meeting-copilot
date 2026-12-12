@@ -75,6 +75,31 @@ public struct CardStreamView: View {
             guard newToken > 0 else { return }
             consumePendingTacticalInputFocusIfNeeded()
         }
+        .onChange(of: coordinator.tacticalInputText) { _, _ in
+            coordinator.isSlashAutocompleteDismissed = false
+            coordinator.selectedSlashIndex = 0
+        }
+        .onChange(of: coordinator.matchedSlashRecipes.map(\.id)) { _, ids in
+            if ids.isEmpty {
+                coordinator.selectedSlashIndex = 0
+            } else if coordinator.selectedSlashIndex >= ids.count {
+                coordinator.selectedSlashIndex = ids.count - 1
+            } else if coordinator.selectedSlashIndex < 0 {
+                coordinator.selectedSlashIndex = 0
+            }
+        }
+        .confirmationDialog(
+            "确认重置本场 AI 线程？",
+            isPresented: $coordinator.showResetThreadsConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("确认重置", role: .destructive) {
+                Task { await coordinator.resetActiveThreads() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清空本场会议的网页/本地 CLI 同线程游标与 API 多轮问答上下文，后续提问将重新带入背景。")
+        }
     }
 
     private func consumePendingTacticalInputFocusIfNeeded() {
@@ -292,17 +317,17 @@ public struct CardStreamView: View {
                     .fixedSize()
                     .help(statusPillHelpText)
 
-                    // Quick Meeting Presets Menu (3m recap / action items / better solution / copy delta)
+                    // Quick Meeting Presets Menu (aligned with Tactical Chips)
                     Menu {
+                        Button("怎么回") { Task { await coordinator.triggerPreset(.answerPoints) } }
+                        Button("犀利追问") { Task { await coordinator.triggerPreset(.findRisks) } }
+                        Button("近3分速览") { Task { await coordinator.triggerPreset(.threeMinRecap) } }
                         Button("找更优解") { Task { await coordinator.triggerPreset(.betterSolution) } }
-                        Button("找坑追问") { Task { await coordinator.triggerPreset(.findRisks) } }
-                        Button("3分钟速览") { Task { await coordinator.triggerPreset(.threeMinRecap) } }
                         Button("提炼待办") { Task { await coordinator.triggerPreset(.actionItems) } }
-                        Button("回答要点") { Task { await coordinator.triggerPreset(.answerPoints) } }
-                        Button("无状态滑窗 3m 快问") { Task { await coordinator.triggerRollingWindow(minutes: 3.0) } }
+                        Button("无状态滑窗 3 分钟快问") { Task { await coordinator.triggerRollingWindow(minutes: 3.0) } }
                         Divider()
                         Button("复制智能增量（+\(coordinator.pendingDeltaCount)句）") { coordinator.copyPreset(.copyDelta) }
-                        Button("复制开场背景（Bootstrap）") { coordinator.copyBootstrap() }
+                        Button("复制开场背景") { coordinator.copyBootstrap() }
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "wand.and.stars")
@@ -320,7 +345,7 @@ public struct CardStreamView: View {
                     .fixedSize()
 
                     Button {
-                        Task { await coordinator.resetActiveThreads() }
+                        coordinator.showResetThreadsConfirm = true
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "arrow.counterclockwise")
@@ -578,12 +603,15 @@ public struct CardStreamView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 8, weight: .bold))
                     .foregroundStyle(.white.opacity(anchor.resolved ? 0.38 : 0.6))
+                    .frame(minWidth: 18, minHeight: 18)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("移除关注锚点")
         }
-        .padding(.horizontal, 7.5)
-        .padding(.vertical, 3.5)
+        .padding(.leading, 7.5)
+        .padding(.trailing, 3.5)
+        .padding(.vertical, 2)
         .background(
             anchor.resolved ? Color.white.opacity(0.05) : Color.orange.opacity(0.15),
             in: Capsule()
@@ -600,26 +628,35 @@ public struct CardStreamView: View {
     // MARK: - Card Stream
 
     private var cardListScrollView: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 8) {
-                if let notice = coordinator.replayMissingAINotice, !coordinator.isSidebarChannelAvailable {
-                    replayMissingAINoticeBanner(notice)
-                }
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if let notice = coordinator.replayMissingAINotice, !coordinator.isSidebarChannelAvailable {
+                        replayMissingAINoticeBanner(notice)
+                    }
 
-                if let live = coordinator.liveQACard {
-                    liveStreamingQACardView(live)
-                }
+                    if let live = coordinator.liveQACard {
+                        liveStreamingQACardView(live)
+                            .id("live_qa_card")
+                    }
 
-                if coordinator.filteredInsightCards.isEmpty && coordinator.liveQACard == nil {
-                    emptyStateCard
-                } else {
-                    ForEach(coordinator.filteredInsightCards) { card in
-                        insightCardRow(card)
+                    if coordinator.filteredInsightCards.isEmpty && coordinator.liveQACard == nil {
+                        emptyStateCard
+                    } else {
+                        ForEach(coordinator.filteredInsightCards) { card in
+                            insightCardRow(card)
+                        }
                     }
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .onChange(of: coordinator.liveQACard?.id) { _, newId in
+                guard newId != nil else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo("live_qa_card", anchor: .top)
+                }
+            }
         }
     }
 
@@ -641,7 +678,8 @@ public struct CardStreamView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.6))
-                        .frame(width: 18, height: 18)
+                        .frame(minWidth: 18, minHeight: 18)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("关闭此提示")
@@ -736,6 +774,8 @@ public struct CardStreamView: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 9.5))
                             .foregroundStyle(.white.opacity(0.6))
+                            .frame(minWidth: 18, minHeight: 18)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -837,37 +877,57 @@ public struct CardStreamView: View {
             : ""
 
         return VStack(alignment: .leading, spacing: 6) {
-            // Header row (clickable to jump back to anchor in Left Column)
+            // Header row (explicit header & timestamp jump buttons so body text stays cleanly selectable)
             HStack(spacing: 6) {
-                Text(card.kind.displayName)
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(badgeColor.opacity(0.85), in: Capsule())
-                    .fixedSize()
+                Button {
+                    coordinator.jumpToCardAnchor(card)
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(card.kind.displayName)
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(badgeColor.opacity(0.85), in: Capsule())
+                            .fixedSize()
 
-                if card.kind == .caution, let priority = card.priority {
-                    priorityBadge(priority)
+                        if card.kind == .caution, let priority = card.priority {
+                            priorityBadge(priority)
+                        }
+
+                        Text(card.title)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .contentShape(Rectangle())
                 }
-
-                Text(card.title)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
+                .buttonStyle(.plain)
+                .help("点击高亮回跳左栏对应原话")
 
                 Spacer(minLength: 4)
 
-                HStack(spacing: 3) {
-                    Image(systemName: "arrow.uturn.left")
-                        .font(.system(size: 8.5))
-                    Text("\(clock)\(seqText.isEmpty ? "" : " \(seqText)")")
-                        .font(.system(size: 9.5, design: .monospaced))
+                Button {
+                    coordinator.jumpToCardAnchor(card)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.uturn.left")
+                            .font(.system(size: 8.5))
+                        Text("\(clock)\(seqText.isEmpty ? "" : " \(seqText)")")
+                            .font(.system(size: 9.5, design: .monospaced))
+                    }
+                    .foregroundStyle(.white.opacity(0.72))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6)
+                    )
                 }
-                .foregroundStyle(.white.opacity(0.55))
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1.5)
-                .background(Color.white.opacity(0.06), in: Capsule())
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help("跳回左栏对应原话（\(clock)\(seqText.isEmpty ? "" : " \(seqText)")）")
             }
 
             // Body
@@ -942,10 +1002,6 @@ public struct CardStreamView: View {
                     lineWidth: isP0Caution ? 1.0 : 0.8
                 )
         )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            coordinator.jumpToCardAnchor(card)
-        }
     }
 
     @ViewBuilder
@@ -992,6 +1048,16 @@ public struct CardStreamView: View {
 
             if !coordinator.isSidebarChannelAvailable && !coordinator.aiEgressDisabled {
                 HStack(spacing: 8) {
+                    if coordinator.isLocalCLIAvailable {
+                        Button("一键切慢通道到本地 CLI") {
+                            coordinator.switchSlowLaneToLocalCLI()
+                        }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .buttonStyle(.borderedProminent)
+                        .tint(.cyan)
+                        .controlSize(.small)
+                    }
+
                     Button("去设置配置 AI 引擎") {
                         coordinator.selectedSettingsTab = .aiSidebar
                         onOpenSettings()
@@ -1059,12 +1125,13 @@ public struct CardStreamView: View {
             }
             return "推荐使用 DeepSeek 等低价 Flash 模型驱动快慢双通道，或在设置中启用本地 CLI 引擎（Codex / Claude / Gemini / agy）免 API Key；也可通过左栏选句直接丢给本地 agy 或剪贴板。"
         }
-        return "开始录制后，快通道每 20–40s 自动提炼「概念/扩展」，慢通道每 2–3 分钟或 ⌥B 书签扫描「注意」风险；点击任意卡片即可高亮回跳左栏原话。"
+        return "开始录制后，快通道每 20–40s 自动提炼「概念/扩展」，慢通道每 2–3 分钟或 ⌥B 书签扫描「注意」风险；点击卡片标题或时间戳即可高亮回跳左栏原话。"
     }
 
     private var statusPillDotColor: Color {
         if coordinator.bridgeStatus.isConnected { return .mint }
-        if !coordinator.isOpenAIAPIReady && coordinator.isLocalCLIAvailable { return .cyan }
+        if coordinator.isOpenAIAPIReady { return .mint }
+        if coordinator.isLocalCLIAvailable { return .cyan }
         return Color.gray.opacity(0.6)
     }
 
@@ -1077,7 +1144,8 @@ public struct CardStreamView: View {
 
     private var statusPillTextColor: Color {
         if coordinator.bridgeStatus.isConnected { return .mint }
-        if !coordinator.isOpenAIAPIReady && coordinator.isLocalCLIAvailable { return .cyan }
+        if coordinator.isOpenAIAPIReady { return .mint }
+        if coordinator.isLocalCLIAvailable { return .cyan }
         return .white.opacity(0.72)
     }
 
@@ -1120,8 +1188,28 @@ public struct CardStreamView: View {
     // MARK: - v1.6 Tactical Advisor Dock & Live Banners
 
     private var shouldShowSlashRecipeAutocomplete: Bool {
-        !coordinator.matchedSlashRecipes.isEmpty
-            && coordinator.tacticalInputText.trimmingCharacters(in: .whitespaces).hasPrefix("/")
+        guard !coordinator.isSlashAutocompleteDismissed,
+              !coordinator.matchedSlashRecipes.isEmpty else { return false }
+        let leadingTrimmed = coordinator.tacticalInputText.drop(while: \.isWhitespace)
+        return leadingTrimmed.hasPrefix("/") && !leadingTrimmed.contains(where: \.isWhitespace)
+    }
+
+    private func clampedSlashIndex(for recipes: [TacticalRecipe]) -> Int {
+        guard !recipes.isEmpty else { return 0 }
+        return min(max(0, coordinator.selectedSlashIndex), recipes.count - 1)
+    }
+
+    private func submitTacticalOrSelectedSlashRecipe() {
+        if shouldShowSlashRecipeAutocomplete {
+            let recipes = coordinator.matchedSlashRecipes
+            if !recipes.isEmpty {
+                let recipe = recipes[clampedSlashIndex(for: recipes)]
+                coordinator.selectTacticalRecipe(recipe)
+                return
+            }
+        }
+        guard canSubmitTacticalInput else { return }
+        coordinator.submitTacticalInput()
     }
 
     private var canSubmitTacticalInput: Bool {
@@ -1181,6 +1269,8 @@ public struct CardStreamView: View {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 12))
                     .foregroundStyle(.white.opacity(0.55))
+                    .frame(minWidth: 18, minHeight: 18)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("忽略本次提问提醒")
@@ -1244,6 +1334,8 @@ public struct CardStreamView: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.white.opacity(0.55))
+                        .frame(minWidth: 18, minHeight: 18)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("清除当前待注入的屏幕上下文")
@@ -1264,35 +1356,46 @@ public struct CardStreamView: View {
 
     private var slashRecipeAutocompleteStrip: some View {
         let recipes = coordinator.matchedSlashRecipes
+        let activeIdx = clampedSlashIndex(for: recipes)
         return Group {
             if recipes.count > 4 {
-                ScrollView(.vertical, showsIndicators: true) {
-                    slashRecipeAutocompleteList(recipes)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        slashRecipeAutocompleteList(recipes, activeIndex: activeIdx)
+                    }
+                    .frame(height: 124)
+                    .onChange(of: activeIdx) { _, newIdx in
+                        if recipes.indices.contains(newIdx) {
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                proxy.scrollTo(recipes[newIdx].id, anchor: .center)
+                            }
+                        }
+                    }
                 }
-                .frame(height: 124)
             } else {
-                slashRecipeAutocompleteList(recipes)
+                slashRecipeAutocompleteList(recipes, activeIndex: activeIdx)
             }
         }
         .background(Color(nsColor: NSColor(calibratedWhite: 0.10, alpha: 0.96)))
     }
 
-    private func slashRecipeAutocompleteList(_ recipes: [TacticalRecipe]) -> some View {
+    private func slashRecipeAutocompleteList(_ recipes: [TacticalRecipe], activeIndex: Int) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            ForEach(recipes) { recipe in
+            ForEach(Array(recipes.enumerated()), id: \.element.id) { index, recipe in
+                let isSelected = (index == activeIndex)
                 Button {
                     coordinator.selectTacticalRecipe(recipe)
                 } label: {
                     HStack(spacing: 6) {
                         Text(recipe.slashCommand)
                             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.cyan)
+                            .foregroundStyle(isSelected ? .white : .cyan)
                             .fixedSize()
 
                         if !recipe.title.isEmpty {
                             Text(recipe.title)
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.78))
+                                .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? .white.opacity(0.95) : .white.opacity(0.78))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
@@ -1301,18 +1404,39 @@ public struct CardStreamView: View {
 
                         Text("\(recipe.windowSeconds)s")
                             .font(.system(size: 9, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.4))
+                            .foregroundStyle(isSelected ? .white.opacity(0.72) : .white.opacity(0.4))
+
+                        if isSelected {
+                            Text("↩")
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.cyan)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.cyan.opacity(0.22), in: RoundedRectangle(cornerRadius: 3.5, style: .continuous))
+                        }
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4.5)
-                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(
+                        isSelected ? Color.cyan.opacity(0.20) : Color.white.opacity(0.05),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(Color.cyan.opacity(0.22), lineWidth: 0.6)
+                            .strokeBorder(
+                                isSelected ? Color.cyan.opacity(0.75) : Color.cyan.opacity(0.22),
+                                lineWidth: isSelected ? 1.0 : 0.6
+                            )
                     )
                     .contentShape(Rectangle())
                 }
+                .id(recipe.id)
                 .buttonStyle(.plain)
+                .onHover { hovering in
+                    if hovering {
+                        coordinator.selectedSlashIndex = index
+                    }
+                }
                 .help(recipe.promptTemplate.isEmpty ? recipe.title : recipe.promptTemplate)
             }
         }
@@ -1411,9 +1535,37 @@ public struct CardStreamView: View {
                     .layoutPriority(0)
                     .focused($isTacticalInputFocused)
                     .disabled(coordinator.aiEgressDisabled)
+                    .onKeyPress(.upArrow) {
+                        guard !isIMEComposing(), shouldShowSlashRecipeAutocomplete else { return .ignored }
+                        let count = coordinator.matchedSlashRecipes.count
+                        guard count > 0 else { return .ignored }
+                        coordinator.selectedSlashIndex = (clampedSlashIndex(for: coordinator.matchedSlashRecipes) - 1 + count) % count
+                        return .handled
+                    }
+                    .onKeyPress(.downArrow) {
+                        guard !isIMEComposing(), shouldShowSlashRecipeAutocomplete else { return .ignored }
+                        let count = coordinator.matchedSlashRecipes.count
+                        guard count > 0 else { return .ignored }
+                        coordinator.selectedSlashIndex = (clampedSlashIndex(for: coordinator.matchedSlashRecipes) + 1) % count
+                        return .handled
+                    }
+                    .onKeyPress(.tab) {
+                        guard !isIMEComposing(), shouldShowSlashRecipeAutocomplete else { return .ignored }
+                        let recipes = coordinator.matchedSlashRecipes
+                        guard !recipes.isEmpty else { return .ignored }
+                        let recipe = recipes[clampedSlashIndex(for: recipes)]
+                        coordinator.tacticalInputText = recipe.slashCommand + " "
+                        isTacticalInputFocused = true
+                        return .handled
+                    }
+                    .onKeyPress(.escape) {
+                        guard !isIMEComposing(), shouldShowSlashRecipeAutocomplete else { return .ignored }
+                        coordinator.isSlashAutocompleteDismissed = true
+                        return .handled
+                    }
                     .onSubmit {
-                        guard canSubmitTacticalInput else { return }
-                        coordinator.submitTacticalInput()
+                        guard !isIMEComposing() else { return }
+                        submitTacticalOrSelectedSlashRecipe()
                     }
 
                 let canPinAnchor = !coordinator.tacticalInputText
@@ -1446,7 +1598,7 @@ public struct CardStreamView: View {
                 } else {
                     let isSlashInput = coordinator.tacticalInputText.trimmingCharacters(in: .whitespaces).hasPrefix("/")
                     Button {
-                        coordinator.submitTacticalInput()
+                        submitTacticalOrSelectedSlashRecipe()
                     } label: {
                         Image(systemName: isSlashInput ? "sparkles" : "arrow.up.circle.fill")
                             .font(.system(size: isSlashInput ? 11.5 : 14, weight: .semibold))
@@ -1544,7 +1696,7 @@ public struct CardStreamView: View {
                 Button {
                     coordinator.rebuildSessionKnowledgeIndex()
                 } label: {
-                    Text("📚 RAG \(String(coordinator.knowledgeIndexedChunkCount))段")
+                    Text("📚 已索引 \(String(coordinator.knowledgeIndexedChunkCount)) 段")
                         .font(.system(size: 9, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.cyan.opacity(0.92))
                         .padding(.horizontal, 5.5)
@@ -1557,12 +1709,12 @@ public struct CardStreamView: View {
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
-                .help("已按需内存索引 \(String(coordinator.knowledgeIndexedFileCount)) 份绑定文档，提问时自动 BM25 召回引用")
+                .help("已按需内存索引 \(String(coordinator.knowledgeIndexedFileCount)) 份绑定文档，提问时自动召回引用")
             }
 
             let usage = coordinator.sessionUsageSummary
             if usage.callCount > 0 {
-                Text("Tokens: \(usage.totalTokens) (\(usage.callCount)次)")
+                Text("已用 \(usage.totalTokens) Tokens · \(usage.callCount) 次")
                     .font(.system(size: 9.5, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.55))
                     .lineLimit(1)

@@ -1,19 +1,29 @@
 import AppKit
+import Observation
 import SwiftUI
 import MeetingCopilotCore
+
+/// Coordinates exclusive `WorkbenchView` ownership so `FloatingHUDRootView` never mounts
+/// a second heavy `WorkbenchView` while `StandardWorkbenchWindow` is active or exiting full-screen.
+@Observable
+@MainActor
+private final class FloatingHUDHostGate {
+    var allowWorkbenchMount: Bool = false
+}
 
 /// Hosts only Collapsed Pill or Expanded Floating HUD inside `FloatingHUDPanel`.
 /// Collapses to `Color.clear` whenever `StandardWorkbenchWindow` is the active surface,
 /// preventing duplicate heavy `WorkbenchView` trees from ever mounting simultaneously.
 private struct FloatingHUDRootView: View {
     @Bindable var coordinator: MeetingCoordinator
+    let hostGate: FloatingHUDHostGate
     let onOpenSettings: () -> Void
 
     var body: some View {
         Group {
             if !coordinator.isExpanded {
                 CollapsedPillView(coordinator: coordinator, onOpenSettings: onOpenSettings)
-            } else if coordinator.isWindowPinnedOnTop {
+            } else if coordinator.isWindowPinnedOnTop && hostGate.allowWorkbenchMount {
                 WorkbenchView(coordinator: coordinator, onOpenSettings: onOpenSettings)
             } else {
                 Color.clear
@@ -26,6 +36,7 @@ private struct FloatingHUDRootView: View {
 @MainActor
 public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let coordinator = MeetingCoordinator()
+    private let floatingHUDHostGate = FloatingHUDHostGate()
     private var hudPanel: FloatingHUDPanel?
     private var standardWindow: StandardWorkbenchWindow?
     private var lastPresentedStandardMode: Bool = false
@@ -43,6 +54,7 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
 
         let rootView = FloatingHUDRootView(
             coordinator: coordinator,
+            hostGate: floatingHUDHostGate,
             onOpenSettings: { [weak self] in self?.openSettingsWindow() }
         )
         let panel = FloatingHUDPanel(rootView: rootView)
@@ -50,12 +62,17 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         panel.onNotchGeometryChanged = { [weak self] geometry in
             self?.coordinator.activeNotchGeometry = geometry
         }
-        panel.snapToNotchTopCenter(
-            expanded: false,
-            activeNotchEars: coordinator.shouldShowActiveNotchEars,
-            stealthIdle: coordinator.config.stealthNotchWhenIdle
-        )
-        panel.orderFrontRegardless()
+        panel.onRequestCollapseFromKeyEquivalent = { [weak self] in
+            self?.coordinator.collapseToPill()
+        }
+        panel.onTogglePinnedOnTopKeyEquivalent = { [weak self] in
+            self?.coordinator.toggleWindowPinnedOnTop()
+        }
+        panel.onToggleMaximizeKeyEquivalent = { [weak self] in
+            self?.coordinator.toggleMaximized()
+        }
+        // Keep the fail-closed HUD panel hidden until bootstrap() loads config.json so
+        // screen-share stealth and stealthNotchWhenIdle are respected with zero startup flash.
         self.hudPanel = panel
 
         coordinator.onLayoutStateChanged = { [weak self] in
@@ -108,6 +125,8 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
             onTogglePinnedOnTop: { [weak self] in self?.coordinator.toggleWindowPinnedOnTop() },
             onToggleMaximize: { [weak self] in self?.coordinator.toggleMaximized() },
             onBringToFront: { [weak self] in self?.bringWorkbenchToFront() },
+            isStandardWindowMiniaturized: { [weak self] in self?.standardWindow?.isMiniaturized == true },
+            onTacticalWhatToSay: { [weak self] in self?.triggerTacticalWhatToSayFromUser() },
             onQuit: { NSApp.terminate(nil) }
         )
 
@@ -124,14 +143,18 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
             case .toggleHUD:
                 self.toggleHUDFromUser()
             case .microBookmark:
+                guard self.coordinator.workbenchSessionMode != .newDraft,
+                      self.coordinator.currentSession != nil else {
+                    self.coordinator.openBookmarkBar()
+                    return
+                }
                 if !self.coordinator.isWindowPinnedOnTop && self.standardWindow?.isMiniaturized == true {
                     self.coordinator.openBookmarkBar()
                 } else {
                     self.coordinator.toggleBookmarkBar()
                 }
             case .tacticalWhatToSay:
-                self.ensureWorkbenchVisibleForTacticalAction()
-                self.coordinator.triggerTacticalChip(.whatToSay)
+                self.triggerTacticalWhatToSayFromUser()
             case .focusTacticalDock:
                 self.coordinator.focusTacticalInputBar()
             case .captureScreenOCR:
@@ -145,17 +168,27 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         }
         let failedHotKeys = hk.registerDefaultHotKeys()
         self.hotKeyManager = hk
-        if !failedHotKeys.isEmpty {
-            coordinator.showToast("全局热键冲突（\(failedHotKeys.joined(separator: "、"))），可通过菜单栏或界面按钮操作")
-        }
+        coordinator.failedHotKeys = failedHotKeys
 
         Task { @MainActor in
             await coordinator.bootstrap()
             hasBootstrapped = true
+            hudPanel?.applyHideFromScreenSharing(coordinator.config.hideFromScreenSharing)
+            standardWindow?.applyHideFromScreenSharing(coordinator.config.hideFromScreenSharing)
+            settingsWindow?.sharingType = coordinator.config.hideFromScreenSharing ? .none : .readOnly
+            if hudPanel?.isVisible != true && standardWindow?.isVisible != true {
+                syncWindowPresentation()
+            }
+            if !failedHotKeys.isEmpty {
+                coordinator.showToast(
+                    "全局热键冲突（\(failedHotKeys.joined(separator: "、"))），可通过菜单栏或界面按钮操作",
+                    severity: .warning
+                )
+            }
             let urls = pendingLaunchURLs
             pendingLaunchURLs.removeAll()
             for url in urls {
-                await coordinator.handleURLScheme(url)
+                await handleIncomingURL(url)
             }
         }
     }
@@ -170,12 +203,14 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        coordinator.disableClickThroughMode()
         if !coordinator.isWindowPinnedOnTop {
             bringWorkbenchToFront()
             return true
         }
         NSApp.activate(ignoringOtherApps: true)
         if coordinator.isExpanded {
+            floatingHUDHostGate.allowWorkbenchMount = true
             hudPanel?.makeKeyAndOrderFront(nil)
         } else {
             coordinator.toggleExpanded()
@@ -193,11 +228,20 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
     private func dispatchIncomingURL(_ url: URL) {
         if hasBootstrapped {
             Task { @MainActor in
-                await coordinator.handleURLScheme(url)
+                await handleIncomingURL(url)
             }
         } else {
             pendingLaunchURLs.append(url)
         }
+    }
+
+    private func handleIncomingURL(_ url: URL) async {
+        if coordinator.config.launchToRecordURLSchemeEnabled,
+           URLSchemeRouter.parse(url) == .toggle {
+            toggleHUDFromUser()
+            return
+        }
+        await coordinator.handleURLScheme(url)
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -283,6 +327,7 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         let useStandardWindow = isExpanded && !coordinator.isWindowPinnedOnTop
 
         if useStandardWindow {
+            floatingHUDHostGate.allowWorkbenchMount = false
             if !coordinator.isStandardWindowHidden {
                 let settingsWasKey = (settingsWindow?.isVisible == true && settingsWindow?.isKeyWindow == true)
                 let preferredScreen = (hudPanel?.isVisible == true ? hudPanel?.screen : nil)
@@ -344,7 +389,8 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         }
 
         // Target is Collapsed Notch Pill OR Expanded Floating HUD.
-        if let window = standardWindow, window.isInFullScreen {
+        if let window = standardWindow, window.isExitingOrInFullScreen {
+            floatingHUDHostGate.allowWorkbenchMount = false
             window.exitFullScreenIfNeeded { [weak self] in
                 self?.syncWindowPresentation()
             }
@@ -362,7 +408,11 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
             window.hideAndDetach()
         }
         lastPresentedStandardMode = false
+        floatingHUDHostGate.allowWorkbenchMount = isExpanded
 
+        let hasActiveTicker = !(coordinator.notchTacticalTickerText?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty ?? true)
         let shouldAnimate = !(cameFromStandardWindow && isExpanded)
         hudPanel?.updateLayout(
             expanded: isExpanded,
@@ -371,6 +421,7 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
             allowsKeyInput: coordinator.showBookmarkBar,
             activeNotchEars: coordinator.shouldShowActiveNotchEars,
             stealthIdle: coordinator.config.stealthNotchWhenIdle,
+            tickerExpanded: hasActiveTicker,
             animated: shouldAnimate,
             preferredScreen: preferredScreen
         )
@@ -387,8 +438,21 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         coordinator.toggleExpanded()
     }
 
+    private func triggerTacticalWhatToSayFromUser() {
+        guard coordinator.workbenchSessionMode != .newDraft,
+              coordinator.currentSession != nil else {
+            // Do not expand or steal focus in .newDraft; let Coordinator emit the warning toast / collapsed ticker.
+            coordinator.triggerTacticalChip(.whatToSay)
+            return
+        }
+        ensureWorkbenchVisibleForTacticalAction(requiresKeyFocus: false)
+        coordinator.triggerTacticalChip(.whatToSay)
+    }
+
     private func bringWorkbenchToFront() {
+        coordinator.disableClickThroughMode()
         if !coordinator.isWindowPinnedOnTop {
+            floatingHUDHostGate.allowWorkbenchMount = false
             coordinator.isExpanded = true
             coordinator.isStandardWindowHidden = false
             let window = ensureStandardWindow()
@@ -408,19 +472,16 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         }
 
         if coordinator.isExpanded {
-            if coordinator.isMaximized {
-                hudPanel?.bringNormalWindowToFront()
-            } else {
-                NSApp.activate(ignoringOtherApps: true)
-                hudPanel?.makeKeyAndOrderFront(nil)
-            }
+            floatingHUDHostGate.allowWorkbenchMount = true
+            NSApp.activate(ignoringOtherApps: true)
+            hudPanel?.makeKeyAndOrderFront(nil)
             syncSettingsWindowLevel(appIsActive: true)
         } else {
             coordinator.toggleExpanded()
         }
     }
 
-    private func ensureWorkbenchVisibleForTacticalAction() {
+    private func ensureWorkbenchVisibleForTacticalAction(requiresKeyFocus: Bool = false) {
         let needsLayout = !coordinator.isExpanded
             || coordinator.isStandardWindowHidden
             || (!coordinator.isWindowPinnedOnTop && standardWindow?.isMiniaturized == true)
@@ -430,12 +491,45 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
             coordinator.unreadCautionCardsCount = 0
         }
         if !coordinator.isWindowPinnedOnTop {
-            if needsLayout || standardWindow?.isVisible != true {
-                bringWorkbenchToFront()
+            if requiresKeyFocus {
+                if needsLayout || standardWindow?.isVisible != true {
+                    bringWorkbenchToFront()
+                } else {
+                    NSApp.activate(ignoringOtherApps: true)
+                    standardWindow?.makeKeyAndOrderFront(nil)
+                    syncSettingsWindowLevel(appIsActive: true)
+                }
             } else {
-                NSApp.activate(ignoringOtherApps: true)
-                standardWindow?.makeKeyAndOrderFront(nil)
-                syncSettingsWindowLevel(appIsActive: true)
+                // Read-only teleprompter reveal (e.g. ⌥↩): surface the Standard Window without
+                // activating NSApp or stealing keyboard focus from Zoom/Meet.
+                if needsLayout || standardWindow?.isVisible != true {
+                    floatingHUDHostGate.allowWorkbenchMount = false
+                    coordinator.isExpanded = true
+                    coordinator.isStandardWindowHidden = false
+                    let window = ensureStandardWindow()
+                    let preferredScreen = (hudPanel?.isVisible == true ? hudPanel?.screen : nil)
+                        ?? window.screen
+                        ?? NSScreen.main
+                        ?? NSScreen.screens.first
+                    if hudPanel?.isVisible == true {
+                        hudPanel?.saveWorkbenchFrameIfExpanded()
+                        hudPanel?.hideForStandardWindow()
+                    }
+                    if NSApp.activationPolicy() != .regular {
+                        NSApp.setActivationPolicy(.regular)
+                    }
+                    lastPresentedStandardMode = true
+                    window.present(
+                        on: preferredScreen,
+                        restoreSharedFrame: !window.isVisible && !window.isMiniaturized,
+                        activateAndFocus: false
+                    ) {
+                        self.makeStandardWorkbenchView()
+                    }
+                    syncSettingsWindowLevel(appIsActive: NSApp.isActive)
+                } else {
+                    standardWindow?.orderFrontRegardless()
+                }
             }
             return
         }
@@ -472,8 +566,10 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         if appIsActive,
            let panel = hudPanel,
            panel.isVisible,
+           panel.isExpandedMode,
            panel.level.rawValue >= NSWindow.Level.floating.rawValue {
-            return NSWindow.Level(rawValue: max(panel.level.rawValue, NSWindow.Level.floating.rawValue) + 1)
+            let elevated = min(panel.level.rawValue + 1, NSWindow.Level.floating.rawValue + 1)
+            return NSWindow.Level(rawValue: min(elevated, NSWindow.Level.statusBar.rawValue - 1))
         }
         return .normal
     }
@@ -567,7 +663,7 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         let windowMenuItem = NSMenuItem()
         let windowMenu = NSMenu(title: "窗口")
         let togglePinnedItem = NSMenuItem(
-            title: "置顶浮窗 / 普通窗口",
+            title: "置顶浮窗 / 标准窗口",
             action: #selector(togglePinnedOnTopFromMenu),
             keyEquivalent: "p"
         )
@@ -688,6 +784,40 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         syncSettingsWindowLevel(appIsActive: true)
+    }
+
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard !isTerminating,
+              sender === settingsWindow,
+              coordinator.settingsDraft.hasUnsavedChanges(comparedTo: coordinator.config) else {
+            return true
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "有未保存的设置更改"
+        alert.informativeText = "直接关闭将丢弃当前未保存的修改。"
+        alert.addButton(withTitle: "保存并关闭")
+        alert.addButton(withTitle: "放弃更改并关闭")
+        alert.addButton(withTitle: "取消")
+        alert.window.sharingType = coordinator.isHiddenFromScreenSharing ? .none : .readOnly
+
+        let response = alert.runModal()
+        switch response {
+        case .alertFirstButtonReturn:
+            Task { @MainActor [weak self, weak sender] in
+                guard let self, let sender else { return }
+                await self.coordinator.saveSettings()
+                if !self.coordinator.settingsDraft.hasUnsavedChanges(comparedTo: self.coordinator.config) {
+                    sender.close()
+                }
+            }
+            return false
+        case .alertSecondButtonReturn:
+            return true
+        default:
+            return false
+        }
     }
 
     public func windowWillClose(_ notification: Notification) {

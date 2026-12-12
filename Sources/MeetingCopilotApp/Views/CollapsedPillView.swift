@@ -89,6 +89,10 @@ public struct CollapsedPillView: View {
                 stealthRetractedNotchView(geometry: geometry)
             }
         }
+        .onHover { hovering in
+            coordinator.isHoveringNotch = hovering
+        }
+        .animation(.easeOut(duration: 0.14), value: coordinator.isHoveringNotch)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .ignoresSafeArea()
         .contextMenu {
@@ -117,6 +121,11 @@ public struct CollapsedPillView: View {
                             .fill(Color.black)
                             .padding(.horizontal, 10)
                             .padding(.bottom, 6)
+
+                        if coordinator.isHoveringNotch {
+                            NotchShape(topCornerRadius: 0, bottomCornerRadius: 10)
+                                .stroke(Color.white.opacity(0.22), lineWidth: 1)
+                        }
                     }
                     .frame(width: geometry.notchWidth, height: geometry.notchHeight)
                     .contentShape(Rectangle())
@@ -127,21 +136,24 @@ public struct CollapsedPillView: View {
                 .accessibilityHint("点击展开 Meeting Copilot 工作台")
                 .accessibilityIdentifier("notch.expand")
             } else {
-                // Non-notched display: whisper-thin flush top-bezel stealth hit strip with subtle grab capsule.
+                // Non-notched display: flush top-bezel stealth hit strip (14pt tall) with sleek grab capsule.
                 Button {
                     coordinator.toggleExpanded()
                 } label: {
-                    ZStack(alignment: .top) {
-                        Color.black.opacity(0.05)
+                    ZStack(alignment: .center) {
+                        Color.black.opacity(coordinator.isHoveringNotch ? 0.24 : 0.03)
 
                         Capsule()
-                            .fill(Color.white.opacity(0.28))
+                            .fill(Color.white.opacity(coordinator.isHoveringNotch ? 0.68 : 0.30))
                             .overlay(
                                 Capsule()
-                                    .strokeBorder(Color.black.opacity(0.22), lineWidth: 0.5)
+                                    .strokeBorder(Color.black.opacity(0.28), lineWidth: 0.5)
                             )
-                            .frame(width: 36, height: 3)
-                            .padding(.top, 2.5)
+                            .frame(width: coordinator.isHoveringNotch ? 44 : 36, height: 3.5)
+                            .shadow(
+                                color: Color.white.opacity(coordinator.isHoveringNotch ? 0.28 : 0.0),
+                                radius: coordinator.isHoveringNotch ? 3 : 0
+                            )
                     }
                     .frame(
                         width: NotchGeometry.nonNotchedHiddenWidth,
@@ -170,6 +182,12 @@ public struct CollapsedPillView: View {
                 } label: {
                     shape
                         .fill(Color.black)
+                        .overlay(
+                            shape.stroke(
+                                Color.white.opacity(coordinator.isHoveringNotch ? 0.22 : 0.0),
+                                lineWidth: 0.8
+                            )
+                        )
                         .contentShape(shape)
                 }
                 .buttonStyle(.plain)
@@ -204,7 +222,7 @@ public struct CollapsedPillView: View {
                 .frame(width: targetSize.width, height: targetSize.height)
                 .allowsHitTesting(false)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: targetSize.width, height: targetSize.height)
             .clipShape(shape)
         } else {
             // Non-notched display: compact flush top-bezel pill with online dot + mini monochrome waveform.
@@ -217,6 +235,12 @@ public struct CollapsedPillView: View {
                 } label: {
                     shape
                         .fill(Color.black)
+                        .overlay(
+                            shape.stroke(
+                                Color.white.opacity(coordinator.isHoveringNotch ? 0.22 : 0.0),
+                                lineWidth: 0.8
+                            )
+                        )
                         .contentShape(shape)
                 }
                 .buttonStyle(.plain)
@@ -237,9 +261,6 @@ public struct CollapsedPillView: View {
     }
 
     private var standbyTooltip: String {
-        if coordinator.isClickThroughMode {
-            return "Meeting Copilot 在线待命（鼠标穿透 ⌥M）· 点击展开 (⌥Space)"
-        }
         if coordinator.aiEgressDisabled {
             return "Meeting Copilot 在线待命（离线隐私模式）· 点击展开 (⌥Space)"
         }
@@ -247,13 +268,14 @@ public struct CollapsedPillView: View {
     }
 
     private var standbyOnlineDot: some View {
-        let dotColor: Color = coordinator.isClickThroughMode
-            ? Color(red: 0.22, green: 0.74, blue: 0.97)
-            : Color(red: 0.22, green: 0.85, blue: 0.62)
+        let dotColor = Color(red: 0.22, green: 0.85, blue: 0.62)
         return Circle()
             .fill(dotColor)
             .frame(width: 5.5, height: 5.5)
-            .shadow(color: dotColor.opacity(0.45), radius: 2.5)
+            .shadow(
+                color: dotColor.opacity(coordinator.isHoveringNotch ? 0.72 : 0.45),
+                radius: coordinator.isHoveringNotch ? 3.5 : 2.5
+            )
     }
 
     private var standbyWaveformEmblem: some View {
@@ -261,7 +283,7 @@ public struct CollapsedPillView: View {
         return HStack(spacing: 1.5) {
             ForEach(Array(barHeights.enumerated()), id: \.offset) { _, height in
                 Capsule(style: .continuous)
-                    .fill(Color.white.opacity(0.86))
+                    .fill(Color.white.opacity(coordinator.isHoveringNotch ? 1.0 : 0.86))
                     .frame(width: 1.3, height: height)
             }
         }
@@ -275,11 +297,18 @@ public struct CollapsedPillView: View {
             topCornerRadius: NotchGeometry.topConcaveCornerRadius,
             bottomCornerRadius: NotchGeometry.bottomCornerRadius
         )
-        let targetSize = geometry.collapsedSize(activeEars: true)
-        let earWidth = NotchGeometry.activeEarWidth
+        let isTickerExpanded = activeTickerText != nil
+        let targetSize = geometry.collapsedSize(activeEars: true, tickerExpanded: isTickerExpanded)
+        let leftEarWidth = NotchGeometry.activeEarWidth
+        let rightEarWidth = isTickerExpanded
+            ? NotchGeometry.activeTickerRightEarWidth
+            : NotchGeometry.activeEarWidth
         let centerGap = geometry.hasHardwareNotch
             ? geometry.notchWidth
             : NotchGeometry.nonNotchedActiveCenterGap
+        let expandHelp = geometry.hasHardwareNotch
+            ? "点击展开 Meeting Copilot 工作台 (⌥Space)"
+            : "点击展开 Meeting Copilot 工作台 (⌥Space) · 可左右拖动调整位置"
 
         return ZStack(alignment: .top) {
             // Full-island pure #000000 bezel-fused expand target
@@ -288,20 +317,25 @@ public struct CollapsedPillView: View {
             } label: {
                 shape
                     .fill(Color.black)
+                    .overlay(
+                        shape.stroke(
+                            Color.white.opacity(coordinator.isHoveringNotch ? 0.20 : 0.0),
+                            lineWidth: 0.8
+                        )
+                    )
                     .contentShape(shape)
             }
             .buttonStyle(.plain)
-            .help("点击展开 Meeting Copilot 工作台 (⌥Space)")
+            .help(expandHelp)
             .accessibilityLabel("展开 Meeting Copilot")
             .accessibilityHint("点击展开 Meeting Copilot 工作台")
             .accessibilityIdentifier("notch.expand")
 
-            // Symmetrical Left Ear + Hardware Camera Safe Spacer + Right Ear.
-            // Centered at the target active width inside the clipped NotchShape so the camera spacer
-            // never drifts behind the physical camera while the ears animate outward/inward.
+            // Left Ear + Hardware Camera Safe Spacer + Right Ear (right ear temporarily widens for tickers).
+            // Strictly bounded to `targetSize` so collapse transitions never stretch a black blob across the HUD frame.
             HStack(spacing: 0) {
                 leftEarContent
-                    .frame(width: earWidth, height: geometry.notchHeight)
+                    .frame(width: leftEarWidth, height: geometry.notchHeight)
                     .allowsHitTesting(false)
 
                 Color.clear
@@ -309,11 +343,11 @@ public struct CollapsedPillView: View {
                     .allowsHitTesting(false)
 
                 rightEarContent(geometry: geometry)
-                    .frame(width: earWidth, height: geometry.notchHeight)
+                    .frame(width: rightEarWidth, height: geometry.notchHeight)
             }
             .frame(width: targetSize.width, height: targetSize.height)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(width: targetSize.width, height: targetSize.height)
         .clipShape(shape)
     }
 
@@ -353,11 +387,23 @@ public struct CollapsedPillView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.yellow.opacity(0.95))
                     .lineLimit(1)
-            } else if activeTickerText != nil {
-                Text("参谋快讯")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.orange.opacity(0.95))
-                    .lineLimit(1)
+            } else if let ticker = activeTickerText {
+                if ticker.hasPrefix("❌") {
+                    Text("异常提示")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.red.opacity(0.95))
+                        .lineLimit(1)
+                } else if ticker.hasPrefix("⚠️") {
+                    Text("提示")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.yellow.opacity(0.95))
+                        .lineLimit(1)
+                } else {
+                    Text("参谋快讯")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.orange.opacity(0.95))
+                        .lineLimit(1)
+                }
             }
 
             Spacer(minLength: 0)
@@ -371,6 +417,15 @@ public struct CollapsedPillView: View {
         return Group {
             if let ticker = activeTickerText {
                 let isQuestionTicker = coordinator.pendingIncomingQuestion != nil || ticker.hasPrefix("⚡")
+                let isErrorTicker = ticker.hasPrefix("❌")
+                let isSuccessTicker = ticker.hasPrefix("✅")
+                let pillColors: [Color] = isErrorTicker
+                    ? [Color.red.opacity(0.92), Color.orange.opacity(0.88)]
+                    : (isQuestionTicker
+                        ? [Color.cyan, Color.mint.opacity(0.95)]
+                        : (isSuccessTicker
+                            ? [Color.mint, Color.green.opacity(0.9)]
+                            : [Color.orange, Color.yellow]))
                 HStack(spacing: 0) {
                     Spacer(minLength: 0)
                         .allowsHitTesting(false)
@@ -379,17 +434,15 @@ public struct CollapsedPillView: View {
                         handleNotchTickerTap()
                     } label: {
                         Text(ticker)
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.black)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(isErrorTicker ? .white : .black)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                            .padding(.horizontal, 6.5)
+                            .padding(.horizontal, 7.5)
                             .padding(.vertical, 2.5)
                             .background(
                                 LinearGradient(
-                                    colors: isQuestionTicker
-                                        ? [Color.cyan, Color.mint.opacity(0.95)]
-                                        : [Color.orange, Color.yellow],
+                                    colors: pillColors,
                                     startPoint: .leading,
                                     endPoint: .trailing
                                 ),
@@ -397,7 +450,7 @@ public struct CollapsedPillView: View {
                             )
                             .overlay(
                                 Capsule()
-                                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.5)
+                                    .strokeBorder(Color.white.opacity(coordinator.isHoveringNotch ? 0.45 : 0.28), lineWidth: 0.5)
                             )
                     }
                     .buttonStyle(.plain)
@@ -406,7 +459,7 @@ public struct CollapsedPillView: View {
                     .accessibilityIdentifier("notch.ticker")
                 }
                 .padding(.leading, 4)
-                .padding(.trailing, NotchGeometry.topConcaveCornerRadius + 4)
+                .padding(.trailing, NotchGeometry.topConcaveCornerRadius + 5)
             } else {
                 HStack(spacing: 6) {
                     Spacer(minLength: 0)
@@ -463,9 +516,12 @@ public struct CollapsedPillView: View {
 
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.76))
+                        .foregroundStyle(.white.opacity(coordinator.isHoveringNotch ? 1.0 : 0.76))
                         .frame(width: 18, height: 18)
-                        .background(Color.white.opacity(0.10), in: Circle())
+                        .background(
+                            Color.white.opacity(coordinator.isHoveringNotch ? 0.22 : 0.10),
+                            in: Circle()
+                        )
                         .allowsHitTesting(false)
                 }
                 .padding(.leading, 8)
@@ -523,18 +579,34 @@ public struct CollapsedPillView: View {
 
     @ViewBuilder
     private var notchContextMenu: some View {
+        let hasSession = coordinator.currentSession != nil && coordinator.workbenchSessionMode != .newDraft
+
         Button("展开工作台 (⌥Space)") {
             coordinator.toggleExpanded()
         }
         Button("一键怎么回 (⌥↩)") {
+            guard hasSession else {
+                coordinator.triggerTacticalChip(.whatToSay)
+                return
+            }
+            coordinator.isRightSidebarVisible = true
             if !coordinator.isExpanded {
                 coordinator.toggleExpanded()
             }
             coordinator.triggerTacticalChip(.whatToSay)
         }
+        .disabled(!hasSession)
         Button("聚焦参谋栏 (⌥/)") {
             coordinator.focusTacticalInputBar()
         }
+        .disabled(!hasSession)
+        Button("读取当前屏幕 (⌥⇧S)") {
+            coordinator.captureScreenContextOnDemandInternal(
+                includeImage: coordinator.includeScreenImageOnNextAsk,
+                focusTacticalDockOnSuccess: true
+            )
+        }
+        .disabled(!hasSession)
         Divider()
         if coordinator.isRecording {
             Button("暂停录制") {
@@ -558,10 +630,24 @@ public struct CollapsedPillView: View {
         Button("添加微书签 (⌥B)") {
             coordinator.openBookmarkBar()
         }
+        .disabled(!hasSession)
         Divider()
-        Button(coordinator.config.stealthNotchWhenIdle ? "✓ 待命完全隐匿刘海" : "待命完全隐匿刘海") {
-            coordinator.toggleStealthNotchWhenIdle()
-        }
+        Toggle("屏幕共享隐身", isOn: Binding(
+            get: { coordinator.isHiddenFromScreenSharing },
+            set: { newValue in
+                if newValue != coordinator.isHiddenFromScreenSharing {
+                    coordinator.toggleHideFromScreenSharing()
+                }
+            }
+        ))
+        Toggle("待命完全隐匿刘海", isOn: Binding(
+            get: { coordinator.config.stealthNotchWhenIdle },
+            set: { newValue in
+                if newValue != coordinator.config.stealthNotchWhenIdle {
+                    coordinator.toggleStealthNotchWhenIdle()
+                }
+            }
+        ))
         Button("偏好设置…") {
             onOpenSettings()
         }
@@ -583,7 +669,12 @@ public struct CollapsedPillView: View {
         if coordinator.isReplaySimulating { return .purple }
         if coordinator.pendingIncomingQuestion != nil { return .cyan }
         if coordinator.unreadCautionCardsCount > 0 { return .yellow }
-        if activeTickerText != nil { return .orange }
+        if let ticker = activeTickerText {
+            if ticker.hasPrefix("❌") { return .red }
+            if ticker.hasPrefix("⚠️") { return .yellow }
+            if ticker.hasPrefix("✅") { return .mint }
+            return .orange
+        }
         return .gray
     }
 }

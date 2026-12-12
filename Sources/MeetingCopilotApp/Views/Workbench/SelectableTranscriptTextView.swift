@@ -123,6 +123,9 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
 
         let canSkipViaRevision = (transcriptRevision != nil) && (fastKey == context.coordinator.lastRenderKey)
 
+        let hasActiveSelection = !shouldClearSelection
+            && (textView.selectedRange().length > 0 || context.coordinator.selectedAnchor != nil)
+
         if !canSkipViaRevision {
             let visible = preFilteredVisibleSegments ? segments : segments.filter(\.isVisibleInTranscript)
             let structureMetadata = Self.makeStructureMetadata(
@@ -141,18 +144,19 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
                 scrollView: scrollView,
                 coordinator: context.coordinator,
                 shouldClearSelection: shouldClearSelection,
-                hasUnhandledJump: hasUnhandledJump
+                hasUnhandledJump: hasUnhandledJump,
+                hasActiveSelection: hasActiveSelection
             )
             context.coordinator.lastRenderKey = fastKey
             context.coordinator.lastStructureMetadata = structureMetadata
 
-            if updateKind != .noChange && isAutoScrollEnabled && !hasUnhandledJump {
-                textView.scrollToEndOfDocument(nil)
+            if updateKind != .noChange && isAutoScrollEnabled && !hasUnhandledJump && !hasActiveSelection {
+                Self.scrollToBottomProgrammatically(textView: textView, coordinator: context.coordinator)
             } else if updateKind == .noChange && autoScrollReenabled && !hasUnhandledJump {
-                textView.scrollToEndOfDocument(nil)
+                Self.scrollToBottomProgrammatically(textView: textView, coordinator: context.coordinator)
             }
         } else if autoScrollReenabled && !hasUnhandledJump {
-            textView.scrollToEndOfDocument(nil)
+            Self.scrollToBottomProgrammatically(textView: textView, coordinator: context.coordinator)
         }
 
         if shouldClearSelection {
@@ -168,7 +172,9 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
             if let span = context.coordinator.spans.first(where: {
                 $0.segment.sequence >= jump.sequenceStart && $0.segment.sequence <= jump.sequenceEnd
             }) ?? context.coordinator.spans.first(where: { $0.segment.chunkId == jump.chunkId }) {
+                context.coordinator.isProgrammaticUpdate = true
                 textView.scrollRangeToVisible(span.range)
+                context.coordinator.isProgrammaticUpdate = false
             }
         }
     }
@@ -188,7 +194,8 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         scrollView: NSScrollView,
         coordinator: Coordinator,
         shouldClearSelection: Bool,
-        hasUnhandledJump: Bool
+        hasUnhandledJump: Bool,
+        hasActiveSelection: Bool
     ) -> StorageUpdateKind {
         let sameStructure = (structureMetadata == coordinator.lastStructureMetadata)
         let rendered = coordinator.renderedSegmentRanges
@@ -264,8 +271,8 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
                 }
                 coordinator.isProgrammaticUpdate = false
 
-                if !isAutoScrollEnabled && !hasUnhandledJump {
-                    Self.restoreScrollOriginIfMoved(savedOrigin, in: scrollView, textView: textView)
+                if (!isAutoScrollEnabled || hasActiveSelection) && !hasUnhandledJump {
+                    Self.restoreScrollOriginIfMoved(savedOrigin, in: scrollView, textView: textView, coordinator: coordinator)
                 }
                 return .incrementalAppend
             }
@@ -334,8 +341,8 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
                         }
                         coordinator.isProgrammaticUpdate = false
 
-                        if !isAutoScrollEnabled && !hasUnhandledJump {
-                            Self.restoreScrollOriginIfMoved(savedOrigin, in: scrollView, textView: textView)
+                        if (!isAutoScrollEnabled || hasActiveSelection) && !hasUnhandledJump {
+                            Self.restoreScrollOriginIfMoved(savedOrigin, in: scrollView, textView: textView, coordinator: coordinator)
                         }
                         return .incrementalReplace
                     }
@@ -377,16 +384,23 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         }
         coordinator.isProgrammaticUpdate = false
 
-        if !isAutoScrollEnabled && !hasUnhandledJump && previousStartedAt == structureMetadata.startedAtEpochSec {
-            Self.restoreScrollOriginIfMoved(savedOrigin, in: scrollView, textView: textView)
+        if (!isAutoScrollEnabled || hasActiveSelection) && !hasUnhandledJump && previousStartedAt == structureMetadata.startedAtEpochSec {
+            Self.restoreScrollOriginIfMoved(savedOrigin, in: scrollView, textView: textView, coordinator: coordinator)
         }
         return .fullRebuild
+    }
+
+    private static func scrollToBottomProgrammatically(textView: NSTextView, coordinator: Coordinator) {
+        coordinator.isProgrammaticUpdate = true
+        textView.scrollToEndOfDocument(nil)
+        coordinator.isProgrammaticUpdate = false
     }
 
     private static func restoreScrollOriginIfMoved(
         _ origin: NSPoint,
         in scrollView: NSScrollView,
-        textView: NSTextView
+        textView: NSTextView,
+        coordinator: Coordinator
     ) {
         let currentOrigin = scrollView.contentView.bounds.origin
         guard abs(currentOrigin.y - origin.y) > 0.5 || abs(currentOrigin.x - origin.x) > 0.5 else {
@@ -398,8 +412,10 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         let docHeight = scrollView.documentView?.frame.height ?? textView.frame.height
         let maxY = max(0, docHeight - scrollView.contentView.bounds.height)
         let clampedOrigin = NSPoint(x: origin.x, y: max(0, min(origin.y, maxY)))
+        coordinator.isProgrammaticUpdate = true
         scrollView.contentView.scroll(to: clampedOrigin)
         scrollView.reflectScrolledClipView(scrollView.contentView)
+        coordinator.isProgrammaticUpdate = false
     }
 
     fileprivate struct RenderStateKey: Equatable {
@@ -747,6 +763,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         var onSelectionChanged: @MainActor (TranscriptSelection?) -> Void
         var onUserScrolledManually: @MainActor () -> Void
         private var liveScrollObserver: NSObjectProtocol?
+        private var boundsDidChangeObserver: NSObjectProtocol?
 
         init(
             initialClearToken: Int,
@@ -796,18 +813,53 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
                 NotificationCenter.default.removeObserver(observer)
                 liveScrollObserver = nil
             }
+            if let observer = boundsDidChangeObserver {
+                NotificationCenter.default.removeObserver(observer)
+                boundsDidChangeObserver = nil
+            }
         }
 
         func observeScrollView(_ scrollView: NSScrollView) {
             stopObservingScrollView()
+            scrollView.contentView.postsBoundsChangedNotifications = true
             liveScrollObserver = NotificationCenter.default.addObserver(
                 forName: NSScrollView.willStartLiveScrollNotification,
                 object: scrollView,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor in
-                    self?.onUserScrolledManually()
+                MainActor.assumeIsolated {
+                    guard let self, !self.isProgrammaticUpdate else { return }
+                    if self.lastAutoScrollEnabled {
+                        self.lastAutoScrollEnabled = false
+                        self.onUserScrolledManually()
+                    }
                 }
+            }
+            boundsDidChangeObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleContentViewBoundsDidChange()
+                }
+            }
+        }
+
+        private func handleContentViewBoundsDidChange() {
+            guard !isProgrammaticUpdate,
+                  lastAutoScrollEnabled,
+                  let scrollView,
+                  let docView = scrollView.documentView else { return }
+            let visibleRect = scrollView.contentView.documentVisibleRect
+            let docHeight = docView.bounds.height
+            guard docHeight > visibleRect.height + 12 else { return }
+            let distanceFromBottom: CGFloat = docView.isFlipped
+                ? max(0, docHeight - visibleRect.maxY)
+                : max(0, visibleRect.minY)
+            if distanceFromBottom > 24 {
+                lastAutoScrollEnabled = false
+                onUserScrolledManually()
             }
         }
 

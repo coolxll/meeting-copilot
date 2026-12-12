@@ -3,11 +3,14 @@ import SwiftUI
 
 /// Centered "New Meeting Setup Card" rendered in `WorkbenchView` during `.newDraft` mode.
 /// Keeps all creation-time controls (title, dual vs. mic-only audio, microphone, scenario pills
-/// defaulting to Auto, optional pre-meeting context, and primary Start Recording CTA) front-and-center
-/// without cluttering the top bar. Zero view-local state macros: all mutable state lives on `coordinator`.
+/// defaulting to Auto, optional pre-meeting context, pre-recording privacy mode, and primary
+/// Start Recording CTA) front-and-center without cluttering the top bar.
 public struct NewMeetingSetupView: View {
     @Bindable var coordinator: MeetingCoordinator
     let onOpenSettings: () -> Void
+
+    @FocusState private var isTitleFocused: Bool
+    @FocusState private var isSetupAnchorFocused: Bool
 
     public init(coordinator: MeetingCoordinator, onOpenSettings: @escaping () -> Void) {
         self.coordinator = coordinator
@@ -31,6 +34,27 @@ public struct NewMeetingSetupView: View {
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: coordinator.showSetupAnchorComposer) { _, shown in
+            if shown {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    if coordinator.showSetupAnchorComposer {
+                        isSetupAnchorFocused = true
+                    }
+                }
+            } else {
+                isSetupAnchorFocused = false
+            }
+        }
+        .onChange(of: coordinator.showSetupBoundDirsPopover) { _, shown in
+            if !shown {
+                coordinator.confirmClearSetupBoundDirs = false
+            }
+        }
+        .onChange(of: coordinator.showSetupContextFilesPopover) { _, shown in
+            if !shown {
+                coordinator.confirmClearSetupContextFiles = false
+            }
+        }
     }
 
     // MARK: - Main Setup Card
@@ -104,8 +128,9 @@ public struct NewMeetingSetupView: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.55))
-                            .frame(width: 18, height: 18)
+                            .frame(minWidth: 18, minHeight: 18)
                             .background(Color.white.opacity(0.08), in: Circle())
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("忽略本次日程提示")
@@ -136,6 +161,7 @@ public struct NewMeetingSetupView: View {
             .textFieldStyle(.plain)
             .font(.system(size: 13, weight: .medium))
             .foregroundStyle(.white)
+            .focused($isTitleFocused)
             .padding(.horizontal, 11)
             .padding(.vertical, 8.5)
             .background(
@@ -144,10 +170,24 @@ public struct NewMeetingSetupView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.9)
+                    .strokeBorder(
+                        isTitleFocused ? Color.cyan.opacity(0.55) : Color.white.opacity(0.14),
+                        lineWidth: 0.9
+                    )
             )
             .onSubmit {
+                guard !isIMEComposing() else { return }
+                coordinator.sessionTitleDraft = coordinator.sessionTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                 Task { await coordinator.commitSessionTitle() }
+                isTitleFocused = false
+            }
+            .onExitCommand {
+                isTitleFocused = false
+            }
+            .onChange(of: isTitleFocused) { wasFocused, isFocused in
+                if wasFocused && !isFocused {
+                    Task { await coordinator.commitSessionTitle() }
+                }
             }
         }
     }
@@ -409,7 +449,7 @@ public struct NewMeetingSetupView: View {
         VStack(alignment: .leading, spacing: 7) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 7) {
-                    Text("会前资料")
+                    Text("会前准备")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.76))
                         .fixedSize()
@@ -422,7 +462,7 @@ public struct NewMeetingSetupView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("会前资料")
+                    Text("会前准备")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.76))
 
@@ -437,12 +477,13 @@ public struct NewMeetingSetupView: View {
             if coordinator.showSetupAnchorComposer {
                 HStack(spacing: 6) {
                     TextField(
-                        "输入希望 AI 重点盯防的讨论要点，回车添加…",
+                        "输入希望 AI 重点盯防的讨论要点，回车添加，Esc 取消…",
                         text: $coordinator.setupAnchorDraft
                     )
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
                     .foregroundStyle(.white)
+                    .focused($isSetupAnchorFocused)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5.5)
                     .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -451,7 +492,13 @@ public struct NewMeetingSetupView: View {
                             .strokeBorder(Color.yellow.opacity(0.35), lineWidth: 0.7)
                     )
                     .onSubmit {
+                        guard !isIMEComposing() else { return }
                         coordinator.submitSetupAnchorDraft()
+                    }
+                    .onExitCommand {
+                        coordinator.setupAnchorDraft = ""
+                        coordinator.showSetupAnchorComposer = false
+                        isSetupAnchorFocused = false
                     }
 
                     Button("添加") {
@@ -470,13 +517,25 @@ public struct NewMeetingSetupView: View {
                     .fixedSize()
                     .disabled(coordinator.setupAnchorDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                .onAppear {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        if coordinator.showSetupAnchorComposer {
+                            isSetupAnchorFocused = true
+                        }
+                    }
+                }
+                .onExitCommand {
+                    coordinator.setupAnchorDraft = ""
+                    coordinator.showSetupAnchorComposer = false
+                    isSetupAnchorFocused = false
+                }
             }
 
             if !coordinator.steeringAnchors.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         ForEach(coordinator.steeringAnchors) { anchor in
-                            HStack(spacing: 4) {
+                            HStack(spacing: 3) {
                                 Text("📌 \(anchor.text)")
                                     .font(.system(size: 10, weight: .medium))
                                     .foregroundStyle(.yellow.opacity(0.95))
@@ -486,13 +545,16 @@ public struct NewMeetingSetupView: View {
                                 } label: {
                                     Image(systemName: "xmark")
                                         .font(.system(size: 8, weight: .bold))
-                                        .foregroundStyle(.white.opacity(0.55))
+                                        .foregroundStyle(.white.opacity(0.6))
+                                        .frame(minWidth: 18, minHeight: 18)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .help("移除该讨论重点")
                             }
-                            .padding(.horizontal, 7.5)
-                            .padding(.vertical, 3)
+                            .padding(.leading, 7.5)
+                            .padding(.trailing, 3.5)
+                            .padding(.vertical, 2)
                             .background(Color.yellow.opacity(0.12), in: Capsule())
                             .overlay(Capsule().strokeBorder(Color.yellow.opacity(0.32), lineWidth: 0.7))
                         }
@@ -504,86 +566,281 @@ public struct NewMeetingSetupView: View {
 
     private var boundDirsPill: some View {
         let count = coordinator.activeBoundDirs.count
-        return HStack(spacing: 4) {
-            Button {
+        return Button {
+            if count > 0 {
+                coordinator.showSetupBoundDirsPopover.toggle()
+            } else {
                 coordinator.pickBoundDirectories()
-            } label: {
+            }
+        } label: {
+            HStack(spacing: 4) {
                 Text(count > 0 ? "📁 代码目录 (\(count))" : "📁 代码目录")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(count > 0 ? .indigo.opacity(0.95) : .white.opacity(0.78))
                     .lineLimit(1)
-            }
-            .buttonStyle(.plain)
-
-            if count > 0 {
-                Button {
-                    coordinator.clearBoundDirectories()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.55))
+                if count > 0 {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(.indigo.opacity(0.85))
                 }
-                .buttonStyle(.plain)
-                .help("清空已绑定的代码目录")
             }
-        }
-        .padding(.horizontal, 8.5)
-        .padding(.vertical, 4.5)
-        .background(count > 0 ? Color.indigo.opacity(0.18) : Color.white.opacity(0.06), in: Capsule())
-        .overlay(
-            Capsule().strokeBorder(
-                count > 0 ? Color.indigo.opacity(0.5) : Color.white.opacity(0.11),
-                lineWidth: 0.7
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 4.5)
+            .background(count > 0 ? Color.indigo.opacity(0.18) : Color.white.opacity(0.06), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(
+                    count > 0 ? Color.indigo.opacity(0.5) : Color.white.opacity(0.11),
+                    lineWidth: 0.7
+                )
             )
-        )
+        }
+        .buttonStyle(.plain)
         .fixedSize()
+        .popover(isPresented: $coordinator.showSetupBoundDirsPopover, arrowEdge: .bottom) {
+            boundDirsManagementPopover
+        }
         .help(
             count > 0
-                ? "已绑定：\(coordinator.activeBoundDirs.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: "、"))（点击继续添加）"
+                ? "已绑定：\(coordinator.activeBoundDirs.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: "、"))（点击管理或继续添加）"
                 : "绑定本地项目目录，供会中 Agent 查代码"
         )
     }
 
+    private var boundDirsManagementPopover: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("已绑定代码目录 (\(coordinator.activeBoundDirs.count))")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Button("继续添加…") {
+                    coordinator.pickBoundDirectories()
+                }
+                .controlSize(.small)
+            }
+
+            if coordinator.activeBoundDirs.isEmpty {
+                Text("尚未绑定任何本地项目目录。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(Array(coordinator.activeBoundDirs.enumerated()), id: \.element) { idx, dir in
+                            HStack(spacing: 6) {
+                                if idx == 0 {
+                                    Text("主")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.indigo, in: Capsule())
+                                }
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(URL(fileURLWithPath: dir).lastPathComponent)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .lineLimit(1)
+                                    Text(dir)
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer(minLength: 4)
+                                if idx > 0 {
+                                    Button("设为主目录") {
+                                        coordinator.promoteBoundDirectoryToPrimary(dir)
+                                    }
+                                    .font(.system(size: 9.5))
+                                    .controlSize(.mini)
+                                    .buttonStyle(.bordered)
+                                }
+                                Button {
+                                    coordinator.removeBoundDirectory(dir)
+                                    if coordinator.activeBoundDirs.isEmpty {
+                                        coordinator.showSetupBoundDirsPopover = false
+                                    }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(minWidth: 18, minHeight: 18)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("移除目录：\(dir)")
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 160)
+
+                Divider()
+
+                HStack {
+                    if coordinator.confirmClearSetupBoundDirs {
+                        Text("确认清空全部目录？")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.red)
+                        Spacer()
+                        Button("取消") {
+                            coordinator.confirmClearSetupBoundDirs = false
+                        }
+                        .controlSize(.small)
+                        Button("确认清空", role: .destructive) {
+                            coordinator.confirmClearSetupBoundDirs = false
+                            coordinator.clearBoundDirectories()
+                            coordinator.showSetupBoundDirsPopover = false
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                    } else {
+                        Spacer()
+                        Button("全部清空", role: .destructive) {
+                            coordinator.confirmClearSetupBoundDirs = true
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 340)
+    }
+
     private var contextFilesPill: some View {
         let count = coordinator.activeContextFiles.count
-        return HStack(spacing: 4) {
-            Button {
+        return Button {
+            if count > 0 {
+                coordinator.showSetupContextFilesPopover.toggle()
+            } else {
                 coordinator.pickContextFiles()
-            } label: {
+            }
+        } label: {
+            HStack(spacing: 4) {
                 Text(count > 0 ? "📄 参考文档 (\(count))" : "📄 参考文档")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(count > 0 ? .cyan : .white.opacity(0.78))
                     .lineLimit(1)
-            }
-            .buttonStyle(.plain)
-
-            if count > 0 {
-                Button {
-                    coordinator.clearContextFiles()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.55))
+                if count > 0 {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(.cyan.opacity(0.85))
                 }
-                .buttonStyle(.plain)
-                .help("清空已挂载的参考文档")
             }
-        }
-        .padding(.horizontal, 8.5)
-        .padding(.vertical, 4.5)
-        .background(count > 0 ? Color.cyan.opacity(0.16) : Color.white.opacity(0.06), in: Capsule())
-        .overlay(
-            Capsule().strokeBorder(
-                count > 0 ? Color.cyan.opacity(0.45) : Color.white.opacity(0.11),
-                lineWidth: 0.7
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 4.5)
+            .background(count > 0 ? Color.cyan.opacity(0.16) : Color.white.opacity(0.06), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(
+                    count > 0 ? Color.cyan.opacity(0.45) : Color.white.opacity(0.11),
+                    lineWidth: 0.7
+                )
             )
-        )
+        }
+        .buttonStyle(.plain)
         .fixedSize()
+        .popover(isPresented: $coordinator.showSetupContextFilesPopover, arrowEdge: .bottom) {
+            contextFilesManagementPopover
+        }
         .help(
             count > 0
-                ? "已挂载：\(coordinator.activeContextFiles.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: "、"))（点击继续添加）"
-                : "挂载会前 Markdown / 文本 / 源码参考资料"
+                ? "已挂载：\(coordinator.activeContextFiles.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: "、"))（点击管理或继续添加）"
+                : "挂载会前 Markdown / 文本 / 源码参考文档"
         )
+    }
+
+    private var contextFilesManagementPopover: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("已挂载参考文档 (\(coordinator.activeContextFiles.count))")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Button("继续添加…") {
+                    coordinator.pickContextFiles()
+                }
+                .controlSize(.small)
+            }
+
+            if coordinator.activeContextFiles.isEmpty {
+                Text("尚未挂载任何参考文档。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(coordinator.activeContextFiles, id: \.self) { filePath in
+                            HStack(spacing: 6) {
+                                Image(systemName: "doc.text")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(URL(fileURLWithPath: filePath).lastPathComponent)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .lineLimit(1)
+                                    Text(filePath)
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer(minLength: 4)
+                                Button {
+                                    coordinator.removeContextFile(filePath)
+                                    if coordinator.activeContextFiles.isEmpty {
+                                        coordinator.showSetupContextFilesPopover = false
+                                    }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(minWidth: 18, minHeight: 18)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("移除参考文档：\(filePath)")
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 160)
+
+                Divider()
+
+                HStack {
+                    if coordinator.confirmClearSetupContextFiles {
+                        Text("确认清空全部参考文档？")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.red)
+                        Spacer()
+                        Button("取消") {
+                            coordinator.confirmClearSetupContextFiles = false
+                        }
+                        .controlSize(.small)
+                        Button("确认清空", role: .destructive) {
+                            coordinator.confirmClearSetupContextFiles = false
+                            coordinator.clearContextFiles()
+                            coordinator.showSetupContextFilesPopover = false
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                    } else {
+                        Spacer()
+                        Button("全部清空", role: .destructive) {
+                            coordinator.confirmClearSetupContextFiles = true
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 340)
     }
 
     private var steeringAnchorsPill: some View {
@@ -611,66 +868,86 @@ public struct NewMeetingSetupView: View {
         .help("预设本场会议希望 AI 持续盯防的讨论议题，开录后自动带入")
     }
 
-    // MARK: - 6. Readiness Hint & Primary Action Footer
-
-    private var readinessWarningSummary: String? {
-        guard !coordinator.aiEgressDisabled else { return nil }
-        var issues: [String] = []
-        if !coordinator.isMicrophoneReady {
-            issues.append("麦克风未授权")
-        } else if coordinator.isActiveMicrophoneLikelyVirtualOrRemote {
-            issues.append("当前为虚拟/远端麦克风")
-        }
-        if !coordinator.isRealtimeASRConfigured {
-            issues.append("实时转写未配置")
-        }
-        if !coordinator.isAnyAIEngineReady {
-            issues.append("AI 模型未配置")
-        }
-        guard !issues.isEmpty else { return nil }
-        return "待检查：\(issues.joined(separator: " · "))"
-    }
+    // MARK: - 6. Readiness Checklist & Primary Action Footer
 
     private var footerSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let summary = readinessWarningSummary {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.orange)
-                    Text(summary)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.82))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 4)
-                    Button("前往设置") {
-                        if !coordinator.isMicrophoneReady
-                            || coordinator.isActiveMicrophoneLikelyVirtualOrRemote
-                            || !coordinator.isRealtimeASRConfigured {
-                            coordinator.selectedSettingsTab = .audioAndASR
-                        } else {
-                            coordinator.selectedSettingsTab = .aiSidebar
+        let pendingItems = coordinator.pendingReadinessItems
+        return VStack(alignment: .leading, spacing: 10) {
+            if !pendingItems.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.orange)
+                        Text("还有 \(pendingItems.count) 项待检查")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.orange)
+                        Spacer(minLength: 4)
+                        Button("打开设置") {
+                            coordinator.selectedSettingsTab = pendingItems.first?.targetTab ?? .audioAndASR
+                            onOpenSettings()
                         }
-                        onOpenSettings()
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .buttonStyle(.plain)
                     }
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 8.5)
-                    .padding(.vertical, 3.5)
-                    .background(Color.indigo.opacity(0.78), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
-                    .buttonStyle(.plain)
-                    .fixedSize()
+
+                    ForEach(pendingItems) { item in
+                        HStack(alignment: .center, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(item.title)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.9))
+                                Text(item.detail)
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.white.opacity(0.62))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            let isTestingThis = (item.actionKind == .testQianwenConnection && coordinator.isTestingQianwenConnection)
+                            Button {
+                                coordinator.performReadinessAction(item, openSettings: onOpenSettings)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if isTestingThis {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .scaleEffect(0.75)
+                                    }
+                                    Text(isTestingThis ? "测试中…" : item.actionLabel)
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8.5)
+                                .padding(.vertical, 3.5)
+                                .background(Color.indigo.opacity(0.82), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isTestingThis)
+                            .fixedSize()
+                        }
+                    }
+
+                    if let qianwenMsg = coordinator.qianwenHealthCheckMessage,
+                       pendingItems.contains(where: { $0.id == "realtime_asr" }) {
+                        Text(qianwenMsg)
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(qianwenMsg.hasPrefix("✅") ? .green : .orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 6.5)
-                .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.7)
                 )
             }
+
+            preRecordingPrivacyRow
 
             HStack(spacing: 10) {
                 Button {
@@ -727,6 +1004,76 @@ public struct NewMeetingSetupView: View {
             }
             .padding(.top, 2)
         }
+    }
+
+    private var preRecordingPrivacyRow: some View {
+        let isPrivacyArmed = coordinator.aiEgressDisabled
+        let iconColor: Color = isPrivacyArmed ? .orange : .white.opacity(0.62)
+        let titleColor: Color = isPrivacyArmed ? .white : .white.opacity(0.82)
+        let subtitleColor: Color = isPrivacyArmed ? .orange.opacity(0.92) : .white.opacity(0.5)
+        let buttonTitleColor: Color = isPrivacyArmed ? .white : .white.opacity(0.84)
+        let buttonBgColor: Color = isPrivacyArmed ? Color.red.opacity(0.78) : Color.white.opacity(0.08)
+        let buttonBorderColor: Color = isPrivacyArmed ? Color.orange.opacity(0.88) : Color.white.opacity(0.16)
+        let rowBgColor: Color = isPrivacyArmed ? Color.red.opacity(0.14) : Color.white.opacity(0.035)
+        let rowBorderColor: Color = isPrivacyArmed ? Color.orange.opacity(0.55) : Color.white.opacity(0.1)
+
+        return HStack(spacing: 8) {
+            Image(systemName: isPrivacyArmed ? "shield.slash.fill" : "shield")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(iconColor)
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(isPrivacyArmed ? "已预设本场关闭 AI 外发（本地隐私模式）" : "本地隐私模式（关外发）")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(1)
+                Text(
+                    isPrivacyArmed
+                        ? "开录后仅保留本地录字与 Agent 交接，不触发云端 AI 卡片、问答或云上听悟"
+                        : "敏感会议可在开录前一键禁用云端 AI 外发与云端流式转写"
+                )
+                .font(.system(size: 10))
+                .foregroundStyle(subtitleColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                coordinator.toggleAIEgressDisabled()
+            } label: {
+                Text(isPrivacyArmed ? "已禁外发" : "关外发")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(buttonTitleColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(buttonBgColor, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(buttonBorderColor, lineWidth: 0.75)
+                    )
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help(
+                isPrivacyArmed
+                    ? "点击恢复允许本场 AI 外发"
+                    : "开录前预设关闭 AI 外发：开录后仅保留录字与本地 Agent 交接"
+            )
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            rowBgColor,
+            in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                .strokeBorder(
+                    rowBorderColor,
+                    lineWidth: isPrivacyArmed ? 0.9 : 0.7
+                )
+        )
     }
 
     private func microphoneLabel(_ device: AudioInputDeviceInfo) -> String {

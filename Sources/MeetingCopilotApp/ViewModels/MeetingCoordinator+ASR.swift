@@ -31,11 +31,86 @@ private struct DynamicBridgeQianwenRPCTransport: QianwenRPCTransport {
 }
 
 extension MeetingCoordinator {
+    public func refreshOpenCLIAvailability() {
+        openCLIBinaryPath = OpenCLIQianwenRecordProvider.resolveOpenCLIBinary()
+    }
+
+    public func clearQianwenHealthCheckBanner() {
+        qianwenHealthCheckMessage = nil
+    }
+
+    public func clearQianwenHealthCheckState() {
+        qianwenHealthCheckMessage = nil
+        qianwenHealthCheckPassed = nil
+        qianwenHealthCheckUsedOpenCLI = false
+    }
+
+    public func testQianwenConnection(ticketSourceOverride: TingwuTicketSourceKind? = nil) async {
+        guard !isTestingQianwenConnection else { return }
+        refreshOpenCLIAvailability()
+        let effectiveSource = ticketSourceOverride ?? config.tingwuTicketSource
+        isTestingQianwenConnection = true
+        qianwenHealthCheckMessage = nil
+        defer { isTestingQianwenConnection = false }
+
+        let startedAt = Date()
+        let useCompanionPath = (effectiveSource == .companionExtension)
+            || (effectiveSource == .auto && bridgeStatus.isConnected && bridgeStatus.isQianwenRecordLoggedIn)
+
+        if useCompanionPath {
+            qianwenHealthCheckUsedOpenCLI = false
+            if !bridgeStatus.isConnected {
+                qianwenHealthCheckPassed = false
+                qianwenHealthCheckMessage = "❌ Chrome 伴侣插件未连接，请先在「AI 引擎与卡片」完成插件配对，或将鉴权方式切换为「仅本机 opencli」"
+                showToast("Chrome 伴侣插件未连接", severity: .warning)
+            } else if !bridgeStatus.isQianwenRecordLoggedIn {
+                qianwenHealthCheckPassed = false
+                qianwenHealthCheckMessage = "⚠️ 伴侣插件已连接但未检测到千问登录态，请在 Chrome 打开并登录 www.qianwen.com 后重试"
+                showToast("伴侣插件未检测到千问登录态", severity: .warning)
+            } else {
+                qianwenHealthCheckPassed = true
+                qianwenHealthCheckMessage = "✅ Chrome 伴侣插件已就绪（已登录千问）"
+                showToast("Chrome 伴侣插件千问已就绪", severity: .success)
+            }
+            return
+        }
+
+        qianwenHealthCheckUsedOpenCLI = true
+        guard let bin = openCLIBinaryPath else {
+            qianwenHealthCheckPassed = false
+            qianwenHealthCheckMessage = "❌ 未检测到本机 opencli（已扫描 PATH / Homebrew / nvm），请先安装 opencli 或配对 Chrome 伴侣插件"
+            showToast("未检测到本机 opencli", severity: .error)
+            return
+        }
+
+        do {
+            _ = try await OpenCLIQianwenRecordProvider(opencliPath: bin).checkConnection()
+            let elapsed = Date().timeIntervalSince(startedAt)
+            let elapsedText = String(format: "%.1fs", max(0.1, elapsed))
+            qianwenHealthCheckPassed = true
+            qianwenHealthCheckMessage = "✅ opencli 连通正常（已登录千问，耗时 \(elapsedText)）"
+            showToast("千问 opencli 连通正常（\(elapsedText)）", severity: .success)
+        } catch {
+            qianwenHealthCheckPassed = false
+            qianwenHealthCheckMessage = "❌ opencli 实测未通过：\(error.localizedDescription)（如未登录，请先在浏览器登录 www.qianwen.com 或运行 opencli qianwen-record list 排查）"
+            showToast("千问 opencli 实测未通过", severity: .error)
+        }
+    }
+
     public var isRealtimeASRConfigured: Bool {
         switch config.asrStreamingBackend {
         case .tingwuQianwen:
-            return (bridgeStatus.isConnected && bridgeStatus.isQianwenRecordLoggedIn)
-                || config.tingwuTicketSource == .opencli
+            switch config.tingwuTicketSource {
+            case .opencli:
+                return openCLIBinaryPath != nil && !(qianwenHealthCheckUsedOpenCLI && qianwenHealthCheckPassed == false)
+            case .auto:
+                if bridgeStatus.isConnected && bridgeStatus.isQianwenRecordLoggedIn {
+                    return true
+                }
+                return openCLIBinaryPath != nil && !(qianwenHealthCheckUsedOpenCLI && qianwenHealthCheckPassed == false)
+            case .companionExtension:
+                return bridgeStatus.isConnected && bridgeStatus.isQianwenRecordLoggedIn
+            }
         case .tingwuOpenAPI:
             return !committedTingwuOfficialJoinURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .asrHub:
@@ -48,13 +123,38 @@ extension MeetingCoordinator {
         case .asrHub:
             return isRealtimeASRConfigured ? "asr-hub" : "asr-hub 未配置"
         case .tingwuQianwen:
-            if bridgeStatus.isConnected && bridgeStatus.isQianwenRecordLoggedIn {
-                return "千问听悟已登录"
+            let openCLIFailed = qianwenHealthCheckUsedOpenCLI && qianwenHealthCheckPassed == false
+            let openCLIPassed = qianwenHealthCheckUsedOpenCLI && qianwenHealthCheckPassed == true
+            switch config.tingwuTicketSource {
+            case .opencli:
+                if openCLIPassed && openCLIBinaryPath != nil {
+                    return "千问听悟 (opencli 已连通)"
+                }
+                if openCLIBinaryPath != nil {
+                    return openCLIFailed
+                        ? "千问听悟 (opencli 校验失败)"
+                        : "千问听悟 (opencli 已检测到)"
+                }
+                return "未找到本机 opencli"
+            case .auto:
+                if bridgeStatus.isConnected && bridgeStatus.isQianwenRecordLoggedIn {
+                    return "千问听悟（伴侣已登录）"
+                }
+                if openCLIPassed && openCLIBinaryPath != nil {
+                    return "千问听悟 (opencli 已连通)"
+                }
+                if openCLIBinaryPath != nil {
+                    return openCLIFailed
+                        ? "千问听悟 (opencli 校验失败)"
+                        : "千问听悟 (opencli 可用)"
+                }
+                return "需伴侣登录或安装 opencli"
+            case .companionExtension:
+                if bridgeStatus.isConnected && bridgeStatus.isQianwenRecordLoggedIn {
+                    return "千问听悟（伴侣已登录）"
+                }
+                return "听悟待伴侣登录"
             }
-            if config.tingwuTicketSource == .opencli {
-                return "千问听悟 (opencli)"
-            }
-            return "听悟待登录"
         case .tingwuOpenAPI:
             return isRealtimeASRConfigured ? "听悟 OpenAPI" : "听悟待填 JoinURL"
         }

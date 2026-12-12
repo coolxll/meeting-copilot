@@ -805,13 +805,14 @@ extension MeetingCoordinator {
     public func archiveExpiredAudioToCloud(
         sessionIds: [String]? = nil,
         retentionDaysOverride: Int? = nil,
-        archivePathOverride: String? = nil
+        archivePathOverride: String? = nil,
+        obsidianVaultPathOverride: String? = nil
     ) async {
         guard !isManagingAudioRetention else { return }
         let rawArchive = (archivePathOverride ?? config.cloudAudioArchivePath)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawArchive.isEmpty else {
-            showToast("请先配置独立的音频云归档目录（严禁指向 Obsidian Vault）")
+            showToast("请先配置独立的音频云归档目录（严禁指向 Obsidian Vault）", severity: .warning)
             return
         }
 
@@ -823,7 +824,7 @@ extension MeetingCoordinator {
         do {
             freshCandidates = try await audioRetentionManager.scanExpiredAudio(retentionDays: retentionDays)
         } catch {
-            showToast("扫描到期音频失败：\(error.localizedDescription)")
+            showToast("扫描到期音频失败：\(error.localizedDescription)", severity: .error)
             return
         }
         expiredAudioCandidates = freshCandidates
@@ -840,7 +841,7 @@ extension MeetingCoordinator {
         }
 
         guard !targetCandidates.isEmpty else {
-            showToast("按当前保留期（\(retentionDays) 天）重新检查，暂无到期可清理/归档的音频")
+            showToast("按当前保留期（\(retentionDays) 天）重新检查，暂无到期可清理/归档的音频", severity: .info)
             return
         }
 
@@ -856,6 +857,7 @@ extension MeetingCoordinator {
         )
         guard confirmed else { return }
 
+        let effectiveObsidianVaultPath = obsidianVaultPathOverride ?? config.obsidianVaultPath
         let targetIds = targetCandidates.map(\.sessionId)
         var totalBytes: Int64 = 0
         var archivedCount = 0
@@ -864,7 +866,7 @@ extension MeetingCoordinator {
                 let res = try await audioRetentionManager.archiveAudioToCloudAndReleaseLocal(
                     sessionId: sessionId,
                     cloudArchiveDirectory: archiveURL,
-                    obsidianVaultPath: config.obsidianVaultPath,
+                    obsidianVaultPath: effectiveObsidianVaultPath,
                     minRetentionDays: retentionDays
                 )
                 totalBytes += res.copiedBytes
@@ -872,29 +874,42 @@ extension MeetingCoordinator {
             }
             await refreshExpiredAudioCandidates(retentionDaysOverride: retentionDaysOverride)
             let formatted = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
-            showToast("已云归档并释放 \(archivedCount) 场本机音频（\(formatted)）")
+            showToast("已云归档并释放 \(archivedCount) 场本机音频（\(formatted)）", severity: .success)
         } catch {
             await refreshExpiredAudioCandidates(retentionDaysOverride: retentionDaysOverride)
-            showToast(error.localizedDescription)
+            showToast(error.localizedDescription, severity: .error)
         }
     }
 
-    public func exportCurrentSessionToObsidian() async {
+    public func exportCurrentSessionToObsidian(
+        vaultPathOverride: String? = nil,
+        subdirectoryOverride: String? = nil
+    ) async {
         guard let sessionId = currentSession?.sessionId else {
-            showToast("没有可导出的会议会话")
+            showToast("没有可导出的会议会话", severity: .warning)
             return
         }
-        await exportSessionToObsidian(sessionId: sessionId)
+        await exportSessionToObsidian(
+            sessionId: sessionId,
+            vaultPathOverride: vaultPathOverride,
+            subdirectoryOverride: subdirectoryOverride
+        )
     }
 
-    public func exportSessionToObsidian(sessionId: String) async {
-        let vaultPath = config.obsidianVaultPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    public func exportSessionToObsidian(
+        sessionId: String,
+        vaultPathOverride: String? = nil,
+        subdirectoryOverride: String? = nil
+    ) async {
+        let vaultPath = (vaultPathOverride ?? config.obsidianVaultPath)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !vaultPath.isEmpty else {
-            showToast("请先在设置页配置 Obsidian Vault 路径")
+            showToast("请先在设置页配置 Obsidian Vault 路径", severity: .warning)
             return
         }
         var targetDir = URL(fileURLWithPath: (vaultPath as NSString).expandingTildeInPath, isDirectory: true)
-        let sub = config.obsidianSubdirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sub = (subdirectoryOverride ?? config.obsidianSubdirectory)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if !sub.isEmpty {
             targetDir = targetDir.appendingPathComponent(sub, isDirectory: true)
         }
@@ -905,7 +920,7 @@ extension MeetingCoordinator {
             } else if currentSession?.sessionId == sessionId, let loaded = buildCurrentLoadedSession() {
                 sessionToExport = loaded
             } else {
-                showToast("未找到可导出的会议记录")
+                showToast("未找到可导出的会议记录", severity: .error)
                 return
             }
             var summaryToExport = try? await store.loadSummary(sessionId: sessionId)
@@ -934,9 +949,9 @@ extension MeetingCoordinator {
                     externalUrl: preserved.externalUrl
                 )
             }
-            showToast("已导出至 Obsidian：\(outputURL.lastPathComponent)")
+            showToast("已导出至 Obsidian：\(outputURL.lastPathComponent)", severity: .success)
         } catch {
-            showToast("Obsidian 导出失败：\(error.localizedDescription)")
+            showToast("Obsidian 导出失败：\(error.localizedDescription)", severity: .error)
         }
     }
 

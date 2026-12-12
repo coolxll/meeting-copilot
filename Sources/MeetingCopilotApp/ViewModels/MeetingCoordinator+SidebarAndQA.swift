@@ -233,7 +233,15 @@ extension MeetingCoordinator {
         if var meta = currentSession {
             meta.sidebarPaused = isSidebarPaused
             currentSession = meta
-            Task { try? await store.updateSessionMetadata(meta) }
+            let updatedMeta = meta
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.store.updateSessionMetadata(updatedMeta)
+                } catch {
+                    self.showToast("保存侧边栏状态失败：\(error.localizedDescription)", severity: .error)
+                }
+            }
         }
         Task {
             await syncSidebarEngineState()
@@ -243,7 +251,7 @@ extension MeetingCoordinator {
                 await startSidebarEngineForCurrentSession()
             }
         }
-        showToast(isSidebarPaused ? "右侧实时卡片已暂停" : "右侧实时卡片已恢复")
+        showToast(isSidebarPaused ? "右侧实时卡片已暂停" : "右侧实时卡片已恢复", severity: .info)
     }
 
     public func toggleSlowLaneEnabled() {
@@ -253,7 +261,15 @@ extension MeetingCoordinator {
             if var meta = currentSession {
                 meta.sidebarPaused = false
                 currentSession = meta
-                Task { try? await store.updateSessionMetadata(meta) }
+                let updatedMeta = meta
+                Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        try await self.store.updateSessionMetadata(updatedMeta)
+                    } catch {
+                        self.showToast("保存侧边栏状态失败：\(error.localizedDescription)", severity: .error)
+                    }
+                }
             }
         }
         Task {
@@ -264,7 +280,7 @@ extension MeetingCoordinator {
                 await startSidebarEngineForCurrentSession()
             }
         }
-        showToast(isSlowLaneEnabled ? "已开启慢通道（注意/参谋雷达）" : "已关闭慢通道（注意/参谋雷达）")
+        showToast(isSlowLaneEnabled ? "已开启慢通道（注意/参谋雷达）" : "已关闭慢通道（注意/参谋雷达）", severity: .info)
     }
 
     public func toggleAIEgressDisabled() {
@@ -272,7 +288,17 @@ extension MeetingCoordinator {
         if var meta = currentSession {
             meta.aiEgressDisabled = aiEgressDisabled
             currentSession = meta
-            Task { try? await store.updateSessionMetadata(meta) }
+            let updatedMeta = meta
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.store.updateSessionMetadata(updatedMeta)
+                } catch {
+                    self.showToast("保存 AI 外发开关失败：\(error.localizedDescription)", severity: .error)
+                }
+            }
+        } else {
+            draftAIEgressDisabled = aiEgressDisabled
         }
         var stoppedCloudASR = false
         if aiEgressDisabled {
@@ -305,12 +331,21 @@ extension MeetingCoordinator {
         Task {
             await syncSidebarEngineState()
         }
-        if aiEgressDisabled {
-            showToast(stoppedCloudASR
-                      ? "本场已关闭 AI 外发，云上听悟已停止，后续录音自动切回自控 asr-hub"
-                      : "本场已关闭 AI 外发（已中止在途远端请求，仅录字与本地 Agent 交接）")
+        if currentSession == nil {
+            if aiEgressDisabled {
+                showToast("已预设下场会议关闭 AI 外发（开录后仅录字与本地 Agent 交接）", severity: .info)
+            } else {
+                showToast("已恢复允许下场会议 AI 外发", severity: .info)
+            }
+        } else if aiEgressDisabled {
+            showToast(
+                stoppedCloudASR
+                    ? "本场已关闭 AI 外发，云上听悟已停止，后续录音自动切回自控 asr-hub"
+                    : "本场已关闭 AI 外发（已中止在途远端请求，仅录字与本地 Agent 交接）",
+                severity: .info
+            )
         } else {
-            showToast("已重新允许本场 AI 外发")
+            showToast("已重新允许本场 AI 外发", severity: .info)
         }
     }
 
@@ -2233,15 +2268,21 @@ extension MeetingCoordinator {
         questionOverride: DetectedIncomingQuestion? = nil,
         isAutoTriggered: Bool = false
     ) {
+        guard workbenchSessionMode != .newDraft, currentSession != nil else {
+            if !isAutoTriggered {
+                showToast("请先开始录制或打开历史会话", severity: .warning)
+            }
+            return
+        }
         if aiEgressDisabled {
             if !isAutoTriggered {
-                showToast("本场已关闭 AI 外发，无法调用参谋引擎")
+                showToast("本场已关闭 AI 外发，无法调用参谋引擎", severity: .warning)
             }
             return
         }
         guard !isRunningTacticalAsk && !isCopilotRequestInFlight else {
             if !isAutoTriggered {
-                showToast("当前已有 AI 请求在进行中，请稍候或先取消")
+                showToast("当前已有 AI 请求在进行中，请稍候或先取消", severity: .warning)
             }
             return
         }
@@ -2263,15 +2304,19 @@ extension MeetingCoordinator {
     }
 
     public func submitTacticalInput() {
+        guard workbenchSessionMode != .newDraft, currentSession != nil else {
+            showToast("请先开始录制或打开历史会话", severity: .warning)
+            return
+        }
         let trimmed = tacticalInputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
         if aiEgressDisabled {
-            showToast("本场已关闭 AI 外发，无法调用参谋引擎")
+            showToast("本场已关闭 AI 外发，无法调用参谋引擎", severity: .warning)
             return
         }
         guard !isRunningTacticalAsk && !isCopilotRequestInFlight else {
-            showToast("当前已有 AI 请求在进行中，请稍候或先取消")
+            showToast("当前已有 AI 请求在进行中，请稍候或先取消", severity: .warning)
             return
         }
 
@@ -2288,7 +2333,7 @@ extension MeetingCoordinator {
         }
 
         if trimmed == "/" {
-            showToast("请点选或继续输入 /战术配方指令")
+            showToast("请点选或继续输入 /战术配方指令", severity: .info)
             return
         }
 
@@ -2316,12 +2361,16 @@ extension MeetingCoordinator {
     }
 
     public func selectTacticalRecipe(_ recipe: TacticalRecipe) {
+        guard workbenchSessionMode != .newDraft, currentSession != nil else {
+            showToast("请先开始录制或打开历史会话", severity: .warning)
+            return
+        }
         if aiEgressDisabled {
-            showToast("本场已关闭 AI 外发，无法调用参谋引擎")
+            showToast("本场已关闭 AI 外发，无法调用参谋引擎", severity: .warning)
             return
         }
         guard !isRunningTacticalAsk && !isCopilotRequestInFlight else {
-            showToast("当前已有 AI 请求在进行中，请稍候或先取消")
+            showToast("当前已有 AI 请求在进行中，请稍候或先取消", severity: .warning)
             return
         }
         var remainder: String? = nil
@@ -2350,8 +2399,12 @@ extension MeetingCoordinator {
         includeImage: Bool,
         focusTacticalDockOnSuccess: Bool
     ) {
+        guard workbenchSessionMode != .newDraft, currentSession != nil else {
+            showToast("请先开始录制或打开历史会话", severity: .warning)
+            return
+        }
         guard !isCapturingScreenContext else {
-            showToast("正在提取当前屏幕文字，请稍候…")
+            showToast("正在提取当前屏幕文字，请稍候…", severity: .info)
             return
         }
 
@@ -2382,20 +2435,20 @@ extension MeetingCoordinator {
                 let chars = snapshot.ocrText.count
                 if chars > 0 {
                     if snapshot.hasImageData && self.includeScreenImageOnNextAsk && self.supportsTacticalImageAttachment {
-                        self.showToast("📸 已提取屏幕文字（\(chars) 字，附同帧原图）")
+                        self.showToast("📸 已提取屏幕文字（\(chars) 字，附同帧原图）", severity: .success)
                     } else if snapshot.hasImageData {
-                        self.showToast("📸 已提取屏幕文字（\(chars) 字，已备同帧原图）")
+                        self.showToast("📸 已提取屏幕文字（\(chars) 字，已备同帧原图）", severity: .success)
                     } else {
-                        self.showToast("📸 已提取屏幕文字（\(chars) 字）")
+                        self.showToast("📸 已提取屏幕文字（\(chars) 字）", severity: .success)
                     }
                 } else if snapshot.hasImageData {
-                    self.showToast("📸 已捕获当前屏幕截图（未识别到文字）")
+                    self.showToast("📸 已捕获当前屏幕截图（未识别到文字）", severity: .info)
                 } else {
-                    self.showToast("📸 当前屏幕未识别到可读文字")
+                    self.showToast("📸 当前屏幕未识别到可读文字", severity: .warning)
                 }
                 if focusTacticalDockOnSuccess {
                     self.focusTacticalInputBar()
-                } else if !self.isExpanded {
+                } else if !self.isExpanded && self.onCollapsedToast == nil {
                     self.flashNotchTacticalTicker(
                         chars > 0 ? "📸 已提取屏幕文字（\(chars) 字）" : "📸 已捕获屏幕上下文"
                     )
@@ -2405,13 +2458,13 @@ extension MeetingCoordinator {
             } catch let captureError as ScreenContextCaptureError {
                 guard self.activeScreenCaptureGeneration == generation else { return }
                 let message = captureError.localizedDescription
-                self.showToast(message)
+                self.showToast(message, severity: captureError == .permissionDenied ? .warning : .error)
                 if focusTacticalDockOnSuccess && captureError == .permissionDenied && (!self.isExpanded || self.isStandardWindowHidden) {
                     self.isExpanded = true
                     self.isStandardWindowHidden = false
                     self.isRightSidebarVisible = true
                     self.onLayoutStateChanged?()
-                } else if !self.isExpanded {
+                } else if !self.isExpanded && self.onCollapsedToast == nil {
                     switch captureError {
                     case .permissionDenied:
                         self.flashNotchTacticalTicker("⚠️ 需要授予屏幕录制权限")
@@ -2421,8 +2474,8 @@ extension MeetingCoordinator {
                 }
             } catch {
                 guard self.activeScreenCaptureGeneration == generation else { return }
-                self.showToast("屏幕上下文捕获失败：\(error.localizedDescription)")
-                if !self.isExpanded {
+                self.showToast("屏幕上下文捕获失败：\(error.localizedDescription)", severity: .error)
+                if !self.isExpanded && self.onCollapsedToast == nil {
                     self.flashNotchTacticalTicker("⚠️ 屏幕提取失败")
                 }
             }
@@ -2442,6 +2495,13 @@ extension MeetingCoordinator {
     }
 
     public func focusTacticalInputBar() {
+        guard workbenchSessionMode != .newDraft, currentSession != nil else {
+            pendingTacticalInputFocus = false
+            tacticalFocusRetryTask?.cancel()
+            tacticalFocusRetryTask = nil
+            showToast("请先开始录制或打开历史会话", severity: .warning)
+            return
+        }
         let wasCollapsedOrHidden = !isExpanded || isStandardWindowHidden
         let needsMountDelay = wasCollapsedOrHidden || !isRightSidebarVisible
         pendingTacticalInputFocus = true
@@ -2471,6 +2531,8 @@ extension MeetingCoordinator {
                 }
                 guard let self,
                       !Task.isCancelled,
+                      self.workbenchSessionMode != .newDraft,
+                      self.currentSession != nil,
                       self.isExpanded,
                       !self.isStandardWindowHidden,
                       self.isRightSidebarVisible else { return }
@@ -2579,15 +2641,21 @@ extension MeetingCoordinator {
         questionOverride: DetectedIncomingQuestion?,
         isAutoTriggered: Bool = false
     ) {
+        guard workbenchSessionMode != .newDraft, currentSession != nil else {
+            if !isAutoTriggered {
+                showToast("请先开始录制或打开历史会话", severity: .warning)
+            }
+            return
+        }
         if aiEgressDisabled {
             if !isAutoTriggered {
-                showToast("本场已关闭 AI 外发，无法调用参谋引擎")
+                showToast("本场已关闭 AI 外发，无法调用参谋引擎", severity: .warning)
             }
             return
         }
         guard !isRunningTacticalAsk && !isCopilotRequestInFlight else {
             if !isAutoTriggered {
-                showToast("当前已有 AI 请求在进行中，请稍候或先取消")
+                showToast("当前已有 AI 请求在进行中，请稍候或先取消", severity: .warning)
             }
             return
         }
@@ -2918,15 +2986,21 @@ extension MeetingCoordinator {
             currentSession = meta
             let sessionId = meta.sessionId
             let snapshot = steeringAnchors
-            Task {
-                _ = try? await store.updateSteeringAnchors(sessionId: sessionId, anchors: snapshot)
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    _ = try await self.store.updateSteeringAnchors(sessionId: sessionId, anchors: snapshot)
+                } catch {
+                    self.showToast("保存关注锚点失败：\(error.localizedDescription)", severity: .error)
+                }
             }
             syncSteeringAnchorsToSidebarEngine()
-            showToast("📌 已钉为本场关注锚点")
+            showToast("📌 已钉为本场关注锚点", severity: .success)
         } else {
-            hasStandbyAnchorsPending = true
+            draftSteeringAnchors = steeringAnchors
+            hasStandbyAnchorsPending = !steeringAnchors.isEmpty
             syncSteeringAnchorsToSidebarEngine()
-            showToast("📌 已暂存关注锚点，开录后将自动带入本场")
+            showToast("📌 已暂存关注锚点，开录后将自动带入本场", severity: .success)
         }
         return true
     }
@@ -2939,9 +3013,16 @@ extension MeetingCoordinator {
             currentSession = meta
             let sessionId = meta.sessionId
             let snapshot = steeringAnchors
-            Task {
-                _ = try? await store.updateSteeringAnchors(sessionId: sessionId, anchors: snapshot)
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    _ = try await self.store.updateSteeringAnchors(sessionId: sessionId, anchors: snapshot)
+                } catch {
+                    self.showToast("更新关注锚点状态失败：\(error.localizedDescription)", severity: .error)
+                }
             }
+        } else {
+            draftSteeringAnchors = steeringAnchors
         }
         syncSteeringAnchorsToSidebarEngine()
     }
@@ -2955,11 +3036,17 @@ extension MeetingCoordinator {
             currentSession = meta
             let sessionId = meta.sessionId
             let snapshot = steeringAnchors
-            Task {
-                _ = try? await store.updateSteeringAnchors(sessionId: sessionId, anchors: snapshot)
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    _ = try await self.store.updateSteeringAnchors(sessionId: sessionId, anchors: snapshot)
+                } catch {
+                    self.showToast("删除关注锚点失败：\(error.localizedDescription)", severity: .error)
+                }
             }
-        } else if steeringAnchors.isEmpty {
-            hasStandbyAnchorsPending = false
+        } else {
+            draftSteeringAnchors = steeringAnchors
+            hasStandbyAnchorsPending = !steeringAnchors.isEmpty
         }
         syncSteeringAnchorsToSidebarEngine()
     }
@@ -2968,8 +3055,16 @@ extension MeetingCoordinator {
         for meta: SessionMetadata?,
         clearForIsolatedReplay: Bool = false
     ) async {
-        hasStandbyAnchorsPending = false
-        steeringAnchors = clearForIsolatedReplay ? [] : (meta?.steeringAnchors ?? [])
+        if clearForIsolatedReplay {
+            hasStandbyAnchorsPending = false
+            steeringAnchors = []
+        } else if let meta {
+            hasStandbyAnchorsPending = false
+            steeringAnchors = meta.steeringAnchors
+        } else {
+            steeringAnchors = draftSteeringAnchors
+            hasStandbyAnchorsPending = !draftSteeringAnchors.isEmpty
+        }
         await sidebarEngine.setSteeringAnchors(unresolvedSteeringAnchorTexts)
 
         knowledgeIndexGeneration &+= 1

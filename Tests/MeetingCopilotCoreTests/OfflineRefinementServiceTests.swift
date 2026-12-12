@@ -1823,4 +1823,141 @@ struct OfflineRefinementServiceTests {
             #expect(err == .bridgeNotConnected)
         }
     }
+
+    private actor RecordingCommandRunner: CommandRunning {
+        let result: ProcessExecutionResult
+        private(set) var lastExecutable: String?
+        private(set) var lastArguments: [String]?
+        private(set) var lastTimeoutSeconds: TimeInterval?
+
+        init(result: ProcessExecutionResult) {
+            self.result = result
+        }
+
+        func run(
+            executable: String,
+            arguments: [String],
+            timeoutSeconds: TimeInterval
+        ) async -> ProcessExecutionResult {
+            lastExecutable = executable
+            lastArguments = arguments
+            lastTimeoutSeconds = timeoutSeconds
+            return result
+        }
+    }
+
+    @Test("OpenCLIQianwenRecordProvider.checkConnection succeeds on valid JSON list output")
+    func openCLICheckConnectionSuccess() async throws {
+        let runner = RecordingCommandRunner(
+            result: ProcessExecutionResult(
+                exitCode: 0,
+                stdout: "Update available: 1.2.3\n{\"data\":[{\"minutes_id\":\"min_1\"}]}",
+                stderr: ""
+            )
+        )
+        let provider = OpenCLIQianwenRecordProvider(
+            commandRunner: runner,
+            opencliPath: "/opt/homebrew/bin/opencli"
+        )
+        let detail = try await provider.checkConnection()
+        #expect(detail == "opencli 通道正常（/opt/homebrew/bin/opencli）")
+        #expect(await runner.lastExecutable == "/opt/homebrew/bin/opencli")
+        #expect(await runner.lastArguments == ["qianwen-record", "list", "--limit", "1", "-f", "json"])
+        #expect(await runner.lastTimeoutSeconds == 25)
+    }
+
+    @Test("OpenCLIQianwenRecordProvider.checkConnection fails cleanly on non-zero exit (not logged in)")
+    func openCLICheckConnectionNonZeroExit() async throws {
+        let runner = RecordingCommandRunner(
+            result: ProcessExecutionResult(
+                exitCode: 1,
+                stdout: "",
+                stderr: "Error: qianwen cookie missing or not logged in\nPlease login first"
+            )
+        )
+        let provider = OpenCLIQianwenRecordProvider(
+            commandRunner: runner,
+            opencliPath: "/usr/local/bin/opencli"
+        )
+        do {
+            _ = try await provider.checkConnection()
+            Issue.record("Expected commandFailed error on non-zero exit")
+        } catch let err as QianwenRecordError {
+            if case .commandFailed(let command, let exitCode, let detail) = err {
+                #expect(command == "opencli qianwen-record list")
+                #expect(exitCode == 1)
+                #expect(detail.contains("not logged in"))
+            } else {
+                Issue.record("Expected .commandFailed, got \(err)")
+            }
+        }
+    }
+
+    @Test("OpenCLIQianwenRecordProvider.checkConnection rejects non-JSON / login HTML output")
+    func openCLICheckConnectionInvalidJSON() async throws {
+        let runner = RecordingCommandRunner(
+            result: ProcessExecutionResult(
+                exitCode: 0,
+                stdout: "<html><body>Please sign in to Qianwen</body></html>",
+                stderr: ""
+            )
+        )
+        let provider = OpenCLIQianwenRecordProvider(
+            commandRunner: runner,
+            opencliPath: "/usr/local/bin/opencli"
+        )
+        do {
+            _ = try await provider.checkConnection()
+            Issue.record("Expected invalidResponse error on non-JSON stdout")
+        } catch let err as QianwenRecordError {
+            if case .invalidResponse = err {
+                // expected
+            } else {
+                Issue.record("Expected .invalidResponse, got \(err)")
+            }
+        }
+    }
+
+    @Test("OpenCLIQianwenRecordProvider.checkConnection throws opencliNotFound when binary is missing")
+    func openCLICheckConnectionMissingBinary() async throws {
+        let runner = RecordingCommandRunner(
+            result: ProcessExecutionResult(exitCode: 0, stdout: "[]", stderr: "")
+        )
+        let provider = OpenCLIQianwenRecordProvider(
+            commandRunner: runner,
+            opencliPath: nil,
+            binaryResolver: { nil }
+        )
+        do {
+            _ = try await provider.checkConnection()
+            Issue.record("Expected opencliNotFound when binary cannot be resolved")
+        } catch let err as QianwenRecordError {
+            #expect(err == .opencliNotFound)
+        }
+    }
+
+    @Test("OpenCLIQianwenRecordProvider.checkConnection rejects exit-0 business error JSON payloads")
+    func openCLICheckConnectionRejectsBusinessErrorJSON() async throws {
+        let runner = RecordingCommandRunner(
+            result: ProcessExecutionResult(
+                exitCode: 0,
+                stdout: #"{"ok":false,"error":"qianwen session expired"}"#,
+                stderr: ""
+            )
+        )
+        let provider = OpenCLIQianwenRecordProvider(
+            commandRunner: runner,
+            opencliPath: "/usr/local/bin/opencli"
+        )
+        do {
+            _ = try await provider.checkConnection()
+            Issue.record("Expected commandFailed on ok=false JSON payload")
+        } catch let err as QianwenRecordError {
+            if case .commandFailed(_, _, let detail) = err {
+                #expect(detail.contains("session expired"))
+            } else {
+                Issue.record("Expected .commandFailed, got \(err)")
+            }
+        }
+    }
 }

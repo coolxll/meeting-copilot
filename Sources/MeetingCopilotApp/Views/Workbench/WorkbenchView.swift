@@ -8,11 +8,19 @@ import MeetingCopilotCore
 
 @Observable
 @MainActor
-private final class StealthHUDPopoverState {
+final class StealthHUDPopoverState {
     static let shared = StealthHUDPopoverState()
     var isPresented: Bool = false
 
     private init() {}
+}
+
+@MainActor
+internal func isIMEComposing() -> Bool {
+    guard let textView = NSApplication.shared.keyWindow?.firstResponder as? NSTextView else {
+        return false
+    }
+    return textView.hasMarkedText()
 }
 
 enum QRCodeImageHelper {
@@ -52,6 +60,9 @@ public struct WorkbenchView: View {
     @Bindable var coordinator: MeetingCoordinator
     let onOpenSettings: () -> Void
 
+    @FocusState private var isTopTitleFocused: Bool
+    @FocusState private var isHistoryRenameFocused: Bool
+
     public init(coordinator: MeetingCoordinator, onOpenSettings: @escaping () -> Void) {
         self.coordinator = coordinator
         self.onOpenSettings = onOpenSettings
@@ -70,8 +81,8 @@ public struct WorkbenchView: View {
                 topControlBar
                 Divider().overlay(Color.white.opacity(0.09))
 
-                if coordinator.workbenchSessionMode != .newDraft && shouldShowTalkRatioOrCalendarStrip {
-                    talkRatioAndCalendarStrip
+                if coordinator.workbenchSessionMode != .newDraft && shouldShowTalkRatioStrip {
+                    talkRatioStrip
                     Divider().overlay(Color.white.opacity(0.08))
                 }
 
@@ -103,10 +114,11 @@ public struct WorkbenchView: View {
             .clipShape(RoundedRectangle(cornerRadius: outerCornerRadius, style: .continuous))
 
             if let toast = coordinator.toastMessage {
+                let style = toastStyle(for: coordinator.toastSeverity)
                 HStack(spacing: 6) {
-                    Image(systemName: toast.contains("失败") || toast.contains("拦截") ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                    Image(systemName: style.icon)
                         .font(.system(size: 11))
-                        .foregroundStyle(toast.contains("失败") || toast.contains("拦截") ? .orange : .mint)
+                        .foregroundStyle(style.tint)
                     Text(toast)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.white)
@@ -115,7 +127,7 @@ public struct WorkbenchView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(Color.black.opacity(0.9), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.8))
+                .overlay(Capsule().strokeBorder(style.border, lineWidth: 0.85))
                 .padding(.bottom, 12)
                 .padding(.horizontal, 20)
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -128,6 +140,30 @@ public struct WorkbenchView: View {
             if active {
                 StealthHUDPopoverState.shared.isPresented = false
             }
+        }
+        .onChange(of: coordinator.renamingSessionId) { _, newId in
+            if let newId {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    if coordinator.renamingSessionId == newId {
+                        isHistoryRenameFocused = true
+                    }
+                }
+            } else {
+                isHistoryRenameFocused = false
+            }
+        }
+    }
+
+    private func toastStyle(for severity: ToastSeverity) -> (icon: String, tint: Color, border: Color) {
+        switch severity {
+        case .success:
+            return ("checkmark.circle.fill", .mint, Color.mint.opacity(0.45))
+        case .info:
+            return ("info.circle.fill", .cyan, Color.white.opacity(0.22))
+        case .warning:
+            return ("exclamationmark.triangle.fill", .orange, Color.orange.opacity(0.55))
+        case .error:
+            return ("xmark.octagon.fill", .red, Color.red.opacity(0.6))
         }
     }
 
@@ -143,6 +179,31 @@ public struct WorkbenchView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         topControlBarRow
                             .frame(minWidth: proxy.size.width, minHeight: proxy.size.height)
+                            .padding(.trailing, 10)
+                    }
+                    .mask(
+                        HStack(spacing: 0) {
+                            LinearGradient(
+                                colors: [.clear, .black],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .frame(width: 8)
+                            Rectangle().fill(.black)
+                            LinearGradient(
+                                colors: [.black, .clear],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .frame(width: 16)
+                        }
+                    )
+                    .overlay(alignment: .trailing) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.45))
+                            .padding(.trailing, 3)
+                            .allowsHitTesting(false)
                     }
                 }
             }
@@ -198,61 +259,75 @@ public struct WorkbenchView: View {
 
             if mode == .newDraft {
                 Spacer(minLength: 8)
+                aiEgressToggleButton(isNewDraft: true)
             } else {
                 TextField(
                     "输入会议标题…",
                     text: $coordinator.sessionTitleDraft
                 )
-            .textFieldStyle(.plain)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(minWidth: 56, idealWidth: 118, maxWidth: 170)
-            .layoutPriority(0)
-            .onSubmit {
-                Task { await coordinator.commitSessionTitle() }
-            }
-            .help(
-                mode == .newDraft
-                    ? "输入新会议标题（留空则开录时自动命名）"
-                    : "点击直接编辑会议标题，回车保存"
-            )
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white)
+                .focused($isTopTitleFocused)
+                .frame(minWidth: 56, idealWidth: 118, maxWidth: 170)
+                .layoutPriority(0)
+                .onSubmit {
+                    guard !isIMEComposing() else { return }
+                    isTopTitleFocused = false
+                    Task { await coordinator.commitSessionTitle() }
+                }
+                .onExitCommand {
+                    coordinator.suppressNextTopTitleBlurCommit = true
+                    if let committed = coordinator.currentSession?.title {
+                        coordinator.sessionTitleDraft = committed
+                    }
+                    isTopTitleFocused = false
+                }
+                .onChange(of: isTopTitleFocused) { wasFocused, isFocused in
+                    if wasFocused && !isFocused {
+                        if coordinator.suppressNextTopTitleBlurCommit {
+                            coordinator.suppressNextTopTitleBlurCommit = false
+                        } else if coordinator.workbenchSessionMode != .newDraft {
+                            Task { await coordinator.commitSessionTitle() }
+                        }
+                    }
+                }
+                .help("点击直接编辑会议标题，回车或失焦保存，Esc 撤销")
 
-            if mode != .newDraft {
                 ElapsedTimerBadgeView(
                     clock: coordinator.clockState,
                     font: .system(size: 10, weight: .medium, design: .monospaced),
                     color: .white.opacity(0.72)
                 )
                 .fixedSize()
-            }
 
-            // Scenario picker (scoped to new-draft default or current session)
-            Menu {
-                ForEach(ScenarioProfile.allCases) { profile in
-                    Button {
-                        Task { await coordinator.updateScenario(profile) }
-                    } label: {
-                        Label(
-                            profile.displayName,
-                            systemImage: coordinator.activeScenario == profile ? "checkmark" : "circle"
-                        )
+                // Scenario picker (scoped to current session)
+                Menu {
+                    ForEach(ScenarioProfile.allCases) { profile in
+                        Button {
+                            Task { await coordinator.updateScenario(profile) }
+                        } label: {
+                            Label(
+                                profile.displayName,
+                                systemImage: coordinator.activeScenario == profile ? "checkmark" : "circle"
+                            )
+                        }
                     }
+                } label: {
+                    Text(coordinator.activeScenario.displayName)
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(1)
+                        .foregroundStyle(.white.opacity(0.88))
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.1), in: Capsule())
                 }
-            } label: {
-                Text(coordinator.activeScenario.displayName)
-                    .font(.system(size: 10, weight: .medium))
-                    .lineLimit(1)
-                    .foregroundStyle(.white.opacity(0.88))
-                    .padding(.horizontal, 5.5)
-                    .padding(.vertical, 3)
-                    .background(Color.white.opacity(0.1), in: Capsule())
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("切换会议场景预设（当前：\(coordinator.activeScenario.displayName)）")
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("切换会议场景预设（当前：\(coordinator.activeScenario.displayName)）")
 
-            // Recording Mode + Microphone Selector (only for New Draft & Live Recording/Paused; hidden in Archived History & Replay)
-            if mode == .newDraft || (mode == .live && !coordinator.isReplaySimulating) {
+                // Recording Mode + Microphone Selector (only for Live Recording/Paused; hidden in Archived History & Replay)
+                if mode == .live && !coordinator.isReplaySimulating {
                 Menu {
                     Button {
                         if coordinator.activeRecordingMode != .dual {
@@ -381,34 +456,7 @@ public struct WorkbenchView: View {
             .help("添加人工微书签 (⌥B)")
 
             // 「本场关闭 AI 外发」Privacy Toggle (highlighted prominently in red/amber when active)
-            Button {
-                coordinator.toggleAIEgressDisabled()
-            } label: {
-                HStack(spacing: 2) {
-                    Image(systemName: coordinator.aiEgressDisabled ? "shield.slash.fill" : "shield")
-                        .font(.system(size: 10))
-                    Text(coordinator.aiEgressDisabled ? "已禁 AI 外发" : "关外发")
-                        .font(.system(size: 10, weight: .semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(coordinator.aiEgressDisabled ? .white : .white.opacity(0.7))
-                .padding(.horizontal, 5.5)
-                .padding(.vertical, 3.5)
-                .background(
-                    coordinator.aiEgressDisabled ? Color.red.opacity(0.78) : Color.white.opacity(0.07),
-                    in: Capsule()
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(
-                            coordinator.aiEgressDisabled ? Color.orange.opacity(0.9) : Color.white.opacity(0.12),
-                            lineWidth: 0.8
-                        )
-                )
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help("本场关闭 AI 外发：暂停右侧栏与远端问答，仅保留录字与本地 Agent 交接")
+            aiEgressToggleButton(isNewDraft: false)
             }
 
             // Stealth Opacity & Click-Through Teleprompter Popover (v1.7)
@@ -522,6 +570,43 @@ public struct WorkbenchView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
+    }
+
+    private func aiEgressToggleButton(isNewDraft: Bool) -> some View {
+        Button {
+            coordinator.toggleAIEgressDisabled()
+        } label: {
+            HStack(spacing: 2) {
+                Image(systemName: coordinator.aiEgressDisabled ? "shield.slash.fill" : "shield")
+                    .font(.system(size: 10))
+                Text(coordinator.aiEgressDisabled ? "已禁 AI 外发" : "关外发")
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(coordinator.aiEgressDisabled ? .white : .white.opacity(0.7))
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 3.5)
+            .background(
+                coordinator.aiEgressDisabled ? Color.red.opacity(0.78) : Color.white.opacity(0.07),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        coordinator.aiEgressDisabled ? Color.orange.opacity(0.9) : Color.white.opacity(0.12),
+                        lineWidth: 0.8
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help(
+            isNewDraft
+                ? (coordinator.aiEgressDisabled
+                    ? "已预设开录后关闭 AI 外发（点击恢复允许云端 AI 与听悟）"
+                    : "开录前预设关闭 AI 外发：开录后仅保留录字与本地 Agent 交接")
+                : "本场关闭 AI 外发：暂停右侧栏与远端问答，仅保留录字与本地 Agent 交接"
+        )
     }
 
     // MARK: - v1.7 Stealth Opacity, Click-Through, Second-Screen QR, Talk Ratio & Calendar Prefill
@@ -779,20 +864,11 @@ public struct WorkbenchView: View {
         .frame(width: 296)
     }
 
-    private var visibleCalendarMeetingForStrip: UpcomingCalendarMeeting? {
-        guard coordinator.workbenchSessionMode == .newDraft else { return nil }
-        guard let meeting = coordinator.activeUpcomingCalendarMeeting,
-              meeting.endDate > Date() else {
-            return nil
-        }
-        return meeting
+    private var shouldShowTalkRatioStrip: Bool {
+        coordinator.talkRatioSnapshot.hasSpeech
     }
 
-    private var shouldShowTalkRatioOrCalendarStrip: Bool {
-        coordinator.talkRatioSnapshot.hasSpeech || visibleCalendarMeetingForStrip != nil
-    }
-
-    private var talkRatioAndCalendarStrip: some View {
+    private var talkRatioStrip: some View {
         let snapshot = coordinator.talkRatioSnapshot
         let meFraction = CGFloat(min(100, max(0, snapshot.mePercent))) / 100.0
 
@@ -843,32 +919,6 @@ public struct WorkbenchView: View {
             }
 
             Spacer(minLength: 6)
-
-            if let meeting = visibleCalendarMeetingForStrip {
-                HStack(spacing: 6) {
-                    Text("📅 即将开始：\(meeting.title)")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.cyan.opacity(0.92))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Button("采用标题") {
-                        coordinator.applyCalendarPrefillTitle()
-                    }
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Color.cyan.opacity(0.28), in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.cyan.opacity(0.6), lineWidth: 0.7)
-                    )
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .help("一键将日程标题「\(meeting.title)」填入当前会议标题")
-                }
-            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 4.5)
@@ -921,26 +971,51 @@ public struct WorkbenchView: View {
                         }
                     }
 
-                    readinessStatusChip(
-                        text: "🗣 实时转写 · \(coordinator.realtimeASRReadinessLabel)",
-                        isReady: coordinator.isRealtimeASRConfigured,
-                        emphasizedWarning: !coordinator.isRealtimeASRConfigured,
-                        helpText: "点击打开「音频与转写」设置配置实时语音转写引擎"
-                    ) {
-                        coordinator.selectedSettingsTab = .audioAndASR
-                        onOpenSettings()
+                    if coordinator.config.recordingMode == .dual && !coordinator.settingsDraft.isScreenCaptureAuthorized {
+                        readinessStatusChip(
+                            text: "🖥 系统录屏 · 未授权",
+                            isReady: false,
+                            emphasizedWarning: true,
+                            helpText: "双轨录制需要系统「录屏与系统录音」权限，点击打开系统隐私设置"
+                        ) {
+                            coordinator.openScreenRecordingPrivacySystemSettings()
+                        }
                     }
 
-                    readinessStatusChip(
-                        text: coordinator.isAnyAIEngineReady
-                            ? "✨ AI 卡片与问答 · 已就绪"
-                            : "✨ AI 卡片与问答 · 未配置模型（卡片/问答暂不可用）",
-                        isReady: coordinator.isAnyAIEngineReady,
-                        emphasizedWarning: !coordinator.isAnyAIEngineReady,
-                        helpText: "点击配置轻量 API（推荐 DeepSeek Flash）、本地 CLI 引擎或配对 Chrome 伴侣插件"
-                    ) {
-                        coordinator.selectedSettingsTab = .aiSidebar
-                        onOpenSettings()
+                    if !coordinator.aiEgressDisabled {
+                        readinessStatusChip(
+                            text: "🗣 实时转写 · \(coordinator.realtimeASRReadinessLabel)",
+                            isReady: coordinator.isRealtimeASRConfigured,
+                            emphasizedWarning: !coordinator.isRealtimeASRConfigured,
+                            helpText: "点击打开「音频与转写」设置配置或实测实时语音转写引擎"
+                        ) {
+                            coordinator.selectedSettingsTab = .audioAndASR
+                            onOpenSettings()
+                        }
+
+                        readinessStatusChip(
+                            text: coordinator.isAnyAIEngineReady
+                                ? "✨ AI 卡片与问答 · 已就绪"
+                                : "✨ AI 卡片与问答 · 未配置模型（卡片/问答暂不可用）",
+                            isReady: coordinator.isAnyAIEngineReady,
+                            emphasizedWarning: !coordinator.isAnyAIEngineReady,
+                            helpText: "点击配置轻量 API（推荐 DeepSeek Flash）、本地 CLI 引擎或配对 Chrome 伴侣插件"
+                        ) {
+                            coordinator.selectedSettingsTab = .aiSidebar
+                            onOpenSettings()
+                        }
+                    }
+
+                    if !coordinator.failedHotKeys.isEmpty {
+                        readinessStatusChip(
+                            text: "⌨️ 热键冲突 (\(coordinator.failedHotKeys.count))",
+                            isReady: false,
+                            emphasizedWarning: true,
+                            helpText: "以下全局热键被其他应用占用：\(coordinator.failedHotKeys.joined(separator: "、"))"
+                        ) {
+                            coordinator.selectedSettingsTab = .storageAndPrivacy
+                            onOpenSettings()
+                        }
                     }
                 }
             }
@@ -948,13 +1023,7 @@ public struct WorkbenchView: View {
 
             HStack(spacing: 6) {
                 Button {
-                    if !coordinator.isAnyAIEngineReady {
-                        coordinator.selectedSettingsTab = .aiSidebar
-                    } else if !coordinator.isMicrophoneReady
-                        || coordinator.isActiveMicrophoneLikelyVirtualOrRemote
-                        || !coordinator.isRealtimeASRConfigured {
-                        coordinator.selectedSettingsTab = .audioAndASR
-                    }
+                    coordinator.selectedSettingsTab = coordinator.pendingReadinessItems.first?.targetTab ?? .audioAndASR
                     onOpenSettings()
                 } label: {
                     Text("去配置")
@@ -966,7 +1035,7 @@ public struct WorkbenchView: View {
                         .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.7))
                 }
                 .buttonStyle(.plain)
-                .help("打开偏好设置完成 AI 模型、转写与麦克风配置")
+                .help("打开偏好设置完成待检查项配置")
 
                 if !coordinator.isReplaySimulating && !coordinator.isSessionActive {
                     Button {
@@ -994,8 +1063,9 @@ public struct WorkbenchView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.55))
-                        .frame(width: 18, height: 18)
+                        .frame(minWidth: 18, minHeight: 18)
                         .background(Color.white.opacity(0.06), in: Circle())
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("暂时隐藏就绪引导条（配置完成后会自动消失）")
@@ -1240,26 +1310,8 @@ public struct WorkbenchView: View {
             }
 
         case .newDraft:
-            Button {
-                Task { await coordinator.startNewSession() }
-            } label: {
-                HStack(spacing: 3.5) {
-                    Image(systemName: "record.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.red)
-                    Text("开录")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .lineLimit(1)
-                        .foregroundStyle(.white)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(Color.red.opacity(0.26), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.red.opacity(0.6), lineWidth: 0.7))
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help("开始新会议录制")
+            // `.newDraft` renders its primary start CTA inside `NewMeetingSetupView`.
+            EmptyView()
 
         case .archivedHistory:
             Menu {
@@ -1273,11 +1325,13 @@ public struct WorkbenchView: View {
                     Task { await coordinator.generatePostMeetingSummaryAndArchive() }
                 } label: {
                     Label(
-                        coordinator.isGeneratingSummary ? "正在生成复盘总结…" : "生成复盘总结",
+                        coordinator.aiEgressDisabled
+                            ? "生成复盘总结（已禁 AI 外发）"
+                            : (coordinator.isGeneratingSummary ? "正在生成复盘总结…" : "生成复盘总结"),
                         systemImage: "doc.text.magnifyingglass"
                     )
                 }
-                .disabled(coordinator.isGeneratingSummary)
+                .disabled(coordinator.isGeneratingSummary || coordinator.aiEgressDisabled)
 
                 Divider()
 
@@ -1385,7 +1439,7 @@ public struct WorkbenchView: View {
                     Image(systemName: "doc.text.fill")
                         .font(.system(size: 10))
                         .foregroundStyle(.cyan)
-                    Text("会前资料 (\(coordinator.activeContextFiles.count))")
+                    Text("参考文档 (\(coordinator.activeContextFiles.count))")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.white.opacity(0.88))
 
@@ -1407,7 +1461,7 @@ public struct WorkbenchView: View {
             .popover(isPresented: $coordinator.showContextFilesPopover, arrowEdge: .bottom) {
                 contextFilesPopoverContent
             }
-            .help("挂载会前纯文本 / Markdown / 源码参考资料（默认 24,000 字总预算）")
+            .help("挂载纯文本 / Markdown / 源码参考文档（默认 24,000 字总预算）")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5.5)
@@ -1436,12 +1490,15 @@ public struct WorkbenchView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 8, weight: .bold))
                     .foregroundStyle(.white.opacity(0.55))
+                    .frame(minWidth: 18, minHeight: 18)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("移除绑定目录：\(path)")
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 2.5)
+        .padding(.leading, 7)
+        .padding(.trailing, 3)
+        .padding(.vertical, 1.5)
         .background(
             isPrimary ? Color.indigo.opacity(0.24) : Color.white.opacity(0.08),
             in: Capsule()
@@ -1456,7 +1513,7 @@ public struct WorkbenchView: View {
     private var contextFilesPopoverContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("会前挂载纯文本资料")
+                Text("参考文档（会前纯文本资料）")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
                 Button("+ 添加文件…") {
@@ -1477,7 +1534,7 @@ public struct WorkbenchView: View {
                     }
                     Spacer()
                     if coordinator.knowledgeIndexedChunkCount > 0 {
-                        Text("RAG \(String(coordinator.knowledgeIndexedChunkCount))段")
+                        Text("已索引 \(String(coordinator.knowledgeIndexedChunkCount)) 段")
                             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(.cyan)
                     }
@@ -1490,7 +1547,7 @@ public struct WorkbenchView: View {
             }
 
             if coordinator.activeContextFiles.isEmpty {
-                Text("尚未挂载任何文件（支持 .md / .txt / .json / 源码文件，零录屏权限）。")
+                Text("尚未挂载任何参考文档（支持 .md / .txt / .json / 源码文件，零录屏权限）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 6)
@@ -1516,6 +1573,8 @@ public struct WorkbenchView: View {
                                 } label: {
                                     Image(systemName: "minus.circle.fill")
                                         .foregroundStyle(.secondary)
+                                        .frame(minWidth: 18, minHeight: 18)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -1586,14 +1645,29 @@ public struct WorkbenchView: View {
                     if coordinator.isRightSidebarVisible {
                         // Draggable vertical split handle (parent coordinate space prevents drag feedback jitter)
                         Rectangle()
-                            .fill(Color.white.opacity(0.11))
+                            .fill(Color.white.opacity(coordinator.isHoveringSplitDivider ? 0.18 : 0.11))
                             .frame(width: 5)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 1)
-                                    .fill(Color.white.opacity(0.26))
+                                    .fill(Color.white.opacity(coordinator.isHoveringSplitDivider ? 0.5 : 0.26))
                                     .frame(width: 1.5, height: 32)
                             )
                             .contentShape(Rectangle())
+                            .onHover { hovering in
+                                if hovering && !coordinator.isHoveringSplitDivider {
+                                    coordinator.isHoveringSplitDivider = true
+                                    NSCursor.resizeLeftRight.push()
+                                } else if !hovering && coordinator.isHoveringSplitDivider {
+                                    coordinator.isHoveringSplitDivider = false
+                                    NSCursor.pop()
+                                }
+                            }
+                            .onDisappear {
+                                if coordinator.isHoveringSplitDivider {
+                                    coordinator.isHoveringSplitDivider = false
+                                    NSCursor.pop()
+                                }
+                            }
                             .gesture(
                                 DragGesture(minimumDistance: 2, coordinateSpace: .named("workbenchSplitSpace"))
                                     .onChanged { value in
@@ -1658,7 +1732,8 @@ public struct WorkbenchView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.68))
-                        .frame(width: 20, height: 20)
+                        .frame(minWidth: 20, minHeight: 20)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("关闭会话抽屉")
@@ -1675,7 +1750,7 @@ public struct WorkbenchView: View {
                     Task { await coordinator.prepareNewSessionDraft() }
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "plus.circle.fill")
+                        Image(systemName: isNewDraft ? "checkmark.circle.fill" : "plus.circle.fill")
                             .font(.system(size: 12))
                             .foregroundStyle(isLive ? .white.opacity(0.32) : .mint)
                         Text(isNewDraft ? "新建会议 · 准备中" : "新建会议")
@@ -1685,7 +1760,7 @@ public struct WorkbenchView: View {
                         Spacer()
                         Text("⌘N")
                             .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(isLive ? .white.opacity(0.25) : .white.opacity(0.55))
+                            .foregroundStyle((isLive || isNewDraft) ? .white.opacity(0.25) : .white.opacity(0.55))
                             .padding(.horizontal, 4.5)
                             .padding(.vertical, 1)
                             .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
@@ -1705,8 +1780,12 @@ public struct WorkbenchView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(isLive)
-                .help(isLive ? "请先停止当前录制或演练，再新建会议" : "切换到空白新建会议草稿 (⌘N)")
+                .disabled(isLive || isNewDraft)
+                .help(
+                    isLive
+                        ? "请先停止当前录制或演练，再新建会议"
+                        : (isNewDraft ? "当前已处于新建会议准备页" : "切换到空白新建会议草稿 (⌘N)")
+                )
 
                 // Compact Search Input
                 HStack(spacing: 5) {
@@ -1724,6 +1803,8 @@ public struct WorkbenchView: View {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.white.opacity(0.5))
+                                .frame(minWidth: 18, minHeight: 18)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help("清空搜索")
@@ -1895,6 +1976,7 @@ public struct WorkbenchView: View {
                         .textFieldStyle(.plain)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.white)
+                        .focused($isHistoryRenameFocused)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3.5)
                         .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -1903,7 +1985,12 @@ public struct WorkbenchView: View {
                                 .strokeBorder(Color.cyan.opacity(0.55), lineWidth: 0.7)
                         )
                         .onSubmit {
+                            guard !isIMEComposing() else { return }
                             Task { await coordinator.commitRenamingSession(session.sessionId) }
+                        }
+                        .onExitCommand {
+                            isHistoryRenameFocused = false
+                            coordinator.cancelRenamingSession()
                         }
 
                     Button("保存") {
@@ -1917,6 +2004,7 @@ public struct WorkbenchView: View {
                     .buttonStyle(.plain)
 
                     Button("取消") {
+                        isHistoryRenameFocused = false
                         coordinator.cancelRenamingSession()
                     }
                     .font(.system(size: 9.5, weight: .medium))
@@ -1926,6 +2014,10 @@ public struct WorkbenchView: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 5)
                 .background(Color.cyan.opacity(0.1), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .onExitCommand {
+                    isHistoryRenameFocused = false
+                    coordinator.cancelRenamingSession()
+                }
             }
 
             if isConfirmingDelete {

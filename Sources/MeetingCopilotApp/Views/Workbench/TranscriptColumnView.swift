@@ -55,23 +55,46 @@ public struct TranscriptColumnView: View {
 
             if coordinator.isTextSelectionMode {
                 VStack(spacing: 0) {
-                    SelectableTranscriptTextView(
-                        segments: coordinator.visibleSegments,
-                        bookmarks: coordinator.bookmarks,
-                        sessionStartedAt: coordinator.currentSession?.startedAt ?? Date(timeIntervalSince1970: 0),
-                        transcriptRevision: coordinator.transcriptRevision,
-                        preFilteredVisibleSegments: true,
-                        isAutoScrollEnabled: coordinator.isAutoScrollEnabled,
-                        scrollJumpRequest: coordinator.scrollJumpRequest,
-                        highlightedSequenceRange: coordinator.highlightedSequenceRange,
-                        selectionClearToken: coordinator.selectionClearToken,
-                        onSelectionChanged: { selection in
-                            coordinator.setDragTextSelection(selection)
-                        },
-                        onUserScrolledManually: {
-                            coordinator.isAutoScrollEnabled = false
+                    if !recoverableSegmentsForCurrentSession.isEmpty {
+                        textModeRecoverableStrip
+                        Divider().overlay(Color.orange.opacity(0.22))
+                    }
+
+                    ZStack(alignment: .bottomTrailing) {
+                        SelectableTranscriptTextView(
+                            segments: coordinator.visibleSegments,
+                            bookmarks: coordinator.bookmarks,
+                            sessionStartedAt: coordinator.currentSession?.startedAt ?? Date(timeIntervalSince1970: 0),
+                            transcriptRevision: coordinator.transcriptRevision,
+                            preFilteredVisibleSegments: true,
+                            isAutoScrollEnabled: coordinator.isAutoScrollEnabled,
+                            scrollJumpRequest: coordinator.scrollJumpRequest,
+                            highlightedSequenceRange: coordinator.highlightedSequenceRange,
+                            selectionClearToken: coordinator.selectionClearToken,
+                            onSelectionChanged: { selection in
+                                coordinator.setDragTextSelection(selection)
+                            },
+                            onUserScrolledManually: {
+                                coordinator.isAutoScrollEnabled = false
+                            }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        if !coordinator.isAutoScrollEnabled && !coordinator.visibleSegments.isEmpty {
+                            Button {
+                                coordinator.enableAutoScroll()
+                            } label: {
+                                Label("回到底部", systemImage: "arrow.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.blue.opacity(0.85), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(10)
                         }
-                    )
+                    }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if !coordinator.sortedLiveDraftCaptions.isEmpty {
@@ -97,6 +120,9 @@ public struct TranscriptColumnView: View {
             }
         }
         .animation(.easeInOut(duration: 0.16), value: coordinator.hasSelection)
+        .sheet(isPresented: speakerRenameSheetBinding) {
+            speakerRenamePopoverContent
+        }
         .onChange(of: coordinator.showBookmarkBar, initial: true) { _, shown in
             if shown {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -122,8 +148,93 @@ public struct TranscriptColumnView: View {
                 }
             } else {
                 isSpeakerRenameFocused = false
+                coordinator.renamePresentedAsSheet = false
             }
         }
+    }
+
+    private var speakerRenamePopoverBinding: Binding<Bool> {
+        Binding(
+            get: { coordinator.showSpeakerRenamePopover && !coordinator.renamePresentedAsSheet },
+            set: { newValue in
+                if !newValue && !coordinator.renamePresentedAsSheet {
+                    coordinator.showSpeakerRenamePopover = false
+                }
+            }
+        )
+    }
+
+    private var speakerRenameSheetBinding: Binding<Bool> {
+        Binding(
+            get: { coordinator.showSpeakerRenamePopover && coordinator.renamePresentedAsSheet },
+            set: { newValue in
+                if !newValue && coordinator.renamePresentedAsSheet {
+                    coordinator.showSpeakerRenamePopover = false
+                    coordinator.renamePresentedAsSheet = false
+                }
+            }
+        )
+    }
+
+    private var recoverableSegmentsForCurrentSession: [TranscriptSegment] {
+        coordinator.segments.filter { seg in
+            seg.status == .failed
+                || ((seg.status == .pending || seg.status == .transcribing) && !coordinator.isSessionActive)
+        }
+    }
+
+    private var textModeRecoverableStrip: some View {
+        let recoverable = recoverableSegmentsForCurrentSession
+        let count = recoverable.count
+        return HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(.orange)
+
+            if count == 1, let seg = recoverable.first {
+                let startedAt = coordinator.currentSession?.startedAt ?? Date()
+                let clock = MeetingCoding.formatClockTime(startedAt: startedAt, offsetSec: seg.startOffsetSec)
+                let reason = seg.status == .failed
+                    ? (seg.errorMessage ?? "网络异常")
+                    : (seg.status == .pending ? "待补传片段" : "转写中断")
+                Text("[\(clock)] 有 1 个片段转写失败/中断（\(reason)）")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.orange.opacity(0.95))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Button("重试") {
+                    Task { await coordinator.retrySegment(seg.chunkId) }
+                }
+                .font(.system(size: 9.5, weight: .semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            } else {
+                Text("有 \(count) 个片段转写失败或中断（划词模式仅展示已完成句子）")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.orange.opacity(0.95))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Button("重试全部") {
+                    Task { await coordinator.retryFailedChunks() }
+                }
+                .font(.system(size: 9.5, weight: .semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            Button("选块查看") {
+                coordinator.toggleTextSelectionMode(false)
+            }
+            .font(.system(size: 9.5, weight: .medium))
+            .foregroundStyle(.white.opacity(0.75))
+            .buttonStyle(.plain)
+            .fixedSize()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5.5)
+        .background(Color.orange.opacity(0.12))
     }
 
     // MARK: - Sub-Header
@@ -150,12 +261,13 @@ public struct TranscriptColumnView: View {
             }
 
             if coordinator.isEchoGuardEffective {
-                Text("Echo Guard")
+                Text("回声抑制")
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(.teal)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
                     .background(Color.teal.opacity(0.16), in: Capsule())
+                    .help("已启用回声抑制，自动过滤扬声器串音")
             }
 
             // Dual Selection Mode Switcher: Block (Click / Shift / Cmd) vs Text Drag
@@ -225,7 +337,7 @@ public struct TranscriptColumnView: View {
         let displayName: String
         let track: SpeakerTrack
         let rawSpeakerLabel: String?
-        var id: String { displayName }
+        var id: String { "\(track.rawValue):\(rawSpeakerLabel ?? displayName)" }
     }
 
     private var distinctSpeakerChips: [SpeakerChipItem] {
@@ -233,7 +345,8 @@ public struct TranscriptColumnView: View {
         var items: [SpeakerChipItem] = []
         for seg in coordinator.visibleSegments {
             let displayName = seg.effectiveSpeakerDisplayName
-            guard seen.insert(displayName).inserted else { continue }
+            let stableKey = "\(seg.speaker.rawValue):\(seg.speakerLabel ?? displayName)"
+            guard seen.insert(stableKey).inserted else { continue }
             items.append(
                 SpeakerChipItem(
                     displayName: displayName,
@@ -247,7 +360,7 @@ public struct TranscriptColumnView: View {
 
     private var headerWithSpeakerChips: some View {
         let chips = distinctSpeakerChips
-        let showChips = chips.count > 1 || chips.contains(where: { $0.track == .remote })
+        let showChips = !chips.isEmpty
         return VStack(spacing: 0) {
             columnHeader
             if showChips {
@@ -255,7 +368,7 @@ public struct TranscriptColumnView: View {
                 speakerChipsBar(chips)
             }
         }
-        .popover(isPresented: $coordinator.showSpeakerRenamePopover, arrowEdge: .bottom) {
+        .popover(isPresented: speakerRenamePopoverBinding, arrowEdge: .bottom) {
             speakerRenamePopoverContent
         }
     }
@@ -275,6 +388,7 @@ public struct TranscriptColumnView: View {
                             speakerLabel: chip.rawSpeakerLabel
                         )
                         Button {
+                            coordinator.renamePresentedAsSheet = false
                             coordinator.beginSpeakerRename(forLabel: chip.displayName)
                         } label: {
                             HStack(spacing: 3.5) {
@@ -319,8 +433,11 @@ public struct TranscriptColumnView: View {
                 .textFieldStyle(.roundedBorder)
                 .focused($isSpeakerRenameFocused)
                 .onSubmit {
-                    guard canCommit else { return }
+                    guard !isIMEComposing(), canCommit else { return }
                     coordinator.commitSpeakerRename()
+                }
+                .onExitCommand {
+                    coordinator.showSpeakerRenamePopover = false
                 }
 
             if let meeting = coordinator.activeUpcomingCalendarMeeting,
@@ -372,6 +489,9 @@ public struct TranscriptColumnView: View {
         }
         .padding(14)
         .frame(width: 310)
+        .onExitCommand {
+            coordinator.showSpeakerRenamePopover = false
+        }
     }
 
     // MARK: - Block-Selectable Chronological Transcript (`LazyVStack` + `ScrollViewReader`)
@@ -390,10 +510,76 @@ public struct TranscriptColumnView: View {
         return "\(items.count):\(coordinator.visibleSegments.count):\(lastSeg?.chunkId ?? ""):\(lastSeg?.text.count ?? 0):\(lastBm?.id ?? ""):\(draftSig)"
     }
 
+    private struct BlockScrollMetrics: Equatable, Sendable {
+        let offsetY: Int
+        let contentHeight: Int
+        let containerHeight: Int
+
+        var isScrollable: Bool {
+            contentHeight > containerHeight + 12
+        }
+
+        var distanceFromBottom: Int {
+            max(0, contentHeight - (offsetY + containerHeight))
+        }
+    }
+
+    private func handleBlockScrollMetricsChange(old: BlockScrollMetrics, new: BlockScrollMetrics) {
+        guard new.isScrollable else { return }
+        let now = Date()
+        if new.offsetY < old.offsetY - 2 && new.distanceFromBottom > 28 {
+            if coordinator.isAutoScrollEnabled && now >= coordinator.suppressAutoDisableUntil {
+                coordinator.isAutoScrollEnabled = false
+            }
+        } else if new.offsetY > old.offsetY + 2 && new.distanceFromBottom <= 16 {
+            if !coordinator.isAutoScrollEnabled && now >= coordinator.suppressAutoResumeUntil {
+                coordinator.isAutoScrollEnabled = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func blockTranscriptScrollContainer<Content: View>(
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        if #available(macOS 15.0, *) {
+            ScrollView {
+                content()
+            }
+            .onScrollGeometryChange(for: BlockScrollMetrics.self) { geometry in
+                BlockScrollMetrics(
+                    offsetY: Int(geometry.visibleRect.minY.rounded()),
+                    contentHeight: Int(geometry.contentSize.height.rounded()),
+                    containerHeight: Int(geometry.visibleRect.height.rounded())
+                )
+            } action: { oldValue, newValue in
+                handleBlockScrollMetricsChange(old: oldValue, new: newValue)
+            }
+        } else {
+            ScrollView {
+                content()
+                    .background(
+                        BlockScrollViewObserver(
+                            onUserScrolledUp: {
+                                if coordinator.isAutoScrollEnabled && Date() >= coordinator.suppressAutoDisableUntil {
+                                    coordinator.isAutoScrollEnabled = false
+                                }
+                            },
+                            onUserReachedBottom: {
+                                if !coordinator.isAutoScrollEnabled && Date() >= coordinator.suppressAutoResumeUntil {
+                                    coordinator.isAutoScrollEnabled = true
+                                }
+                            }
+                        )
+                    )
+            }
+        }
+    }
+
     private var blockSelectableTranscriptList: some View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
-                ScrollView {
+                blockTranscriptScrollContainer {
                     LazyVStack(alignment: .leading, spacing: 5) {
                         if timelineItems.isEmpty && coordinator.sortedLiveDraftCaptions.isEmpty {
                             emptyTranscriptPlaceholder
@@ -418,15 +604,9 @@ public struct TranscriptColumnView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                 }
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 5).onChanged { _ in
-                        if coordinator.isAutoScrollEnabled {
-                            coordinator.isAutoScrollEnabled = false
-                        }
-                    }
-                )
                 .onChange(of: scrollToken) { _, _ in
                     if coordinator.isAutoScrollEnabled {
+                        coordinator.suppressAutoDisableUntil = Date().addingTimeInterval(0.35)
                         withAnimation(.easeOut(duration: 0.18)) {
                             proxy.scrollTo("transcript_bottom_anchor", anchor: .bottom)
                         }
@@ -443,6 +623,7 @@ public struct TranscriptColumnView: View {
                         targetId = nil
                     }
                     if let targetId {
+                        coordinator.suppressAutoResumeUntil = Date().addingTimeInterval(0.45)
                         withAnimation(.easeInOut(duration: 0.25)) {
                             proxy.scrollTo(targetId, anchor: .center)
                         }
@@ -451,6 +632,7 @@ public struct TranscriptColumnView: View {
 
                 if !coordinator.isAutoScrollEnabled && !timelineItems.isEmpty {
                     Button {
+                        coordinator.suppressAutoDisableUntil = Date().addingTimeInterval(0.35)
                         coordinator.enableAutoScroll()
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo("transcript_bottom_anchor", anchor: .bottom)
@@ -474,66 +656,8 @@ public struct TranscriptColumnView: View {
     private var emptyTranscriptPlaceholder: some View {
         switch coordinator.workbenchSessionMode {
         case .newDraft:
-            VStack(spacing: 10) {
-                Image(systemName: "waveform.badge.plus")
-                    .font(.system(size: 24, weight: .light))
-                    .foregroundStyle(.mint.opacity(0.82))
-
-                Text("新会议准备就绪")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.88))
-
-                Text("填写标题或挂接参考资料后点击顶部「开录」，双轨转写与 ⌥B 微书签将实时呈现于此。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.48))
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 320)
-
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await coordinator.startNewSession() }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "record.circle.fill")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.red)
-                            Text("开始录制")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5.5)
-                        .background(Color.red.opacity(0.24), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.red.opacity(0.55), lineWidth: 0.7))
-                    }
-                    .buttonStyle(.plain)
-
-                    if !coordinator.recentSessions.isEmpty {
-                        Button {
-                            if !coordinator.showHistoryDrawer {
-                                coordinator.toggleHistoryDrawer()
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "clock.arrow.circlepath")
-                                    .font(.system(size: 10.5))
-                                Text("浏览历史会议 (\(coordinator.recentSessions.count))")
-                                    .font(.system(size: 11, weight: .medium))
-                            }
-                            .foregroundStyle(.white.opacity(0.84))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5.5)
-                            .background(Color.white.opacity(0.08), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.7))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.top, 2)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 48)
-            .padding(.horizontal, 16)
+            // `.newDraft` renders `NewMeetingSetupView` in `WorkbenchView`.
+            EmptyView()
 
         case .live:
             VStack(spacing: 6) {
@@ -580,6 +704,7 @@ public struct TranscriptColumnView: View {
                 .padding(.top, 1.5)
 
             Button {
+                coordinator.renamePresentedAsSheet = true
                 coordinator.beginSpeakerRename(forLabel: seg.effectiveSpeakerDisplayName)
             } label: {
                 Text(seg.effectiveSpeakerDisplayName)
@@ -664,6 +789,7 @@ public struct TranscriptColumnView: View {
         }
         .contextMenu {
             Button {
+                coordinator.renamePresentedAsSheet = true
                 coordinator.beginSpeakerRename(forLabel: seg.effectiveSpeakerDisplayName)
             } label: {
                 Label("重命名发言人「\(seg.effectiveSpeakerDisplayName)」…", systemImage: "person.text.rectangle")
@@ -700,8 +826,8 @@ public struct TranscriptColumnView: View {
 
     private func selectionActionBar(selection: TranscriptSelection) -> some View {
         let seqLabel = selection.sequenceStart == selection.sequenceEnd
-            ? "seq \(selection.sequenceStart)"
-            : "seq \(selection.sequenceStart)–\(selection.sequenceEnd)"
+            ? "第 \(selection.sequenceStart) 句"
+            : "第 \(selection.sequenceStart)–\(selection.sequenceEnd) 句"
         let preview = selection.selectedText
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -712,7 +838,7 @@ public struct TranscriptColumnView: View {
                 Image(systemName: "text.quote")
                     .font(.system(size: 10))
                     .foregroundStyle(.cyan)
-                Text("已选 \(seqLabel) · \(selection.selectedText.count)字")
+                Text("已选\(seqLabel) · \(selection.selectedText.count)字")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(.cyan)
                 Text(preview)
@@ -727,9 +853,11 @@ public struct TranscriptColumnView: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 12))
                         .foregroundStyle(.white.opacity(0.55))
+                        .frame(minWidth: 18, minHeight: 18)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("取消选中")
+                .help("取消选中 (Esc)")
             }
 
             // Fast action buttons row 1: AI Actions + Agent Handoffs
@@ -872,12 +1000,16 @@ public struct TranscriptColumnView: View {
 
             // Single-line optional follow-up input (Return sends immediately)
             HStack(spacing: 6) {
-                TextField("补充追问（留空直接发送）…", text: $coordinator.followUpDraft)
+                TextField("补充追问（留空直接发送，Esc 取消选中）…", text: $coordinator.followUpDraft)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
                     .foregroundStyle(.white)
                     .onSubmit {
+                        guard !isIMEComposing() else { return }
                         Task { await coordinator.performSelectionAction(.askAI) }
+                    }
+                    .onExitCommand {
+                        coordinator.clearSelection()
                     }
 
                 Button {
@@ -904,6 +1036,9 @@ public struct TranscriptColumnView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
         .background(Color(nsColor: NSColor(calibratedWhite: 0.11, alpha: 0.96)))
+        .onExitCommand {
+            coordinator.clearSelection()
+        }
     }
 
     private func fastActionButton(
@@ -940,13 +1075,18 @@ public struct TranscriptColumnView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.yellow)
 
-            TextField("输入 3 个词或直接回车打红旗…", text: $coordinator.bookmarkDraft)
+            TextField("输入 3 个词或直接回车打红旗（Esc 收起）…", text: $coordinator.bookmarkDraft)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
                 .foregroundStyle(.white)
                 .focused($isBookmarkFocused)
                 .onSubmit {
+                    guard !isIMEComposing() else { return }
                     Task { await coordinator.submitBookmark() }
+                }
+                .onExitCommand {
+                    isBookmarkFocused = false
+                    coordinator.toggleBookmarkBar()
                 }
 
             Button("标记") {
@@ -959,17 +1099,25 @@ public struct TranscriptColumnView: View {
             .controlSize(.mini)
 
             Button {
+                isBookmarkFocused = false
                 coordinator.toggleBookmarkBar()
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 12))
                     .foregroundStyle(.white.opacity(0.5))
+                    .frame(minWidth: 18, minHeight: 18)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help("收起微书签输入栏 (Esc)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(Color.yellow.opacity(0.1))
+        .onExitCommand {
+            isBookmarkFocused = false
+            coordinator.toggleBookmarkBar()
+        }
     }
 
     // MARK: - Warning Banners (P0 Reliability & Post-Meeting Audio Retention)
@@ -1042,6 +1190,8 @@ public struct TranscriptColumnView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 10))
                     .foregroundStyle(.white.opacity(0.65))
+                    .frame(minWidth: 18, minHeight: 18)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
@@ -1079,6 +1229,8 @@ public struct TranscriptColumnView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 9.5))
                     .foregroundStyle(.white.opacity(0.6))
+                    .frame(minWidth: 18, minHeight: 18)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
@@ -1230,12 +1382,128 @@ public struct TranscriptColumnView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 9))
                     .foregroundStyle(.white.opacity(0.55))
+                    .frame(minWidth: 18, minHeight: 18)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
         .background(Color.orange.opacity(0.12))
+    }
+}
+
+/// macOS 14 fallback observer for SwiftUI `ScrollView`'s backing `NSScrollView`, detecting
+/// trackpad / mouse-wheel / scrollbar movement away from or back to bottom.
+private struct BlockScrollViewObserver: NSViewRepresentable {
+    let onUserScrolledUp: @MainActor () -> Void
+    let onUserReachedBottom: @MainActor () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            onUserScrolledUp: onUserScrolledUp,
+            onUserReachedBottom: onUserReachedBottom
+        )
+    }
+
+    func makeNSView(context: Context) -> ObserverHostView {
+        let view = ObserverHostView()
+        let coordinator = context.coordinator
+        view.onAttach = { [weak coordinator] host in
+            coordinator?.attach(to: host.enclosingScrollView)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: ObserverHostView, context: Context) {
+        context.coordinator.onUserScrolledUp = onUserScrolledUp
+        context.coordinator.onUserReachedBottom = onUserReachedBottom
+        if let scrollView = nsView.enclosingScrollView {
+            context.coordinator.attach(to: scrollView)
+        }
+    }
+
+    static func dismantleNSView(_ nsView: ObserverHostView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class ObserverHostView: NSView {
+        var onAttach: (@MainActor (NSView) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onAttach?(self)
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            onAttach?(self)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onUserScrolledUp: @MainActor () -> Void
+        var onUserReachedBottom: @MainActor () -> Void
+        private weak var observedScrollView: NSScrollView?
+        private var boundsObserver: NSObjectProtocol?
+        private var lastOffsetFromTop: CGFloat?
+
+        init(
+            onUserScrolledUp: @escaping @MainActor () -> Void,
+            onUserReachedBottom: @escaping @MainActor () -> Void
+        ) {
+            self.onUserScrolledUp = onUserScrolledUp
+            self.onUserReachedBottom = onUserReachedBottom
+        }
+
+        func attach(to scrollView: NSScrollView?) {
+            guard let scrollView else { return }
+            guard observedScrollView !== scrollView else { return }
+            detach()
+            observedScrollView = scrollView
+            scrollView.contentView.postsBoundsChangedNotifications = true
+            boundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleBoundsChanged()
+                }
+            }
+        }
+
+        func detach() {
+            if let observer = boundsObserver {
+                NotificationCenter.default.removeObserver(observer)
+                boundsObserver = nil
+            }
+            observedScrollView = nil
+            lastOffsetFromTop = nil
+        }
+
+        private func handleBoundsChanged() {
+            guard let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else { return }
+            let visibleRect = scrollView.contentView.documentVisibleRect
+            let docHeight = docView.bounds.height
+            guard docHeight > visibleRect.height + 12 else { return }
+
+            let offsetFromTop: CGFloat = docView.isFlipped
+                ? visibleRect.minY
+                : max(0, docHeight - visibleRect.maxY)
+            let distanceFromBottom = max(0, docHeight - (offsetFromTop + visibleRect.height))
+
+            defer { lastOffsetFromTop = offsetFromTop }
+            guard let prevOffset = lastOffsetFromTop else { return }
+
+            if offsetFromTop < prevOffset - 2.0 && distanceFromBottom > 28 {
+                onUserScrolledUp()
+            } else if offsetFromTop > prevOffset + 2.0 && distanceFromBottom <= 16 {
+                onUserReachedBottom()
+            }
+        }
     }
 }
 
