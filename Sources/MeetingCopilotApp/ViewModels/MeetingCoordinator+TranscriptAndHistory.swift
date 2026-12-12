@@ -299,6 +299,12 @@ extension MeetingCoordinator {
         applyBoundDirs(updated)
     }
 
+    public func clearBoundDirectories() {
+        guard !activeBoundDirs.isEmpty else { return }
+        applyBoundDirs([])
+        showToast("已清空绑定目录")
+    }
+
     public func promoteBoundDirectoryToPrimary(_ path: String) {
         var dirs = activeBoundDirs.filter { $0 != path }
         dirs.insert(path, at: 0)
@@ -340,6 +346,12 @@ extension MeetingCoordinator {
     public func removeContextFile(_ path: String) {
         let updated = activeContextFiles.filter { $0 != path }
         applyContextFiles(updated)
+    }
+
+    public func clearContextFiles() {
+        guard !activeContextFiles.isEmpty else { return }
+        applyContextFiles([])
+        showToast("已清空参考文档")
     }
 
     func applyContextFiles(_ files: [String]) {
@@ -417,6 +429,7 @@ extension MeetingCoordinator {
                 }
                 transcriptRevision &+= 1
                 evaluateIncomingQuestionIfNeeded(segment)
+                evaluateAutoScenarioIfNeeded(segment)
                 return
             }
 
@@ -431,6 +444,7 @@ extension MeetingCoordinator {
             }
             transcriptRevision &+= 1
             evaluateIncomingQuestionIfNeeded(segment)
+            evaluateAutoScenarioIfNeeded(segment)
             return
         }
 
@@ -468,6 +482,47 @@ extension MeetingCoordinator {
         }
         transcriptRevision &+= 1
         evaluateIncomingQuestionIfNeeded(segment)
+        evaluateAutoScenarioIfNeeded(segment)
+    }
+
+    func evaluateAutoScenarioIfNeeded(_ segment: TranscriptSegment) {
+        guard segment.isVisibleInTranscript else { return }
+        guard let meta = currentSession,
+              meta.scenario == .auto,
+              meta.status != .ended else {
+            return
+        }
+        guard cachedVisibleSegments.count >= 5
+                || cachedVisibleSegments.reduce(0, { $0 + $1.text.count }) >= 160 else {
+            return
+        }
+        guard let result = ScenarioAutoClassifier.classifyLive(
+            title: meta.title,
+            segments: cachedVisibleSegments,
+            recordingMode: meta.audioMode
+        ) else {
+            return
+        }
+        let detected = result.scenario
+        guard detected != .auto else { return }
+
+        var updatedMeta = meta
+        updatedMeta.scenario = detected
+        currentSession = updatedMeta
+        isSlowLaneEnabled = config.proactiveRadarEnabled && detected.defaultSlowLaneEnabled
+
+        let targetSessionId = meta.sessionId
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.store.mutateSessionMetadata(sessionId: targetSessionId) { stored in
+                if stored.scenario == .auto {
+                    stored.scenario = detected
+                }
+            }
+            await self.refreshSessionHistory()
+            await self.syncSidebarEngineState()
+        }
+        showToast("已自动识别会议场景：\(detected.displayName)")
     }
 
     // MARK: - Zero-Cost Talk Ratio & Inline Speaker Rename (v1.7)
@@ -884,6 +939,10 @@ extension MeetingCoordinator {
         lastTingwuFinalEndOffsetByTrack = [:]
         enqueuedBackfillChunkIds = []
         sessionTitleDraft = ""
+        draftScenario = config.defaultScenario
+        setupCalendarBannerDismissed = false
+        showSetupAnchorComposer = false
+        setupAnchorDraft = ""
         pendingCalendarTitle = nil
         elapsedSeconds = 0
         accumulatedActiveSeconds = 0
@@ -908,8 +967,8 @@ extension MeetingCoordinator {
         renamingSessionId = nil
         renameSessionDraft = ""
 
-        let defaultSlowEnabled = config.proactiveRadarEnabled && config.defaultScenario.defaultSlowLaneEnabled
-        let defaultPaused = !config.effectiveFastLaneEnabled(for: config.defaultScenario) && !defaultSlowEnabled
+        let defaultSlowEnabled = config.proactiveRadarEnabled && draftScenario.defaultSlowLaneEnabled
+        let defaultPaused = !config.effectiveFastLaneEnabled(for: draftScenario) && !defaultSlowEnabled
         isSlowLaneEnabled = defaultSlowEnabled
         isSidebarPaused = defaultPaused
         aiEgressDisabled = false

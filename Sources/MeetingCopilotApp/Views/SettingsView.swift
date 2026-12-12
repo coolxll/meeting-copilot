@@ -586,7 +586,20 @@ public struct SettingsView: View {
         }
 
         // Section B: Live In-Meeting AI Advisor Preferences (v1.6)
-        Section("实时会中 AI 参谋（立场 · 介入度 · 提问点名）") {
+        Section("实时会中 AI 参谋（场景 · 立场 · 介入度 · 提问点名）") {
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("默认会议场景", selection: $settingsDraft.draftConfig.defaultScenario) {
+                    ForEach(ScenarioProfile.allCases) { profile in
+                        Text(profile == .auto ? "✨ \(profile.displayName)" : profile.displayName)
+                            .tag(profile)
+                    }
+                }
+                Text(coordinator.settingsDraft.draftConfig.defaultScenario.shortHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             VStack(alignment: .leading, spacing: 4) {
                 Picker("默认参谋立场", selection: $settingsDraft.draftConfig.defaultAdvisorStance) {
                     ForEach(AdvisorStance.allCases) { stance in

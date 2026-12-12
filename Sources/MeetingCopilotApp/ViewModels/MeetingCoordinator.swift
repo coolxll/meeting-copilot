@@ -201,6 +201,10 @@ public final class MeetingCoordinator {
     public var selectedSettingsTab: SettingsTab = .aiSidebar
     public var bookmarkDraft: String = ""
     public var sessionTitleDraft: String = ""
+    public var draftScenario: ScenarioProfile = .auto
+    public var setupCalendarBannerDismissed: Bool = false
+    public var showSetupAnchorComposer: Bool = false
+    public var setupAnchorDraft: String = ""
     public var followUpDraft: String = ""
     public var toastMessage: String?
     public var warningBanner: AudioCaptureWarning?
@@ -613,8 +617,9 @@ public final class MeetingCoordinator {
         await sidebarEngine.setAdvisorStance(activeAdvisorStance)
         await sidebarEngine.setInterventionLevel(activeInterventionLevel)
 
-        isSlowLaneEnabled = config.proactiveRadarEnabled && config.defaultScenario.defaultSlowLaneEnabled
-        isSidebarPaused = !config.effectiveFastLaneEnabled(for: config.defaultScenario)
+        draftScenario = config.defaultScenario
+        isSlowLaneEnabled = config.proactiveRadarEnabled && draftScenario.defaultSlowLaneEnabled
+        isSidebarPaused = !config.effectiveFastLaneEnabled(for: draftScenario)
             && !isSlowLaneEnabled
         rebuildOpenAIBackend()
         rebuildLocalCLIBackend()
@@ -643,11 +648,15 @@ public final class MeetingCoordinator {
         // while keeping full session history 1 click away in the session drawer.
         currentSession = nil
         sessionTitleDraft = ""
+        draftScenario = config.defaultScenario
+        setupCalendarBannerDismissed = false
+        showSetupAnchorComposer = false
+        setupAnchorDraft = ""
         replaceTranscriptState(segments: [], bookmarks: [])
         insightCards = []
         sessionUsageSummary = .empty
-        let defaultSlowEnabled = config.proactiveRadarEnabled && config.defaultScenario.defaultSlowLaneEnabled
-        let defaultPaused = !config.effectiveFastLaneEnabled(for: config.defaultScenario) && !defaultSlowEnabled
+        let defaultSlowEnabled = config.proactiveRadarEnabled && draftScenario.defaultSlowLaneEnabled
+        let defaultPaused = !config.effectiveFastLaneEnabled(for: draftScenario) && !defaultSlowEnabled
         isSlowLaneEnabled = defaultSlowEnabled
         isSidebarPaused = defaultPaused
         aiEgressDisabled = false
@@ -838,7 +847,7 @@ public final class MeetingCoordinator {
     }
 
     public var activeScenario: ScenarioProfile {
-        currentSession?.scenario ?? config.defaultScenario
+        currentSession?.scenario ?? draftScenario
     }
 
     public var isEchoGuardEffective: Bool {

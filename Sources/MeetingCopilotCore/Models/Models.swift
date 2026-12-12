@@ -74,6 +74,7 @@ public enum EchoGuardMode: String, Codable, Sendable, CaseIterable, Hashable {
 }
 
 public enum ScenarioProfile: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case auto = "auto"
     case techReview = "tech_review"
     case interview = "interview"
     case oneOnOne = "one_on_one"
@@ -83,6 +84,7 @@ public enum ScenarioProfile: String, Codable, Sendable, CaseIterable, Hashable, 
 
     public var displayName: String {
         switch self {
+        case .auto: return "自动判断"
         case .techReview: return "技术评审"
         case .interview: return "技术面试"
         case .oneOnOne: return "1v1 / 同步"
@@ -90,8 +92,20 @@ public enum ScenarioProfile: String, Codable, Sendable, CaseIterable, Hashable, 
         }
     }
 
+    public var shortHint: String {
+        switch self {
+        case .auto: return "开录后自动识别类型，无需提前挑选"
+        case .techReview: return "聚焦方案权衡、边界风险与追问"
+        case .interview: return "聚焦原理深挖、反例与评估依据"
+        case .oneOnOne: return "聚焦诉求对齐、承诺与 Action Items"
+        case .offline: return "聚焦核心论点、数据与干货提炼"
+        }
+    }
+
     public var roleInstruction: String {
         switch self {
+        case .auto:
+            return "你是一名实时会议 AI 参谋。请根据对话内容自动适配会议语境（技术评审/技术面试/1v1同步/线下分享），提炼核心风险、关键追问点与高信噪比行动建议。"
         case .techReview:
             return "你是一名资深架构师兼技术评审参谋。请聚焦方案权衡、隐藏边界风险、性能/一致性隐患与更优解，给出可直接插话追问的简洁要点。"
         case .interview:
@@ -109,10 +123,10 @@ public enum ScenarioProfile: String, Codable, Sendable, CaseIterable, Hashable, 
     }
 
     /// Scenario-aware default for Slow Lane (caution / proactive advisor cards):
-    /// Tech Review & 1v1 ON; Interview & Offline OFF unless user overrides.
+    /// Auto, Tech Review & 1v1 ON; Interview & Offline OFF unless user overrides.
     public var defaultSlowLaneEnabled: Bool {
         switch self {
-        case .techReview, .oneOnOne:
+        case .auto, .techReview, .oneOnOne:
             return true
         case .interview, .offline:
             return false
@@ -1252,7 +1266,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         recordingMode: RecordingMode = .dual,
         audioFormat: AudioChunkFormat = .aac,
         echoGuardMode: EchoGuardMode = .auto,
-        defaultScenario: ScenarioProfile = .techReview,
+        defaultScenario: ScenarioProfile = .auto,
         silenceNudgeSeconds: TimeInterval = 240,
         mcpPort: UInt16 = 47821,
         mcpEnabled: Bool = true,

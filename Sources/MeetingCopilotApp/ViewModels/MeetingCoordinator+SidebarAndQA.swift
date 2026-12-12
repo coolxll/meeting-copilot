@@ -118,7 +118,7 @@ extension MeetingCoordinator {
         guard activeFeed && !isSidebarPaused && !aiEgressDisabled && isSidebarChannelAvailable else {
             return false
         }
-        let scenario = currentSession?.scenario ?? config.defaultScenario
+        let scenario = activeScenario
         return config.effectiveFastLaneEnabled(for: scenario) || isSlowLaneEnabled
     }
 
@@ -2028,7 +2028,7 @@ extension MeetingCoordinator {
             await sidebarEngine.seedExistingCards(insightCards)
         }
 
-        let scenario = currentSession?.scenario ?? config.defaultScenario
+        let scenario = activeScenario
         let fastCfg = effectiveFastLaneConfig(for: scenario)
         let slowCfg = effectiveSlowLaneConfig(for: scenario)
         let webEvaluator = makeSidebarWebEvaluator()
@@ -2103,7 +2103,7 @@ extension MeetingCoordinator {
     }
 
     func syncSidebarEngineState() async {
-        let scenario = currentSession?.scenario ?? config.defaultScenario
+        let scenario = activeScenario
         let fastCfg = effectiveFastLaneConfig(for: scenario)
         let slowCfg = effectiveSlowLaneConfig(for: scenario)
         await sidebarEngine.updateConfigs(

@@ -514,6 +514,12 @@ extension MeetingCoordinator {
             let ticketSource = config.tingwuTicketSource
             tingwuTicketSourceLock.withLock { $0 = ticketSource }
             settingsDraft.syncCommittedConfig(config, resetDraft: true)
+            if previousConfig.defaultScenario != config.defaultScenario && currentSession == nil {
+                draftScenario = config.defaultScenario
+                let defaultSlowEnabled = config.proactiveRadarEnabled && draftScenario.defaultSlowLaneEnabled
+                isSlowLaneEnabled = defaultSlowEnabled
+                isSidebarPaused = !config.effectiveFastLaneEnabled(for: draftScenario) && !defaultSlowEnabled
+            }
 
             if var meta = currentSession, meta.status != .ended {
                 meta.boundDirs = config.boundDirs
@@ -776,6 +782,9 @@ extension MeetingCoordinator {
             let updatedState = service.currentAuthorizationState()
             self.calendarAccessState = updatedState
             self.upcomingCalendarMeeting = meeting
+            if meeting != nil {
+                self.setupCalendarBannerDismissed = false
+            }
 
             if updatedState == .denied {
                 self.showToast("日历访问权限被拒绝，可在「系统设置 → 隐私与安全性 → 日历」中开启")
@@ -811,6 +820,17 @@ extension MeetingCoordinator {
             pendingCalendarTitle = trimmed
             sessionTitleDraft = trimmed
             showToast("📅 已预填下场会议标题：\(trimmed)")
+        }
+    }
+
+    public func dismissSetupCalendarBanner() {
+        setupCalendarBannerDismissed = true
+    }
+
+    public func submitSetupAnchorDraft() {
+        let draft = setupAnchorDraft
+        if addSteeringAnchor(draft) {
+            setupAnchorDraft = ""
         }
     }
 

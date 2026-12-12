@@ -70,18 +70,20 @@ public struct WorkbenchView: View {
                 topControlBar
                 Divider().overlay(Color.white.opacity(0.09))
 
-                if shouldShowTalkRatioOrCalendarStrip {
+                if coordinator.workbenchSessionMode != .newDraft && shouldShowTalkRatioOrCalendarStrip {
                     talkRatioAndCalendarStrip
                     Divider().overlay(Color.white.opacity(0.08))
                 }
 
-                if coordinator.shouldShowReadinessGuide {
+                if coordinator.workbenchSessionMode != .newDraft && coordinator.shouldShowReadinessGuide {
                     readinessGuideStrip
                     Divider().overlay(Color.orange.opacity(0.22))
                 }
 
-                workspaceAndContextStrip
-                Divider().overlay(Color.white.opacity(0.12))
+                if coordinator.workbenchSessionMode != .newDraft {
+                    workspaceAndContextStrip
+                    Divider().overlay(Color.white.opacity(0.12))
+                }
 
                 splitPaneBody
             }
@@ -194,10 +196,13 @@ public struct WorkbenchView: View {
             // Explicit 3-State Session Mode Pill
             sessionModeBadge(for: mode)
 
-            TextField(
-                mode == .newDraft ? "输入新会议标题…" : "输入会议标题…",
-                text: $coordinator.sessionTitleDraft
-            )
+            if mode == .newDraft {
+                Spacer(minLength: 8)
+            } else {
+                TextField(
+                    "输入会议标题…",
+                    text: $coordinator.sessionTitleDraft
+                )
             .textFieldStyle(.plain)
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(.white)
@@ -404,6 +409,7 @@ public struct WorkbenchView: View {
             .buttonStyle(.plain)
             .fixedSize()
             .help("本场关闭 AI 外发：暂停右侧栏与远端问答，仅保留录字与本地 Agent 交接")
+            }
 
             // Stealth Opacity & Click-Through Teleprompter Popover (v1.7)
             stealthHUDButton
@@ -411,18 +417,20 @@ public struct WorkbenchView: View {
             // Second-Screen LAN Teleprompter QR Popover (v1.7)
             secondScreenButton
 
-            // Collapse / Expand Right Sidebar toggle
-            Button {
-                coordinator.toggleRightSidebarVisible()
-            } label: {
-                Image(systemName: "sidebar.right")
-                    .font(.system(size: 11))
-                    .foregroundStyle(coordinator.isRightSidebarVisible ? .cyan : .white.opacity(0.55))
-                    .frame(width: 22, height: 22)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            // Collapse / Expand Right Sidebar toggle (hidden in `.newDraft` setup card canvas)
+            if mode != .newDraft {
+                Button {
+                    coordinator.toggleRightSidebarVisible()
+                } label: {
+                    Image(systemName: "sidebar.right")
+                        .font(.system(size: 11))
+                        .foregroundStyle(coordinator.isRightSidebarVisible ? .cyan : .white.opacity(0.55))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help(coordinator.isRightSidebarVisible ? "收起右侧 AI 侧边栏" : "展开右侧 AI 侧边栏")
             }
-            .buttonStyle(.plain)
-            .help(coordinator.isRightSidebarVisible ? "收起右侧 AI 侧边栏" : "展开右侧 AI 侧边栏")
 
             // Settings gear
             Button {
@@ -1069,7 +1077,7 @@ public struct WorkbenchView: View {
             .background(Color.mint.opacity(0.14), in: Capsule())
             .overlay(Capsule().strokeBorder(Color.mint.opacity(0.35), lineWidth: 0.6))
             .fixedSize()
-            .help("新建会议草稿：配置标题、场景或资料后点击「开录」")
+            .help("新建会议准备中：可在下方卡片直接开录或按需调整设置")
 
         case .live:
             let dotColor: Color = coordinator.isReplaySimulating
@@ -1561,38 +1569,46 @@ public struct WorkbenchView: View {
                         .overlay(Color.white.opacity(0.12))
                 }
 
-                TranscriptColumnView(
-                    coordinator: coordinator,
-                    onOpenSettings: onOpenSettings
-                )
-                .frame(width: leftWidth)
-                .frame(maxHeight: .infinity)
-
-                if coordinator.isRightSidebarVisible {
-                    // Draggable vertical split handle (parent coordinate space prevents drag feedback jitter)
-                    Rectangle()
-                        .fill(Color.white.opacity(0.11))
-                        .frame(width: 5)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 1)
-                                .fill(Color.white.opacity(0.26))
-                                .frame(width: 1.5, height: 32)
-                        )
-                        .contentShape(Rectangle())
-                        .gesture(
-                            DragGesture(minimumDistance: 2, coordinateSpace: .named("workbenchSplitSpace"))
-                                .onChanged { value in
-                                    let proposed = (value.location.x - drawerOverhead) / contentWidth
-                                    coordinator.workbenchSplitRatio = max(0.36, min(0.74, proposed))
-                                }
-                        )
-                        .help("拖动调整左右分栏比例")
-
-                    CardStreamView(
+                if coordinator.workbenchSessionMode == .newDraft {
+                    NewMeetingSetupView(
                         coordinator: coordinator,
                         onOpenSettings: onOpenSettings
                     )
                     .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    TranscriptColumnView(
+                        coordinator: coordinator,
+                        onOpenSettings: onOpenSettings
+                    )
+                    .frame(width: leftWidth)
+                    .frame(maxHeight: .infinity)
+
+                    if coordinator.isRightSidebarVisible {
+                        // Draggable vertical split handle (parent coordinate space prevents drag feedback jitter)
+                        Rectangle()
+                            .fill(Color.white.opacity(0.11))
+                            .frame(width: 5)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 1)
+                                    .fill(Color.white.opacity(0.26))
+                                    .frame(width: 1.5, height: 32)
+                            )
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 2, coordinateSpace: .named("workbenchSplitSpace"))
+                                    .onChanged { value in
+                                        let proposed = (value.location.x - drawerOverhead) / contentWidth
+                                        coordinator.workbenchSplitRatio = max(0.36, min(0.74, proposed))
+                                    }
+                            )
+                            .help("拖动调整左右分栏比例")
+
+                        CardStreamView(
+                            coordinator: coordinator,
+                            onOpenSettings: onOpenSettings
+                        )
+                        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
             }
         }

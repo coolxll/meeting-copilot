@@ -89,7 +89,7 @@ extension MeetingCoordinator {
         // Session-scoped overrides: apply ONLY to this session's metadata and AudioPipelineConfiguration
         // without mutating global `config.recordingMode` or `config.defaultScenario`.
         let effectiveMode = modeOverride ?? config.recordingMode
-        let effectiveScenario = scenarioOverride ?? config.defaultScenario
+        let effectiveScenario = scenarioOverride ?? draftScenario
 
         let resolvedTitle: String
         let trimmedDraft = sessionTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -101,6 +101,8 @@ extension MeetingCoordinator {
             resolvedTitle = trimmedDraft
         } else if let trimmedPendingCalendar, !trimmedPendingCalendar.isEmpty {
             resolvedTitle = trimmedPendingCalendar
+        } else if effectiveScenario == .auto {
+            resolvedTitle = "新会议 \(MeetingCoding.formatDateOnly(Date()))"
         } else {
             resolvedTitle = "\(effectiveScenario.displayName) \(MeetingCoding.formatDateOnly(Date()))"
         }
@@ -334,6 +336,25 @@ extension MeetingCoordinator {
         remoteLevel = 0
         meLevel = 0
         silenceNudgeActive = false
+
+        if meta.scenario == .auto && !segments.isEmpty {
+            let resolvedScenario = ScenarioAutoClassifier.classifyFinal(
+                title: meta.title,
+                segments: segments,
+                recordingMode: meta.audioMode
+            )
+            if let updated = try? await store.mutateSessionMetadata(sessionId: meta.sessionId, { stored in
+                if stored.scenario == .auto {
+                    stored.scenario = resolvedScenario
+                }
+            }) {
+                currentSession = updated
+            } else {
+                var fallbackMeta = meta
+                fallbackMeta.scenario = resolvedScenario
+                currentSession = fallbackMeta
+            }
+        }
 
         if let ended = try? await store.endSession(sessionId: meta.sessionId) {
             currentSession = ended
@@ -665,16 +686,22 @@ extension MeetingCoordinator {
     }
 
     public func updateScenario(_ scenario: ScenarioProfile) async {
-        if var meta = currentSession {
+        if let meta = currentSession {
             guard meta.scenario != scenario else { return }
-            meta.scenario = scenario
-            currentSession = meta
-            try? await store.updateSessionMetadata(meta)
+            var updatedMeta = meta
+            updatedMeta.scenario = scenario
+            currentSession = updatedMeta
+            if let persisted = try? await store.mutateSessionMetadata(sessionId: meta.sessionId, { stored in
+                stored.scenario = scenario
+            }) {
+                if currentSession?.sessionId == meta.sessionId {
+                    currentSession = persisted
+                }
+            }
             await refreshSessionHistory()
         } else {
-            config.defaultScenario = scenario
-            settingsDraft.syncLiveConfigField(\.defaultScenario, newValue: scenario)
-            try? await store.saveConfig(config)
+            guard draftScenario != scenario else { return }
+            draftScenario = scenario
         }
         isSlowLaneEnabled = config.proactiveRadarEnabled && scenario.defaultSlowLaneEnabled
         await syncSidebarEngineState()

@@ -528,6 +528,15 @@ public struct PostMeetingSummarizer: Sendable {
 
     private static func scenarioTemplate(for scenario: ScenarioProfile) -> String {
         switch scenario {
+        case .auto:
+            return """
+            请按【通用会议终稿纪要】模板输出 Markdown：
+            ### 1. 核心结论（TL;DR）
+            ### 2. 关键议题与权衡
+            ### 3. 待办与责任人（表格：Owner | 事项 | 时间节点）
+            ### 4. 风险与后续跟进
+            ### 5. 原话时间戳证据索引（关键结论必须附 `[HH:mm]` 原话摘录）
+            """
         case .techReview:
             return """
             请按【技术评审终稿纪要】模板输出 Markdown：
