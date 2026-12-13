@@ -420,9 +420,209 @@ public protocol ResumableOfflineTranscriptionProviding: TingwuTicketProviding {
     ) async throws -> QianwenOfflineTranscriptionResult
 }
 
+/// Unified provider abstraction for post-meeting offline diarization & refinement backends
+/// (e.g., Qianwen/Tingwu cloud with chapters vs. self-hosted `asr-hub` local/private diarization).
+public protocol OfflineRefinementProviding: Sendable {
+    var isCloudEgress: Bool { get }
+    var providerTag: String { get }
+    var supportsResumeByMinutesId: Bool { get }
+
+    func runOfflineRefinement(
+        audioFileURL: URL,
+        title: String,
+        sessionId: String?,
+        track: String?,
+        localOnly: Bool,
+        includeSummary: Bool,
+        timeoutSec: Int,
+        onMinutesIdSubmitted: (@Sendable (String) async -> Void)?,
+        onProgress: (@Sendable (String) async -> Void)?
+    ) async throws -> QianwenOfflineTranscriptionResult
+
+    func pollOfflineRefinement(
+        minutesId: String,
+        includeSummary: Bool,
+        timeoutSec: Int,
+        onProgress: (@Sendable (String) async -> Void)?
+    ) async throws -> QianwenOfflineTranscriptionResult
+}
+
+public struct QianwenOfflineRefinementProvider: OfflineRefinementProviding, Sendable {
+    private let ticketProvider: any TingwuTicketProviding
+
+    public init(ticketProvider: any TingwuTicketProviding) {
+        self.ticketProvider = ticketProvider
+    }
+
+    public var isCloudEgress: Bool { true }
+    public var providerTag: String { "qianwen_offline" }
+    public var supportsResumeByMinutesId: Bool {
+        ticketProvider is any ResumableOfflineTranscriptionProviding
+    }
+
+    public func runOfflineRefinement(
+        audioFileURL: URL,
+        title: String,
+        sessionId: String?,
+        track: String?,
+        localOnly: Bool,
+        includeSummary: Bool,
+        timeoutSec: Int,
+        onMinutesIdSubmitted: (@Sendable (String) async -> Void)?,
+        onProgress: (@Sendable (String) async -> Void)?
+    ) async throws -> QianwenOfflineTranscriptionResult {
+        await onProgress?("正在提交云端离线精转（多人声纹 + 自动章节）…")
+        if let resumable = ticketProvider as? any ResumableOfflineTranscriptionProviding {
+            return try await resumable.runOfflineTranscription(
+                audioFileURL: audioFileURL,
+                title: title,
+                includeSummary: includeSummary,
+                timeoutSec: timeoutSec,
+                onProgress: onProgress,
+                onMinutesIdSubmitted: onMinutesIdSubmitted
+            )
+        } else {
+            let result = try await ticketProvider.runOfflineTranscription(
+                audioFileURL: audioFileURL,
+                title: title,
+                includeSummary: includeSummary,
+                timeoutSec: timeoutSec,
+                onProgress: onProgress
+            )
+            if !result.minutesId.isEmpty {
+                await onMinutesIdSubmitted?(result.minutesId)
+            }
+            return result
+        }
+    }
+
+    public func pollOfflineRefinement(
+        minutesId: String,
+        includeSummary: Bool,
+        timeoutSec: Int,
+        onProgress: (@Sendable (String) async -> Void)?
+    ) async throws -> QianwenOfflineTranscriptionResult {
+        guard let resumable = ticketProvider as? any ResumableOfflineTranscriptionProviding else {
+            throw QianwenRecordError.invalidResponse(
+                "当前离线精转通道不支持按 minutesId (\(minutesId)) 断点恢复查询"
+            )
+        }
+        await onProgress?("正在恢复查询云端离线精转任务（\(minutesId)）…")
+        return try await resumable.pollOfflineTranscription(
+            minutesId: minutesId,
+            includeSummary: includeSummary,
+            timeoutSec: timeoutSec,
+            onProgress: onProgress
+        )
+    }
+}
+
+public struct ASRHubOfflineRefinementProvider: OfflineRefinementProviding, Sendable {
+    private let client: ASRHubClient
+    private let asrProvider: String
+    private let pollIntervalSeconds: TimeInterval
+
+    public init(
+        client: ASRHubClient,
+        asrProvider: String = "auto",
+        pollIntervalSeconds: TimeInterval = 1.5
+    ) {
+        self.client = client
+        let cleaned = asrProvider.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.asrProvider = cleaned.isEmpty ? "auto" : cleaned
+        self.pollIntervalSeconds = pollIntervalSeconds
+    }
+
+    public var isCloudEgress: Bool { false }
+    public var providerTag: String { "asr_hub_offline" }
+    public var supportsResumeByMinutesId: Bool { false }
+
+    public func runOfflineRefinement(
+        audioFileURL: URL,
+        title: String,
+        sessionId: String?,
+        track: String?,
+        localOnly: Bool,
+        includeSummary: Bool,
+        timeoutSec: Int,
+        onMinutesIdSubmitted: (@Sendable (String) async -> Void)?,
+        onProgress: (@Sendable (String) async -> Void)?
+    ) async throws -> QianwenOfflineTranscriptionResult {
+        await onProgress?(
+            localOnly
+                ? "正在提交自控 asr-hub 本地声纹离线精转（local_only）…"
+                : "正在提交自控 asr-hub 声纹离线精转…"
+        )
+        let submission = try await client.submitDiarizationJob(
+            audioFileURL: audioFileURL,
+            provider: asrProvider,
+            sessionId: sessionId,
+            track: track,
+            localOnly: localOnly,
+            force: false
+        )
+        let status = try await client.pollDiarizationJob(
+            jobId: submission.jobId,
+            timeoutSeconds: TimeInterval(max(30, timeoutSec)),
+            pollIntervalSeconds: pollIntervalSeconds,
+            onProgress: onProgress
+        )
+
+        let rawSegments = status.segments ?? []
+        let paragraphs: [QianwenOfflineParagraph] = rawSegments.enumerated().compactMap { idx, seg in
+            let cleanedText = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanedText.isEmpty else { return nil }
+            let startMs: Int
+            if let ms = seg.startMs {
+                startMs = max(0, ms)
+            } else if let s = seg.startS {
+                startMs = max(0, Int((s * 1000.0).rounded()))
+            } else {
+                startMs = 0
+            }
+            let endMs: Int
+            if let ms = seg.endMs {
+                endMs = max(startMs, ms)
+            } else if let s = seg.endS {
+                endMs = max(startMs, Int((s * 1000.0).rounded()))
+            } else {
+                endMs = startMs
+            }
+            return QianwenOfflineParagraph(
+                paragraphId: "asr_hub_\(seg.index ?? idx)",
+                speakerId: seg.speakerId,
+                startMs: startMs,
+                endMs: endMs,
+                text: cleanedText,
+                originalSequence: seg.index ?? idx,
+                speakerName: seg.speakerName
+            )
+        }
+
+        return QianwenOfflineTranscriptionResult(
+            minutesId: "",
+            noteId: submission.jobId,
+            paragraphs: paragraphs,
+            chapters: [],
+            summaryRaw: nil
+        )
+    }
+
+    public func pollOfflineRefinement(
+        minutesId: String,
+        includeSummary: Bool,
+        timeoutSec: Int,
+        onProgress: (@Sendable (String) async -> Void)?
+    ) async throws -> QianwenOfflineTranscriptionResult {
+        throw QianwenRecordError.invalidResponse(
+            "自控 asr-hub 离线精转不支持按千问 minutesId (\(minutesId)) 断点恢复查询"
+        )
+    }
+}
+
 public struct OfflineRefinementService: Sendable {
     private let store: SessionStore
-    private let ticketProvider: any TingwuTicketProviding
+    private let refinementProvider: any OfflineRefinementProviding
     private let merger: NativeAudioChunkMerger
 
     public init(
@@ -431,7 +631,17 @@ public struct OfflineRefinementService: Sendable {
         merger: NativeAudioChunkMerger = NativeAudioChunkMerger()
     ) {
         self.store = store
-        self.ticketProvider = ticketProvider
+        self.refinementProvider = QianwenOfflineRefinementProvider(ticketProvider: ticketProvider)
+        self.merger = merger
+    }
+
+    public init(
+        store: SessionStore,
+        provider: any OfflineRefinementProviding,
+        merger: NativeAudioChunkMerger = NativeAudioChunkMerger()
+    ) {
+        self.store = store
+        self.refinementProvider = provider
         self.merger = merger
     }
 
@@ -461,8 +671,8 @@ public struct OfflineRefinementService: Sendable {
         try Task.checkCancellation()
         let session = try await store.loadSession(sessionId: sessionId)
 
-        // Hard privacy gate before merge/upload/poll.
-        if session.metadata.aiEgressDisabled {
+        // Hard privacy gate before merge/upload/poll (cloud egress blocked; local self-hosted asr-hub allowed with local_only=true).
+        if session.metadata.aiEgressDisabled && refinementProvider.isCloudEgress {
             throw QianwenRecordError.egressDisabled
         }
 
@@ -624,19 +834,24 @@ public struct OfflineRefinementService: Sendable {
         // Re-check cancellation and latest on-disk privacy flag immediately BEFORE uploading/polling.
         try Task.checkCancellation()
         let latestBeforeUpload = try await store.loadSession(sessionId: sessionId)
-        if latestBeforeUpload.metadata.aiEgressDisabled {
+        if latestBeforeUpload.metadata.aiEgressDisabled && refinementProvider.isCloudEgress {
             throw QianwenRecordError.egressDisabled
+        }
+        let effectiveLocalOnly = latestBeforeUpload.metadata.aiEgressDisabled
+
+        let trackHint: String
+        switch resolvedSelection {
+        case .remoteOnly:
+            trackHint = "remote"
+        case .micOnly:
+            trackHint = "mic"
+        case .dualMixed:
+            trackHint = "default"
         }
 
         let offline: QianwenOfflineTranscriptionResult
         if let resumeId = effectiveResumeMinutesId {
-            guard let resumable = ticketProvider as? any ResumableOfflineTranscriptionProviding else {
-                throw QianwenRecordError.invalidResponse(
-                    "当前离线精转通道不支持按 minutesId (\(resumeId)) 断点恢复查询"
-                )
-            }
-            await onProgress?("正在恢复查询云端离线精转任务（\(resumeId)）…")
-            offline = try await resumable.pollOfflineTranscription(
+            offline = try await refinementProvider.pollOfflineRefinement(
                 minutesId: resumeId,
                 includeSummary: includeSummary,
                 timeoutSec: effectiveTimeoutSec,
@@ -646,29 +861,17 @@ public struct OfflineRefinementService: Sendable {
             guard let uploadURL = audioToUpload else {
                 throw QianwenRecordError.noAudioChunksToMerge
             }
-            await onProgress?("正在提交云端离线精转（多人声纹 + 自动章节）…")
-            if let resumable = ticketProvider as? any ResumableOfflineTranscriptionProviding {
-                offline = try await resumable.runOfflineTranscription(
-                    audioFileURL: uploadURL,
-                    title: latestBeforeUpload.metadata.title,
-                    includeSummary: includeSummary,
-                    timeoutSec: effectiveTimeoutSec,
-                    onProgress: onProgress,
-                    onMinutesIdSubmitted: onMinutesIdSubmitted
-                )
-            } else {
-                let result = try await ticketProvider.runOfflineTranscription(
-                    audioFileURL: uploadURL,
-                    title: latestBeforeUpload.metadata.title,
-                    includeSummary: includeSummary,
-                    timeoutSec: effectiveTimeoutSec,
-                    onProgress: onProgress
-                )
-                if !result.minutesId.isEmpty {
-                    await onMinutesIdSubmitted?(result.minutesId)
-                }
-                offline = result
-            }
+            offline = try await refinementProvider.runOfflineRefinement(
+                audioFileURL: uploadURL,
+                title: latestBeforeUpload.metadata.title,
+                sessionId: sessionId,
+                track: trackHint,
+                localOnly: effectiveLocalOnly,
+                includeSummary: includeSummary,
+                timeoutSec: effectiveTimeoutSec,
+                onMinutesIdSubmitted: onMinutesIdSubmitted,
+                onProgress: onProgress
+            )
         }
 
         try Task.checkCancellation()
@@ -681,7 +884,9 @@ public struct OfflineRefinementService: Sendable {
                 speakerId: p.speakerId,
                 startMs: p.startMs + baseOffsetMs,
                 endMs: p.endMs + baseOffsetMs,
-                text: p.text
+                text: p.text,
+                originalSequence: p.originalSequence,
+                speakerName: p.speakerName
             )
         }
         let shiftedChapters: [MeetingChapter] = offline.chapters.map { ch in
@@ -702,16 +907,20 @@ public struct OfflineRefinementService: Sendable {
             recordingMode: latestBeforeCommit.metadata.audioMode,
             includeMeTrack: includeMeTrack,
             scope: mergeScope,
-            refinedAt: now
+            refinedAt: now,
+            providerTag: refinementProvider.providerTag
         )
 
         // Atomic privacy-guarded commit: reloads latest meta.json inside SessionStore actor,
-        // rejects if aiEgressDisabled was toggled ON during upload, and preserves all other metadata fields.
+        // rejects cloud egress (or non-local_only jobs) if aiEgressDisabled is ON, and allows
+        // self-hosted local_only asr-hub refinement to commit cleanly under privacy mode.
+        let allowWhenEgressDisabled = !refinementProvider.isCloudEgress && effectiveLocalOnly
         var savedSession = try await store.commitOfflineRefinementIfEgressAllowed(
             sessionId: sessionId,
             segments: mergedSegments,
             chapters: shiftedChapters,
-            refinedAt: now
+            refinedAt: now,
+            allowWhenEgressDisabled: allowWhenEgressDisabled
         )
         if savedSession.metadata.pendingRefinementMinutesId != nil {
             var latestMeta = (try? await store.loadSession(sessionId: sessionId).metadata) ?? savedSession.metadata
@@ -811,7 +1020,8 @@ public struct OfflineRefinementService: Sendable {
         recordingMode: RecordingMode,
         includeMeTrack: Bool = false,
         scope: OfflineRefinementMergeScope? = nil,
-        refinedAt: Date = Date()
+        refinedAt: Date = Date(),
+        providerTag: String = "qianwen_offline"
     ) -> [TranscriptSegment] {
         let resolvedScope: OfflineRefinementMergeScope
         if let scope {
@@ -844,8 +1054,9 @@ public struct OfflineRefinementService: Sendable {
                 guard !text.isEmpty else { continue }
                 let startSec = Double(p.startMs) / 1000.0
                 let endSec = max(startSec, Double(p.endMs) / 1000.0)
-                let label = TranscriptSegment.formatTingwuSpeakerLabel(
+                let label = TranscriptSegment.formatDiarizedSpeakerLabel(
                     rawSpeakerId: p.speakerId,
+                    speakerName: p.speakerName,
                     track: .remote,
                     recordingMode: .dual
                 )
@@ -858,7 +1069,7 @@ public struct OfflineRefinementService: Sendable {
                     audioFile: "",
                     status: .done,
                     text: text,
-                    provider: "qianwen_offline",
+                    provider: providerTag,
                     attempts: 1,
                     echoSuppressed: false,
                     errorMessage: nil,
@@ -882,8 +1093,9 @@ public struct OfflineRefinementService: Sendable {
                 guard !text.isEmpty else { continue }
                 let startSec = Double(p.startMs) / 1000.0
                 let endSec = max(startSec, Double(p.endMs) / 1000.0)
-                let label = TranscriptSegment.formatTingwuSpeakerLabel(
+                let label = TranscriptSegment.formatDiarizedSpeakerLabel(
                     rawSpeakerId: p.speakerId,
+                    speakerName: p.speakerName,
                     track: .me,
                     recordingMode: .micOnly
                 )
@@ -896,7 +1108,7 @@ public struct OfflineRefinementService: Sendable {
                     audioFile: "",
                     status: .done,
                     text: text,
-                    provider: "qianwen_offline",
+                    provider: providerTag,
                     attempts: 1,
                     echoSuppressed: false,
                     errorMessage: nil,
@@ -922,8 +1134,9 @@ public struct OfflineRefinementService: Sendable {
                 guard !text.isEmpty else { continue }
                 let startSec = Double(p.startMs) / 1000.0
                 let endSec = max(startSec, Double(p.endMs) / 1000.0)
-                let label = TranscriptSegment.formatTingwuSpeakerLabel(
+                let label = TranscriptSegment.formatDiarizedSpeakerLabel(
                     rawSpeakerId: p.speakerId,
+                    speakerName: p.speakerName,
                     track: trackForMode,
                     recordingMode: .micOnly
                 )
@@ -936,7 +1149,7 @@ public struct OfflineRefinementService: Sendable {
                     audioFile: "",
                     status: .done,
                     text: text,
-                    provider: "qianwen_offline",
+                    provider: providerTag,
                     attempts: 1,
                     echoSuppressed: false,
                     errorMessage: nil,

@@ -418,19 +418,51 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
         track: SpeakerTrack,
         recordingMode: RecordingMode
     ) -> String? {
+        formatDiarizedSpeakerLabel(
+            rawSpeakerId: rawSpeakerId,
+            speakerName: nil,
+            track: track,
+            recordingMode: recordingMode
+        )
+    }
+
+    public static func formatDiarizedSpeakerLabel(
+        rawSpeakerId: String?,
+        speakerName: String? = nil,
+        track: SpeakerTrack,
+        recordingMode: RecordingMode
+    ) -> String? {
         if recordingMode == .dual && track == .me {
             return nil
         }
-        guard let raw = rawSpeakerId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return nil
-        }
+
         let normalized: String
-        if raw.hasPrefix("发言人") {
-            normalized = raw
-        } else if raw.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) }) {
-            normalized = "发言人\(raw)"
+        if let name = speakerName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            normalized = name
         } else {
-            normalized = raw
+            guard let raw = rawSpeakerId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return nil
+            }
+            if raw.hasPrefix("发言人") {
+                normalized = raw
+            } else if raw.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) }) {
+                if let parsed = Int(raw) {
+                    normalized = "发言人\(parsed == 0 ? 1 : parsed)"
+                } else {
+                    normalized = "发言人\(raw)"
+                }
+            } else if raw.lowercased().hasPrefix("speaker_") {
+                let suffix = String(raw.dropFirst("speaker_".count))
+                if !suffix.isEmpty,
+                   suffix.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) }),
+                   let parsed = Int(suffix) {
+                    normalized = "发言人\(parsed == 0 ? 1 : parsed)"
+                } else {
+                    normalized = raw
+                }
+            } else {
+                normalized = raw
+            }
         }
 
         switch recordingMode {
@@ -1016,6 +1048,14 @@ public enum RealtimeASRBackendKind: String, Codable, Sendable, CaseIterable, Has
         case .tingwuOpenAPI: return "官方通义听悟 OpenAPI（直连 WS）"
         }
     }
+
+    public var shortSetupLabel: String {
+        switch self {
+        case .asrHub: return "asr-hub"
+        case .tingwuQianwen: return "千问听悟"
+        case .tingwuOpenAPI: return "听悟 OpenAPI"
+        }
+    }
 }
 
 public enum TingwuTicketSourceKind: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
@@ -1178,6 +1218,25 @@ public struct HotKeyBinding: Codable, Sendable, Equatable {
     }
 }
 
+public enum OfflineRefinementBackendKind: String, Codable, CaseIterable, Sendable, Identifiable {
+    case auto = "auto"
+    case qianwenCloud = "qianwen"
+    case asrHubLocal = "asr_hub"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto:
+            return "自动（常规千问 / 本地隐私走 asr-hub）"
+        case .qianwenCloud:
+            return "千问听悟云端精转（含章节）"
+        case .asrHubLocal:
+            return "自控 asr-hub 声纹精转"
+        }
+    }
+}
+
 public struct AppConfig: Codable, Sendable, Equatable {
     public var asrBaseURL: String
     public var asrProvider: String
@@ -1226,6 +1285,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var tingwuTicketSource: TingwuTicketSourceKind
     public var tingwuAutoRolloverSeconds: TimeInterval
     public var tingwuOfficialJoinURL: String
+    public var tingwuAutoCleanupCloudRecords: Bool
+    public var offlineRefinementBackend: OfflineRefinementBackendKind
+    public var asrHubOnlineDiarizationEnabled: Bool
     public var preferredMicrophoneUID: String
     public var workbenchAlwaysOnTop: Bool
 
@@ -1311,6 +1373,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
         case tingwuTicketSource
         case tingwuAutoRolloverSeconds
         case tingwuOfficialJoinURL
+        case tingwuAutoCleanupCloudRecords
+        case offlineRefinementBackend
+        case asrHubOnlineDiarizationEnabled
         case preferredMicrophoneUID
         case workbenchAlwaysOnTop
         case localCLIAgent
@@ -1388,6 +1453,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.tingwuTicketSource = try container.decodeIfPresent(TingwuTicketSourceKind.self, forKey: .tingwuTicketSource) ?? defaults.tingwuTicketSource
         self.tingwuAutoRolloverSeconds = try container.decodeIfPresent(TimeInterval.self, forKey: .tingwuAutoRolloverSeconds) ?? defaults.tingwuAutoRolloverSeconds
         self.tingwuOfficialJoinURL = try container.decodeIfPresent(String.self, forKey: .tingwuOfficialJoinURL) ?? defaults.tingwuOfficialJoinURL
+        self.tingwuAutoCleanupCloudRecords = try container.decodeIfPresent(Bool.self, forKey: .tingwuAutoCleanupCloudRecords) ?? defaults.tingwuAutoCleanupCloudRecords
+        self.offlineRefinementBackend = try container.decodeIfPresent(OfflineRefinementBackendKind.self, forKey: .offlineRefinementBackend) ?? defaults.offlineRefinementBackend
+        self.asrHubOnlineDiarizationEnabled = try container.decodeIfPresent(Bool.self, forKey: .asrHubOnlineDiarizationEnabled) ?? defaults.asrHubOnlineDiarizationEnabled
         self.preferredMicrophoneUID = try container.decodeIfPresent(String.self, forKey: .preferredMicrophoneUID) ?? defaults.preferredMicrophoneUID
         self.workbenchAlwaysOnTop = try container.decodeIfPresent(Bool.self, forKey: .workbenchAlwaysOnTop) ?? defaults.workbenchAlwaysOnTop
         self.localCLIAgent = try container.decodeIfPresent(TerminalAgentKind.self, forKey: .localCLIAgent) ?? defaults.localCLIAgent
@@ -1409,7 +1477,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         asrBaseURL: String = "http://127.0.0.1:8765",
         asrProvider: String = "auto",
         captureEngine: CaptureEngineKind = .processTap,
-        recordingMode: RecordingMode = .dual,
+        recordingMode: RecordingMode = .micOnly,
         audioFormat: AudioChunkFormat = .aac,
         echoGuardMode: EchoGuardMode = .auto,
         defaultScenario: ScenarioProfile = .auto,
@@ -1461,7 +1529,10 @@ public struct AppConfig: Codable, Sendable, Equatable {
         secondScreenEnabled: Bool = false,
         secondScreenPort: Int = 47823,
         stealthNotchWhenIdle: Bool = false,
-        hotKeyBindings: [String: HotKeyBinding]? = nil
+        hotKeyBindings: [String: HotKeyBinding]? = nil,
+        tingwuAutoCleanupCloudRecords: Bool = false,
+        offlineRefinementBackend: OfflineRefinementBackendKind = .auto,
+        asrHubOnlineDiarizationEnabled: Bool = true
     ) {
         self.asrBaseURL = asrBaseURL
         self.asrProvider = asrProvider
@@ -1519,6 +1590,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.secondScreenPort = secondScreenPort
         self.stealthNotchWhenIdle = stealthNotchWhenIdle
         self.hotKeyBindings = hotKeyBindings
+        self.tingwuAutoCleanupCloudRecords = tingwuAutoCleanupCloudRecords
+        self.offlineRefinementBackend = offlineRefinementBackend
+        self.asrHubOnlineDiarizationEnabled = asrHubOnlineDiarizationEnabled
     }
 
     /// Merges built-in recipes with user custom recipes, deduplicated by normalized slash command

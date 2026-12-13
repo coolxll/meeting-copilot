@@ -124,7 +124,7 @@ public struct SummaryDocumentView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(
-                            coordinator.aiEgressDisabled
+                            coordinator.isOfflineRefinementBlockedByPrivacy
                                 ? Color.white.opacity(0.08)
                                 : Color.teal.opacity(0.68),
                             in: RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -133,10 +133,16 @@ public struct SummaryDocumentView: View {
                     .buttonStyle(.plain)
                     .disabled(
                         coordinator.isRefiningOffline
-                            || coordinator.aiEgressDisabled
+                            || coordinator.isOfflineRefinementBlockedByPrivacy
                             || coordinator.isSessionActive
                     )
-                    .help("合并本地音频切片并提交云端离线精转，回填多人声纹与自动章节速览")
+                    .help(
+                        coordinator.isOfflineRefinementBlockedByPrivacy
+                            ? "本场已关闭 AI 外发，无法执行千问云端离线精转"
+                            : (coordinator.resolvedOfflineRefinementBackend == .asrHubLocal
+                                ? "合并本地音频切片并提交自控 asr-hub 声纹离线精转（隐私模式下强制 local_only）"
+                                : "合并本地音频切片并提交云端离线精转，回填多人声纹与自动章节速览")
+                    )
                 }
 
                 // Copy Markdown
@@ -272,7 +278,7 @@ public struct SummaryDocumentView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
                         .background(
-                            coordinator.aiEgressDisabled
+                            coordinator.isOfflineRefinementBlockedByPrivacy
                                 ? Color.gray.opacity(0.3)
                                 : Color.teal.opacity(0.75),
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -281,7 +287,7 @@ public struct SummaryDocumentView: View {
                     .buttonStyle(.plain)
                     .disabled(
                         coordinator.isRefiningOffline
-                            || coordinator.aiEgressDisabled
+                            || coordinator.isOfflineRefinementBlockedByPrivacy
                             || coordinator.isSessionActive
                     )
                 }

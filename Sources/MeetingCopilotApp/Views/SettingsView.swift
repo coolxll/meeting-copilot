@@ -646,7 +646,13 @@ public struct SettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                Text("千问听悟链路会将音频与纪要暂存于个人千问空间；开启「本场关闭 AI 外发」或插件离线时自动回落自控 asr-hub。")
+                Toggle("录制/离线精转结束后自动清理千问云空间记录", isOn: $settingsDraft.draftConfig.tingwuAutoCleanupCloudRecords)
+
+                Text(
+                    settingsDraft.draftConfig.tingwuAutoCleanupCloudRecords
+                        ? "已开启自动清理：实时录制或离线精转结束后会自动删除千问云空间中的对应记录（本地纪要与音频不受影响）；开启「本场关闭 AI 外发」或插件离线时自动回落自控 asr-hub。"
+                        : "默认保留云端记录：千问听悟链路会将音频与纪要保留在个人千问空间（便于千问网页端复查）；开启上方开关后可在结束后自动清理，开启「本场关闭 AI 外发」或插件离线时自动回落自控 asr-hub。"
+                )
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -822,6 +828,21 @@ public struct SettingsView: View {
                         .lineLimit(2)
                 }
             }
+
+            Divider()
+
+            Picker("会后离线精转后端", selection: $settingsDraft.draftConfig.offlineRefinementBackend) {
+                ForEach(OfflineRefinementBackendKind.allCases) { backend in
+                    Text(backend.displayName).tag(backend)
+                }
+            }
+
+            Toggle("asr-hub 会中实时声纹分离（需服务端支持）", isOn: $settingsDraft.draftConfig.asrHubOnlineDiarizationEnabled)
+
+            Text("自动模式下，常规会议默认走千问听悟云端精转（含章节），开启「本场关闭 AI 外发」后自动切换至自控 asr-hub 本地声纹精转并强制附带 local_only=true；会中实时声纹仅对双轨远端或纯麦轨生效。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         } header: {
             sectionHeader("实时转写引擎（听悟云流式 / 自控 asr-hub）", mode: .saveBuffered)
         }

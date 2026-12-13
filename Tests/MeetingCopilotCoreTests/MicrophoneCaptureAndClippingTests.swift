@@ -18,6 +18,18 @@ struct MicrophoneCaptureAndClippingTests {
 
         let defaultInit = AppConfig()
         #expect(defaultInit.preferredMicrophoneUID == "")
+        #expect(defaultInit.recordingMode == .micOnly)
+
+        let legacyWithoutRecordingModeJSON = Data(#"{"asrBaseURL":"http://127.0.0.1:9000"}"#.utf8)
+        let decodedWithoutRecordingMode = try MeetingCoding.makeDecoder().decode(
+            AppConfig.self,
+            from: legacyWithoutRecordingModeJSON
+        )
+        #expect(decodedWithoutRecordingMode.recordingMode == .micOnly)
+
+        for backend in RealtimeASRBackendKind.allCases {
+            #expect(!backend.shortSetupLabel.isEmpty)
+        }
 
         var custom = AppConfig(preferredMicrophoneUID: "BuiltInMicrophoneDevice")
         #expect(custom.preferredMicrophoneUID == "BuiltInMicrophoneDevice")

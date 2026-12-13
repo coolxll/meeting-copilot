@@ -293,8 +293,10 @@ public final class MeetingCoordinator {
     public var draftTitle: String = ""
     public var draftScenario: ScenarioProfile = .auto
     var hasExplicitDraftScenarioSelection: Bool = false
-    public var draftRecordingMode: RecordingMode = .dual
+    public var draftRecordingMode: RecordingMode = .micOnly
     var hasExplicitDraftRecordingModeSelection: Bool = false
+    public var draftASRStreamingBackend: RealtimeASRBackendKind? = nil
+    public var activeSessionASRStreamingBackend: RealtimeASRBackendKind? = nil
     public var draftSteeringAnchors: [SteeringAnchor] = []
     public var draftAIEgressDisabled: Bool = false
     public var setupCalendarBannerDismissed: Bool = false
@@ -530,6 +532,7 @@ public final class MeetingCoordinator {
     var activeTingwuGeneration: UInt64 = 0
     var activeASRHubPreview: ASRHubLivePreviewManager?
     var activeASRHubPreviewGeneration: UInt64 = 0
+    var asrHubOnlineDiarizationAvailable: Bool = false
     @ObservationIgnored var lastTingwuFinalEndOffsetByTrack: [SpeakerTrack: Double] = [:]
     @ObservationIgnored var enqueuedBackfillChunkIds: Set<String> = []
     @ObservationIgnored var historicalRecoverableDebounceTask: Task<Void, Never>?
@@ -622,6 +625,8 @@ public final class MeetingCoordinator {
         activeInterventionLevel = config.advisorInterventionLevel
         draftRecordingMode = config.recordingMode
         hasExplicitDraftRecordingModeSelection = false
+        draftASRStreamingBackend = nil
+        activeSessionASRStreamingBackend = nil
 
         let legacyPlaintextJoinURL = config.tingwuOfficialJoinURL.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
@@ -1005,6 +1010,14 @@ public final class MeetingCoordinator {
         return currentSession?.audioMode ?? config.recordingMode
     }
 
+    public var effectiveDraftASRStreamingBackend: RealtimeASRBackendKind {
+        draftASRStreamingBackend ?? config.asrStreamingBackend
+    }
+
+    public var effectiveASRStreamingBackend: RealtimeASRBackendKind {
+        activeSessionASRStreamingBackend ?? effectiveDraftASRStreamingBackend
+    }
+
     public var activeScenario: ScenarioProfile {
         currentSession?.scenario ?? draftScenario
     }
@@ -1070,7 +1083,7 @@ public final class MeetingCoordinator {
 
         // 3. Realtime ASR engine (skipped when aiEgressDisabled)
         if !aiEgressDisabled && !isRealtimeASRConfigured {
-            switch config.asrStreamingBackend {
+            switch effectiveASRStreamingBackend {
             case .tingwuQianwen:
                 let canProbeDirectly = (openCLIBinaryPath != nil) || bridgeStatus.isConnected
                 let detail: String

@@ -1960,4 +1960,62 @@ struct OfflineRefinementServiceTests {
             }
         }
     }
+
+    @Test("OpenCLIQianwenRecordProvider.finishTicket passes --duration-ms and bounded --realtime-paragraphs-json")
+    func openCLIFinishTicketPassesDurationMsAndBoundedParagraphs() async throws {
+        let runner = RecordingCommandRunner(
+            result: ProcessExecutionResult(
+                exitCode: 0,
+                stdout: #"[{"action":"finish","status":"finished"}]"#,
+                stderr: ""
+            )
+        )
+        let provider = OpenCLIQianwenRecordProvider(
+            commandRunner: runner,
+            opencliPath: "/usr/local/bin/opencli"
+        )
+        let ticket = TingwuSessionTicket(
+            minutesId: "min_cli_1",
+            noteId: "note_cli_1",
+            taskId: "task_cli_1",
+            materialId: "mat_cli_1",
+            meetingJoinUrl: ""
+        )
+        try await provider.finishTicket(
+            ticket,
+            durationMs: 6543,
+            title: "CLI 测试",
+            realtimeParagraphs: [
+                TingwuRealtimeParagraph(speaker: "发言人1", content: "第一句", wordFirstStartMs: 120),
+                TingwuRealtimeParagraph(speaker: "", content: "   ", wordFirstStartMs: 200)
+            ]
+        )
+
+        let args = await runner.lastArguments ?? []
+        #expect(args.contains("--duration-ms"))
+        #expect(args.contains("6543"))
+        #expect(args.contains("--duration"))
+        #expect(args.contains("7"))
+        #expect(args.contains("--realtime-paragraphs-json"))
+        if let jsonIdx = args.firstIndex(of: "--realtime-paragraphs-json"), jsonIdx + 1 < args.count {
+            let jsonText = args[jsonIdx + 1]
+            let decoded = try JSONDecoder().decode([TingwuRealtimeParagraph].self, from: Data(jsonText.utf8))
+            #expect(decoded == [TingwuRealtimeParagraph(speaker: "发言人1", content: "第一句", wordFirstStartMs: 120)])
+        } else {
+            Issue.record("Missing --realtime-paragraphs-json value")
+        }
+
+        // Verify 60KB cap keeps latest paragraphs within budget
+        let huge = (0..<400).map { idx in
+            TingwuRealtimeParagraph(
+                speaker: "发言人1",
+                content: "段落\(idx)_" + String(repeating: "测", count: 120),
+                wordFirstStartMs: idx * 1000
+            )
+        }
+        let bounded = OpenCLIQianwenRecordProvider.encodeBoundedRealtimeParagraphsJSON(huge, maxBytes: 60_000)
+        #expect(bounded != nil)
+        #expect((bounded?.utf8.count ?? Int.max) <= 60_000)
+        #expect(bounded?.contains("段落399_") == true)
+    }
 }

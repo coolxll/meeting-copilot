@@ -14,51 +14,54 @@ public enum ObsidianExporterError: Error, LocalizedError, Sendable, Equatable {
 public struct ObsidianExporter: Sendable {
     public init() {}
 
+    /// Renders the main meeting note Markdown.
+    /// When `transcriptFilename` is provided (default behavior of `export(...)` when transcript segments exist),
+    /// the note links to the companion `*_原始转写.md` file instead of inlining thousands of transcript lines.
     public func renderMarkdown(
         session: LoadedSession,
-        summary: String? = nil
+        summary: String? = nil,
+        transcriptFilename: String? = nil,
+        exportedAt: Date = Date()
     ) -> String {
         let meta = session.metadata
         let dateStr = MeetingCoding.formatDateOnly(meta.startedAt)
-        let isoStarted = ISO8601DateFormatter().string(from: meta.startedAt)
-        let durationSec: Double
-        if let endedAt = meta.endedAt {
-            durationSec = max(0, endedAt.timeIntervalSince(meta.startedAt))
-        } else if let lastEnd = session.segments.map(\.endOffsetSec).max() {
-            durationSec = max(0, lastEnd)
-        } else {
-            durationSec = 0
-        }
-        let durationMin = max(1, Int((durationSec / 60.0).rounded()))
-        let escapedSessionId = Self.escapeYAMLDoubleQuoted(meta.sessionId)
+        let exportedDateStr = MeetingCoding.formatDateOnly(exportedAt)
+        let weekInfo = Self.isoWeekInfo(for: meta.startedAt)
+        let durationMin = Self.durationMinutes(for: session)
         let escapedTitle = Self.escapeYAMLDoubleQuoted(meta.title)
+        let displayTitle = Self.cleanHeadingTitle(meta.title)
 
         var lines: [String] = [
             "---",
             "type: meeting",
-            "session_id: \"\(escapedSessionId)\"",
             "title: \"\(escapedTitle)\"",
-            "scenario: \(meta.scenario.rawValue)",
-            "audio_mode: \(meta.audioMode.rawValue)",
             "date: \(dateStr)",
-            "started_at: \"\(isoStarted)\"",
+            "week: \(weekInfo.yamlValue)",
             "duration_min: \(durationMin)",
             "tags:",
             "  - meeting",
             "  - \(meta.scenario.rawValue)",
             "---",
             "",
-            "# \(meta.title)",
+            "# \(displayTitle)",
             "",
-            "## 会议纪要",
-            ""
+            "- 会议日期：\(dateStr)",
+            "- 整理日期：\(exportedDateStr)",
+            "- 会议时长：约 \(durationMin) 分钟"
         ]
 
-        let cleanSummary = summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !cleanSummary.isEmpty {
-            lines.append(cleanSummary)
-        } else {
-            lines.append("_暂无结构化终稿纪要（可通过本地 MCP / 增量剪贴板或 P1 伴侣插件生成）。_")
+        if let transcriptFilename, !transcriptFilename.isEmpty {
+            let linkTarget = Self.markdownRelativeLinkTarget(transcriptFilename)
+            lines.append("- 原始转写：[原始转写](\(linkTarget))")
+        }
+
+        let normalizedSummary = Self.normalizeSummaryBody(summary ?? "")
+        if !normalizedSummary.isEmpty {
+            lines.append("")
+            lines.append(normalizedSummary)
+        } else if transcriptFilename == nil && meta.chapters.isEmpty && session.bookmarks.isEmpty {
+            lines.append("")
+            lines.append("_暂无终稿纪要。_")
         }
 
         if !meta.chapters.isEmpty {
@@ -80,12 +83,10 @@ public struct ObsidianExporter: Sendable {
             }
         }
 
-        lines.append("")
-        lines.append("## 关键微书签")
-        lines.append("")
-        if session.bookmarks.isEmpty {
-            lines.append("_本次会议未添加微书签。_")
-        } else {
+        if !session.bookmarks.isEmpty {
+            lines.append("")
+            lines.append("## 关键微书签")
+            lines.append("")
             for bm in session.bookmarks {
                 let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: bm.offsetSec)
                 let rel = MeetingCoding.formatOffset(bm.offsetSec)
@@ -94,12 +95,55 @@ public struct ObsidianExporter: Sendable {
             }
         }
 
+        // Single-file fallback (when caller invokes renderMarkdown directly without a companion transcript file)
+        if transcriptFilename == nil {
+            let visibleSegments = session.segments.filter(\.isVisibleInTranscript)
+            if !visibleSegments.isEmpty {
+                lines.append("")
+                lines.append("## 原始转写")
+                lines.append("")
+                for seg in visibleSegments {
+                    let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: seg.startOffsetSec)
+                    let rel = MeetingCoding.formatOffset(seg.startOffsetSec)
+                    let sanitized = seg.text
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .replacingOccurrences(of: "\n", with: " ")
+                    lines.append("- **[\(clock) | \(rel)] \(seg.effectiveSpeakerDisplayName)**：\(sanitized)")
+                }
+            }
+        }
+
         lines.append("")
-        lines.append("> [!quote]- 完整逐字稿（点击展开）")
+        return lines.joined(separator: "\n")
+    }
+
+    /// Renders the companion `*_原始转写.md` Markdown file.
+    public func renderTranscriptMarkdown(
+        session: LoadedSession,
+        summaryFilename: String? = nil
+    ) -> String {
+        let meta = session.metadata
+        let dateStr = MeetingCoding.formatDateOnly(meta.startedAt)
+        let durationMin = Self.durationMinutes(for: session)
+        let displayTitle = Self.cleanHeadingTitle(meta.title)
+
+        var lines: [String] = [
+            "# \(displayTitle) · 原始转写",
+            "",
+            "- 会议日期：\(dateStr)",
+            "- 会议时长：约 \(durationMin) 分钟"
+        ]
+        if let summaryFilename, !summaryFilename.isEmpty {
+            let linkTarget = Self.markdownRelativeLinkTarget(summaryFilename)
+            lines.append("- 关联纪要：[会议纪要](\(linkTarget))")
+        }
+        lines.append("")
+        lines.append("---")
+        lines.append("")
 
         let visibleSegments = session.segments.filter(\.isVisibleInTranscript)
         if visibleSegments.isEmpty {
-            lines.append("> _暂无逐字稿内容_")
+            lines.append("_暂无逐字稿内容。_")
         } else {
             for seg in visibleSegments {
                 let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: seg.startOffsetSec)
@@ -107,12 +151,27 @@ public struct ObsidianExporter: Sendable {
                 let sanitized = seg.text
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .replacingOccurrences(of: "\n", with: " ")
-                lines.append("> **[\(clock) | \(rel)] \(seg.effectiveSpeakerDisplayName)**：\(sanitized)")
+                lines.append("- **[\(clock) | \(rel)] \(seg.effectiveSpeakerDisplayName)**：\(sanitized)")
             }
         }
         lines.append("")
-
         return lines.joined(separator: "\n")
+    }
+
+    /// Resolves the weekly archive directory `{vault}/{YYYY}/W{WW}_{MMDD}-{MMDD}` for `date`,
+    /// avoiding duplicate year/week segments if `targetDirectory` already points at a year or week folder.
+    public static func weeklyArchiveDirectory(for date: Date, under targetDirectory: URL) -> URL {
+        let weekInfo = isoWeekInfo(for: date)
+        let lastComponent = targetDirectory.lastPathComponent
+        if lastComponent == weekInfo.folderName || isWeekFolderName(lastComponent) {
+            return targetDirectory
+        }
+        if lastComponent == String(weekInfo.year) || isFourDigitYear(lastComponent) {
+            return targetDirectory.appendingPathComponent(weekInfo.folderName, isDirectory: true)
+        }
+        return targetDirectory
+            .appendingPathComponent(String(weekInfo.year), isDirectory: true)
+            .appendingPathComponent(weekInfo.folderName, isDirectory: true)
     }
 
     @discardableResult
@@ -124,46 +183,204 @@ public struct ObsidianExporter: Sendable {
         overwriteExisting: Bool = false
     ) throws -> URL {
         let fm = FileManager.default
-        try fm.createDirectory(at: targetDirectory, withIntermediateDirectories: true)
+        let archiveDir = Self.weeklyArchiveDirectory(for: session.metadata.startedAt, under: targetDirectory)
+        try fm.createDirectory(at: archiveDir, withIntermediateDirectories: true)
 
         let baseName: String
         if let filename {
             baseName = try Self.validateCustomFilename(filename)
         } else {
-            let safeId = Self.defaultFilenameBase(for: session.metadata)
-            baseName = "\(safeId).md"
+            baseName = "\(Self.defaultSummaryFilenameStem(for: session.metadata)).md"
         }
 
         let targetURL = try Self.resolveTargetURL(
             baseFilename: baseName,
-            in: targetDirectory,
+            in: archiveDir,
             overwriteExisting: overwriteExisting,
             fileManager: fm
         )
-        let resolvedName = targetURL.lastPathComponent
-        let tmpURL = targetDirectory.appendingPathComponent(".\(resolvedName).\(UUID().uuidString).tmp")
-        let markdown = renderMarkdown(session: session, summary: summary)
+        let resolvedSummaryName = targetURL.lastPathComponent
 
-        try Data(markdown.utf8).write(to: tmpURL, options: [.atomic])
-        if overwriteExisting && fm.fileExists(atPath: targetURL.path) {
-            _ = try fm.replaceItemAt(targetURL, withItemAt: tmpURL)
-        } else {
-            try fm.moveItem(at: tmpURL, to: targetURL)
+        let visibleSegments = session.segments.filter(\.isVisibleInTranscript)
+        var transcriptFilename: String?
+        if !visibleSegments.isEmpty {
+            let candidateTranscriptName = Self.companionTranscriptFilename(forSummaryFilename: resolvedSummaryName)
+            let transcriptURL = try Self.resolveTargetURL(
+                baseFilename: candidateTranscriptName,
+                in: archiveDir,
+                overwriteExisting: overwriteExisting,
+                fileManager: fm
+            )
+            let transcriptMarkdown = renderTranscriptMarkdown(
+                session: session,
+                summaryFilename: resolvedSummaryName
+            )
+            try Self.atomicWrite(transcriptMarkdown, to: transcriptURL, overwriteExisting: overwriteExisting, fileManager: fm)
+            transcriptFilename = transcriptURL.lastPathComponent
         }
+
+        let markdown = renderMarkdown(
+            session: session,
+            summary: summary,
+            transcriptFilename: transcriptFilename
+        )
+        try Self.atomicWrite(markdown, to: targetURL, overwriteExisting: overwriteExisting, fileManager: fm)
         return targetURL
     }
 
     // MARK: - Helpers
 
-    private static func defaultFilenameBase(for metadata: SessionMetadata) -> String {
-        let candidate = metadata.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        if SessionStore.isValidSessionId(candidate) && !candidate.isEmpty {
-            return candidate
+    struct ISOWeekInfo: Equatable {
+        let year: Int
+        let weekOfYear: Int
+        let folderName: String
+        let yamlValue: String
+    }
+
+    static func isoWeekInfo(for date: Date, timeZone: TimeZone = .current) -> ISOWeekInfo {
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = timeZone
+        let year = calendar.component(.yearForWeekOfYear, from: date)
+        let week = calendar.component(.weekOfYear, from: date)
+
+        var startComps = DateComponents()
+        startComps.yearForWeekOfYear = year
+        startComps.weekOfYear = week
+        startComps.weekday = 2 // Monday in ISO-8601
+        let monday = calendar.date(from: startComps) ?? date
+        let sunday = calendar.date(byAdding: .day, value: 6, to: monday) ?? date
+
+        let mmdd = DateFormatter()
+        mmdd.calendar = calendar
+        mmdd.locale = Locale(identifier: "en_US_POSIX")
+        mmdd.timeZone = timeZone
+        mmdd.dateFormat = "MMdd"
+
+        let startMMDD = mmdd.string(from: monday)
+        let endMMDD = mmdd.string(from: sunday)
+        let weekTwoDigits = String(format: "%02d", week)
+        return ISOWeekInfo(
+            year: year,
+            weekOfYear: week,
+            folderName: "W\(weekTwoDigits)_\(startMMDD)-\(endMMDD)",
+            yamlValue: "\(year)-W\(weekTwoDigits)"
+        )
+    }
+
+    private static func isFourDigitYear(_ value: String) -> Bool {
+        value.count == 4 && value.allSatisfy(\.isASCII) && value.allSatisfy(\.isNumber)
+    }
+
+    private static func isWeekFolderName(_ value: String) -> Bool {
+        // Matches W01_1229-0104 .. W53_...
+        guard value.hasPrefix("W"), let underscoreIdx = value.firstIndex(of: "_") else { return false }
+        let weekPart = value[value.index(after: value.startIndex)..<underscoreIdx]
+        return (1...2).contains(weekPart.count) && weekPart.allSatisfy(\.isNumber)
+    }
+
+    private static func durationMinutes(for session: LoadedSession) -> Int {
+        let meta = session.metadata
+        let durationSec: Double
+        if let endedAt = meta.endedAt {
+            durationSec = max(0, endedAt.timeIntervalSince(meta.startedAt))
+        } else if let lastEnd = session.segments.map(\.endOffsetSec).max() {
+            durationSec = max(0, lastEnd)
+        } else {
+            durationSec = 0
         }
-        let dateStr = MeetingCoding.formatDateOnly(metadata.startedAt)
-        let timeStr = MeetingCoding.formatHourMinuteCompact(metadata.startedAt)
-        let slug = MeetingCoding.slugify(metadata.title)
-        return "\(dateStr)_\(timeStr)_\(slug)"
+        return max(1, Int((durationSec / 60.0).rounded()))
+    }
+
+    private static func cleanHeadingTitle(_ raw: String) -> String {
+        let collapsed = raw
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return collapsed.isEmpty ? "未命名会议" : collapsed
+    }
+
+    private static func defaultSummaryFilenameStem(for metadata: SessionMetadata) -> String {
+        let compactDate = MeetingCoding.formatDateOnly(metadata.startedAt).replacingOccurrences(of: "-", with: "")
+        var title = sanitizeFilenameTitle(metadata.title)
+        for suffix in ["_会议纪要", "-会议纪要", " 会议纪要", "会议纪要"] {
+            if title.hasSuffix(suffix) && title.count > suffix.count {
+                title = String(title.dropLast(suffix.count)).trimmingCharacters(in: CharacterSet(charactersIn: " _-"))
+                break
+            }
+        }
+        if title.isEmpty {
+            title = "未命名会议"
+        }
+        return "\(compactDate)_\(title)_会议纪要"
+    }
+
+    private static func companionTranscriptFilename(forSummaryFilename summaryFilename: String) -> String {
+        let stem = summaryFilename.hasSuffix(".md")
+            ? String(summaryFilename.dropLast(3))
+            : summaryFilename
+        if stem.hasSuffix("_会议纪要") {
+            return "\(stem.dropLast(5))_原始转写.md"
+        }
+        // Handle collision suffix like `20261212_会议_会议纪要-2` -> `20261212_会议_原始转写-2.md`
+        if let range = stem.range(of: "_会议纪要-", options: .backwards) {
+            let prefix = stem[..<range.lowerBound]
+            let suffix = stem[range.upperBound...]
+            return "\(prefix)_原始转写-\(suffix).md"
+        }
+        return "\(stem)_原始转写.md"
+    }
+
+    private static func sanitizeFilenameTitle(_ raw: String) -> String {
+        var cleaned = raw
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+        let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
+        cleaned = cleaned.unicodeScalars.map { forbidden.contains($0) ? " " : String($0) }.joined()
+        let parts = cleaned.split(whereSeparator: { $0.isWhitespace })
+        cleaned = parts.joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: ". _-"))
+        if cleaned.count > 80 {
+            cleaned = String(cleaned.prefix(80)).trimmingCharacters(in: CharacterSet(charactersIn: ". _-"))
+        }
+        return cleaned
+    }
+
+    /// Strips redundant leading H1 title / `# 会议纪要` from AI-generated summaries so heading levels stay clean.
+    private static func normalizeSummaryBody(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var lines = trimmed.components(separatedBy: "\n")
+        while let first = lines.first?.trimmingCharacters(in: .whitespaces), first.isEmpty {
+            lines.removeFirst()
+        }
+        if let first = lines.first?.trimmingCharacters(in: .whitespaces), first.hasPrefix("# ") {
+            lines.removeFirst()
+            while let next = lines.first?.trimmingCharacters(in: .whitespaces), next.isEmpty {
+                lines.removeFirst()
+            }
+        }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func markdownRelativeLinkTarget(_ filename: String) -> String {
+        filename.replacingOccurrences(of: " ", with: "%20")
+    }
+
+    private static func atomicWrite(
+        _ content: String,
+        to targetURL: URL,
+        overwriteExisting: Bool,
+        fileManager fm: FileManager
+    ) throws {
+        let dir = targetURL.deletingLastPathComponent()
+        let tmpURL = dir.appendingPathComponent(".\(targetURL.lastPathComponent).\(UUID().uuidString).tmp")
+        try Data(content.utf8).write(to: tmpURL, options: [.atomic])
+        if overwriteExisting && fm.fileExists(atPath: targetURL.path) {
+            _ = try fm.replaceItemAt(targetURL, withItemAt: tmpURL)
+        } else {
+            try fm.moveItem(at: tmpURL, to: targetURL)
+        }
     }
 
     private static func resolveTargetURL(

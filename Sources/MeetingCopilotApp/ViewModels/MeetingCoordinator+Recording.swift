@@ -96,6 +96,8 @@ extension MeetingCoordinator {
         let effectiveMode = modeOverride ?? (wasPaused ? config.recordingMode : draftRecordingMode)
         let effectiveScenario = scenarioOverride
             ?? (wasPaused ? config.defaultScenario : (hasExplicitDraftScenarioSelection ? draftScenario : config.defaultScenario))
+        let effectiveASRBackend = wasPaused ? config.asrStreamingBackend : effectiveDraftASRStreamingBackend
+        activeSessionASRStreamingBackend = effectiveASRBackend
 
         let resolvedTitle: String
         let trimmedDraft = (wasInNewDraft ? sessionTitleDraft : (wasPaused ? "" : draftTitle))
@@ -194,6 +196,7 @@ extension MeetingCoordinator {
             silenceNudgeActive = false
             reloadContextPack()
             await syncSessionAnchorsAndKnowledge(for: meta)
+            await syncTranscriptionQueueDiarizationState()
 
             let captureNotice = try await startAudioCapture(for: meta, startingSequence: 1, initialOffsetSec: 0.0)
             if pendingStopAfterTransition {
@@ -227,6 +230,7 @@ extension MeetingCoordinator {
                 }
             }
             pendingStopAfterTransition = false
+            activeSessionASRStreamingBackend = nil
             recordingState = .idle
             await refreshSessionHistory()
             warningBanner = .captureError(engine: config.captureEngine, message: error.localizedDescription)
@@ -270,8 +274,11 @@ extension MeetingCoordinator {
 
         stopAudioPlaybackAndClearManifestCache()
         await stopMicrophoneTest()
+        if activeSessionASRStreamingBackend == nil {
+            activeSessionASRStreamingBackend = effectiveDraftASRStreamingBackend
+        }
         if committedASRTokenLoadFailed
-            || (config.asrStreamingBackend == .tingwuOpenAPI && committedTingwuOfficialJoinURLLoadFailed) {
+            || (effectiveASRStreamingBackend == .tingwuOpenAPI && committedTingwuOfficialJoinURLLoadFailed) {
             await configureTranscriptionQueue(retryLockedKeychain: true)
         }
         let nextSeq = await nextSequenceForSession(meta)
@@ -336,6 +343,7 @@ extension MeetingCoordinator {
     func stopSessionInternal(triggerRetentionScan: Bool, finalizeToIdle: Bool = true) async {
         await stopSecondScreenServerForSessionBoundary()
         guard let meta = currentSession else {
+            activeSessionASRStreamingBackend = nil
             if finalizeToIdle {
                 recordingState = .idle
             }
@@ -348,6 +356,7 @@ extension MeetingCoordinator {
         await stopASRHubLivePreview()
         stopAudioPlaybackAndClearManifestCache()
         tingwuStatusNotice = nil
+        activeSessionASRStreamingBackend = nil
         stopElapsedTimer()
         if let segStart = currentSegmentStartDate {
             accumulatedActiveSeconds += Date().timeIntervalSince(segStart)
@@ -606,6 +615,7 @@ extension MeetingCoordinator {
         }
         let nextSeq = await nextSequenceForSession(meta)
         let resumeOffset = sessionTimelineOffset(for: meta)
+        await syncTranscriptionQueueDiarizationState()
         do {
             let captureNotice = try await startAudioCapture(for: meta, startingSequence: nextSeq, initialOffsetSec: resumeOffset)
             if pendingStopAfterTransition {
@@ -817,7 +827,8 @@ extension MeetingCoordinator {
         let provider = config.asrProvider
         var fallbackToast: String? = nil
 
-        if config.asrStreamingBackend != .asrHub {
+        let activeASRBackend = effectiveASRStreamingBackend
+        if activeASRBackend != .asrHub {
             if aiEgressDisabled {
                 tingwuStatusNotice = "本场已关闭 AI 外发，录音转写已自动切回自控 asr-hub"
                 fallbackToast = tingwuStatusNotice
@@ -837,12 +848,13 @@ extension MeetingCoordinator {
                         sessionId: sessionId,
                         recordingMode: meta.audioMode,
                         title: meta.title,
-                        backendKind: config.asrStreamingBackend,
+                        backendKind: activeASRBackend,
                         officialJoinURL: committedTingwuOfficialJoinURL.trimmingCharacters(in: .whitespacesAndNewlines),
                         initialOffsetSec: initialOffsetSec,
                         startingSequence: startingSequence,
                         echoGuardMode: config.echoGuardMode,
                         rolloverSeconds: config.tingwuAutoRolloverSeconds,
+                        autoCleanupCloudRecords: config.tingwuAutoCleanupCloudRecords,
                         onDraftUpdate: { [weak self] caption in
                             await MainActor.run { [weak self] in
                                 guard let self,
@@ -881,6 +893,11 @@ extension MeetingCoordinator {
                                     )
                                 }
                             }
+                        },
+                        onTicketLifecycleWarning: { [weak self] warning in
+                            await MainActor.run { [weak self] in
+                                self?.showToast(warning, severity: .warning, durationSeconds: 5.0)
+                            }
                         }
                     )
 
@@ -898,7 +915,7 @@ extension MeetingCoordinator {
                         activeTingwuSession = tingwu
                         isTingwuStreamingActive = true
                         activeTingwuForwarderLock.withLock { $0 = tingwu }
-                        tingwuStatusNotice = (config.asrStreamingBackend == .tingwuQianwen)
+                        tingwuStatusNotice = (activeASRBackend == .tingwuQianwen)
                             ? "千问听悟云流式已连接（600ms + 多人声纹）"
                             : "官方通义听悟云流式已连接（600ms）"
                     }

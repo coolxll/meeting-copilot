@@ -4,6 +4,8 @@ public actor TingwuStreamingSession {
     public typealias DraftUpdateHandler = @Sendable (LiveDraftCaption) async -> Void
     public typealias FinalSegmentHandler = @Sendable (String, TranscriptSegment) async -> Void
     public typealias StreamErrorHandler = @Sendable (SpeakerTrack, Error) async -> Void
+    public typealias TicketLifecycleWarningHandler = @Sendable (String) async -> Void
+    public typealias SleepHandler = @Sendable (UInt64) async -> Void
     public typealias ClientFactory = @Sendable () -> TingwuRealtimeClient
     public typealias RouteDetector = @Sendable () -> AudioOutputRouteKind
     public typealias DroppedDurationProvider = @Sendable (SpeakerTrack) async -> Double
@@ -11,6 +13,8 @@ public actor TingwuStreamingSession {
     public static let defaultMaxQueuedPCMBatches: Int = 64
     public static let defaultMaxDroppedPCMBatches: Int = 32
     public static let defaultStallWatchdogSeconds: TimeInterval = 45.0
+    private static let finishRetryDelaysNs: [UInt64] = [600_000_000, 1_200_000_000]
+    private static let deleteRetryDelaysNs: [UInt64] = [1_500_000_000, 3_000_000_000, 5_000_000_000]
 
     private struct TrackGenerationKey: Hashable {
         let track: SpeakerTrack
@@ -56,6 +60,7 @@ public actor TingwuStreamingSession {
         var droppedPCMBatches: Int
         var hasReportedError: Bool
         var firstUnansweredPCMAt: Date?
+        var realtimeParagraphs: [TingwuRealtimeParagraph]
     }
 
     private let store: SessionStore
@@ -67,6 +72,7 @@ public actor TingwuStreamingSession {
     private let maxDroppedPCMBatches: Int
     private let stallWatchdogSeconds: TimeInterval
     private let droppedDurationProvider: DroppedDurationProvider?
+    private let sleep: SleepHandler
 
     private var isRunning: Bool = false
     private var isStopping: Bool = false
@@ -76,15 +82,18 @@ public actor TingwuStreamingSession {
     private var backendKind: RealtimeASRBackendKind = .tingwuQianwen
     private var echoGuardMode: EchoGuardMode = .auto
     private var rolloverSeconds: TimeInterval = 10_200
+    private var autoCleanupCloudRecords: Bool = false
     private var nextSequence: Int = 1
 
     private var tracks: [SpeakerTrack: TrackStreamState] = [:]
     private var trackBaseOffsetSec: [SpeakerTrack: Double] = [:]
     private var cumulativeDroppedDurationSec: [SpeakerTrack: Double] = [:]
     private var generationAnchors: [TrackGenerationKey: GenerationTimelineAnchor] = [:]
+    private var drainingRealtimeParagraphs: [TrackGenerationKey: [TingwuRealtimeParagraph]] = [:]
     private var lastFinalEndOffsetByTrack: [SpeakerTrack: Double] = [:]
     private var rolloverTasks: [SpeakerTrack: Task<Void, Never>] = [:]
     private var drainingOldTasks: [Task<Void, Never>] = []
+    private var pendingCloudCleanupTasks: [Task<Void, Never>] = []
     private var recentRemoteSegments: [TranscriptSegment] = []
     private var recentMeSegments: [TranscriptSegment] = []
 
@@ -92,6 +101,7 @@ public actor TingwuStreamingSession {
     private var onDraftUpdate: DraftUpdateHandler?
     private var onFinalSegment: FinalSegmentHandler?
     private var onStreamError: StreamErrorHandler?
+    private var onTicketLifecycleWarning: TicketLifecycleWarningHandler?
 
     public init(
         store: SessionStore,
@@ -102,7 +112,10 @@ public actor TingwuStreamingSession {
         maxQueuedPCMBatches: Int = TingwuStreamingSession.defaultMaxQueuedPCMBatches,
         maxDroppedPCMBatches: Int = TingwuStreamingSession.defaultMaxDroppedPCMBatches,
         stallWatchdogSeconds: TimeInterval = TingwuStreamingSession.defaultStallWatchdogSeconds,
-        droppedDurationProvider: DroppedDurationProvider? = nil
+        droppedDurationProvider: DroppedDurationProvider? = nil,
+        sleep: @escaping SleepHandler = { nanoseconds in
+            try? await Task.sleep(nanoseconds: nanoseconds)
+        }
     ) {
         self.store = store
         self.ticketProvider = ticketProvider
@@ -113,6 +126,7 @@ public actor TingwuStreamingSession {
         self.maxDroppedPCMBatches = max(1, maxDroppedPCMBatches)
         self.stallWatchdogSeconds = max(0, stallWatchdogSeconds)
         self.droppedDurationProvider = droppedDurationProvider
+        self.sleep = sleep
     }
 
     deinit {
@@ -157,6 +171,14 @@ public actor TingwuStreamingSession {
         self.echoGuardMode = mode
     }
 
+    public func waitForPendingCloudCleanups() async {
+        let tasks = pendingCloudCleanupTasks
+        pendingCloudCleanupTasks.removeAll()
+        for task in tasks {
+            await task.value
+        }
+    }
+
     // MARK: - Start / Stop
 
     public func start(
@@ -170,9 +192,11 @@ public actor TingwuStreamingSession {
         echoGuardMode: EchoGuardMode = .auto,
         rolloverSeconds: TimeInterval = 10_200,
         handshakeTimeoutSeconds: TimeInterval = 12.0,
+        autoCleanupCloudRecords: Bool = false,
         onDraftUpdate: DraftUpdateHandler? = nil,
         onFinalSegment: FinalSegmentHandler? = nil,
-        onStreamError: StreamErrorHandler? = nil
+        onStreamError: StreamErrorHandler? = nil,
+        onTicketLifecycleWarning: TicketLifecycleWarningHandler? = nil
     ) async throws {
         await stop()
 
@@ -255,13 +279,16 @@ public actor TingwuStreamingSession {
         self.backendKind = backendKind
         self.echoGuardMode = echoGuardMode
         self.rolloverSeconds = max(0, rolloverSeconds)
+        self.autoCleanupCloudRecords = autoCleanupCloudRecords
         self.completedRollovers = 0
         self.onDraftUpdate = onDraftUpdate
         self.onFinalSegment = onFinalSegment
         self.onStreamError = onStreamError
+        self.onTicketLifecycleWarning = onTicketLifecycleWarning
         self.trackBaseOffsetSec.removeAll()
         self.cumulativeDroppedDurationSec.removeAll()
         self.generationAnchors.removeAll()
+        self.drainingRealtimeParagraphs.removeAll()
         self.lastFinalEndOffsetByTrack.removeAll()
         self.isStopping = false
         self.isRunning = true
@@ -368,7 +395,8 @@ public actor TingwuStreamingSession {
                 sendTask: sendTask,
                 droppedPCMBatches: 0,
                 hasReportedError: false,
-                firstUnansweredPCMAt: nil
+                firstUnansweredPCMAt: nil,
+                realtimeParagraphs: []
             )
         }
     }
@@ -522,6 +550,9 @@ public actor TingwuStreamingSession {
 
         let activeStates = Array(tracks.values)
         tracks.removeAll()
+        for state in activeStates {
+            drainingRealtimeParagraphs[TrackGenerationKey(track: state.track, generation: state.generation)] = state.realtimeParagraphs
+        }
 
         // Cancel active send tasks immediately BEFORE draining so a wedged WebSocket never hangs stop().
         for state in activeStates {
@@ -532,16 +563,52 @@ public actor TingwuStreamingSession {
         let nowUptime = ProcessInfo.processInfo.systemUptime
         let provider = self.ticketProvider
         let title = self.sessionTitle
+        let shouldAutoCleanup = self.autoCleanupCloudRecords
+        let sleepFn = self.sleep
+        let onWarning = self.onTicketLifecycleWarning
 
-        await withTaskGroup(of: Void.self) { group in
+        let ticketsToCleanup: [TingwuSessionTicket] = await withTaskGroup(of: TingwuSessionTicket?.self) { group in
             for state in activeStates {
                 group.addTask {
                     await state.client.stop(drainTimeoutSeconds: drainTimeoutSeconds)
+                    let paragraphs = await self.consumeDrainingRealtimeParagraphs(
+                        track: state.track,
+                        generation: state.generation
+                    )
                     if let ticket = state.ticket, let provider {
-                        let elapsedSec = max(1, Int(max(nowUptime - state.startedAtUptime, Double(state.sentSamples) / 16_000.0).rounded()))
-                        try? await provider.finishTicket(ticket, durationSec: elapsedSec, title: title)
+                        let durationMs = Self.computeDurationMs(
+                            nowUptime: nowUptime,
+                            startedAtUptime: state.startedAtUptime,
+                            sentSamples: state.sentSamples
+                        )
+                        let finished = await Self.finishTicketWithRetry(
+                            provider: provider,
+                            ticket: ticket,
+                            durationMs: durationMs,
+                            title: title,
+                            realtimeParagraphs: paragraphs,
+                            sleep: sleepFn,
+                            onWarning: onWarning
+                        )
+                        if finished && shouldAutoCleanup {
+                            return ticket
+                        }
                     }
+                    return nil
                 }
+            }
+            var collected: [TingwuSessionTicket] = []
+            for await maybeTicket in group {
+                if let ticket = maybeTicket {
+                    collected.append(ticket)
+                }
+            }
+            return collected
+        }
+
+        if let provider, !ticketsToCleanup.isEmpty {
+            for ticket in ticketsToCleanup {
+                scheduleCloudCleanup(ticket: ticket, provider: provider, onWarning: onWarning)
             }
         }
 
@@ -552,6 +619,7 @@ public actor TingwuStreamingSession {
         }
 
         generationAnchors.removeAll()
+        drainingRealtimeParagraphs.removeAll()
         isStopping = false
     }
 
@@ -627,16 +695,32 @@ public actor TingwuStreamingSession {
 
         let clientToAbort = state.client
         let ticketToFinish = state.ticket
+        let paragraphsToFinish = state.realtimeParagraphs
         let provider = self.ticketProvider
         let title = self.sessionTitle
-        let elapsedSec = max(
-            1,
-            Int(max(ProcessInfo.processInfo.systemUptime - state.startedAtUptime, Double(state.sentSamples) / 16_000.0).rounded())
+        let shouldAutoCleanup = self.autoCleanupCloudRecords
+        let sleepFn = self.sleep
+        let onWarning = self.onTicketLifecycleWarning
+        let durationMs = Self.computeDurationMs(
+            nowUptime: ProcessInfo.processInfo.systemUptime,
+            startedAtUptime: state.startedAtUptime,
+            sentSamples: state.sentSamples
         )
-        let abortTask = Task {
+        let abortTask = Task { [weak self] in
             await clientToAbort.abort()
             if let ticketToFinish, let provider {
-                try? await provider.finishTicket(ticketToFinish, durationSec: elapsedSec, title: title)
+                let finished = await Self.finishTicketWithRetry(
+                    provider: provider,
+                    ticket: ticketToFinish,
+                    durationMs: durationMs,
+                    title: title,
+                    realtimeParagraphs: paragraphsToFinish,
+                    sleep: sleepFn,
+                    onWarning: onWarning
+                )
+                if finished && shouldAutoCleanup {
+                    await self?.scheduleCloudCleanup(ticket: ticketToFinish, provider: provider, onWarning: onWarning)
+                }
             }
         }
         drainingOldTasks.append(abortTask)
@@ -744,10 +828,15 @@ public actor TingwuStreamingSession {
         let oldTicket = beforeSwap.ticket
         let oldSendTask = beforeSwap.sendTask
         let oldSendCont = beforeSwap.sendContinuation
-        let oldDurationSec = max(
-            1,
-            Int(max(swapUptime - beforeSwap.startedAtUptime, Double(beforeSwap.sentSamples) / 16_000.0).rounded())
+        let oldDurationMs = Self.computeDurationMs(
+            nowUptime: swapUptime,
+            startedAtUptime: beforeSwap.startedAtUptime,
+            sentSamples: beforeSwap.sentSamples
         )
+        let shouldAutoCleanup = self.autoCleanupCloudRecords
+        let sleepFn = self.sleep
+        let onWarning = self.onTicketLifecycleWarning
+        drainingRealtimeParagraphs[TrackGenerationKey(track: track, generation: expectedGeneration)] = beforeSwap.realtimeParagraphs
         let oldTransmittedEndSec: Double
         if let oldAnchor = generationAnchors[TrackGenerationKey(track: track, generation: expectedGeneration)],
            oldAnchor.transmittedStreamSec > 0 {
@@ -794,7 +883,8 @@ public actor TingwuStreamingSession {
             sendTask: newSendTask,
             droppedPCMBatches: 0,
             hasReportedError: false,
-            firstUnansweredPCMAt: nil
+            firstUnansweredPCMAt: nil,
+            realtimeParagraphs: []
         )
         completedRollovers += 1
 
@@ -803,8 +893,23 @@ public actor TingwuStreamingSession {
         oldSendCont.finish()
         let drainTask = Task { [weak self] in
             await oldClient.stop(drainTimeoutSeconds: 3.0)
+            let oldParagraphs = await self?.consumeDrainingRealtimeParagraphs(
+                track: track,
+                generation: expectedGeneration
+            ) ?? []
             if let oldTicket {
-                try? await provider.finishTicket(oldTicket, durationSec: oldDurationSec, title: title)
+                let finished = await Self.finishTicketWithRetry(
+                    provider: provider,
+                    ticket: oldTicket,
+                    durationMs: oldDurationMs,
+                    title: title,
+                    realtimeParagraphs: oldParagraphs,
+                    sleep: sleepFn,
+                    onWarning: onWarning
+                )
+                if finished && shouldAutoCleanup {
+                    await self?.scheduleCloudCleanup(ticket: oldTicket, provider: provider, onWarning: onWarning)
+                }
             }
             await self?.pruneGenerationBaseOffset(track: track, generation: expectedGeneration)
         }
@@ -1013,6 +1118,20 @@ public actor TingwuStreamingSession {
                 track: track,
                 recordingMode: recordingMode
             )
+            let realtimeParagraph = TingwuRealtimeParagraph(
+                speaker: speakerLabel ?? "发言人1",
+                content: clean,
+                wordFirstStartMs: max(0, beginTimeMs)
+            )
+            if var state = tracks[track], state.generation == generation {
+                state.realtimeParagraphs.append(realtimeParagraph)
+                tracks[track] = state
+            } else {
+                let drainKey = TrackGenerationKey(track: track, generation: generation)
+                if drainingRealtimeParagraphs[drainKey] != nil {
+                    drainingRealtimeParagraphs[drainKey]?.append(realtimeParagraph)
+                }
+            }
             let chunkId = String(format: "tw_%05d_%@", seq, track.rawValue)
             let providerTag = (backendKind == .tingwuOpenAPI) ? "tingwu_openapi" : "tingwu_qianwen"
 
@@ -1124,6 +1243,91 @@ public actor TingwuStreamingSession {
                 await onStreamError(track, err)
             }
         }
+    }
+
+    private func consumeDrainingRealtimeParagraphs(
+        track: SpeakerTrack,
+        generation: UInt64
+    ) -> [TingwuRealtimeParagraph] {
+        drainingRealtimeParagraphs.removeValue(forKey: TrackGenerationKey(track: track, generation: generation)) ?? []
+    }
+
+    private func scheduleCloudCleanup(
+        ticket: TingwuSessionTicket,
+        provider: any TingwuTicketProviding,
+        onWarning: TicketLifecycleWarningHandler?
+    ) {
+        let sleepFn = self.sleep
+        let task = Task {
+            await Self.deleteTicketWithRetry(
+                ticket: ticket,
+                provider: provider,
+                sleep: sleepFn,
+                onWarning: onWarning
+            )
+        }
+        pendingCloudCleanupTasks.append(task)
+    }
+
+    private static func computeDurationMs(
+        nowUptime: TimeInterval,
+        startedAtUptime: TimeInterval,
+        sentSamples: Int64
+    ) -> Int {
+        let elapsedSeconds = max(nowUptime - startedAtUptime, Double(sentSamples) / 16_000.0)
+        return max(1000, Int((elapsedSeconds * 1000.0).rounded()))
+    }
+
+    private static func finishTicketWithRetry(
+        provider: any TingwuTicketProviding,
+        ticket: TingwuSessionTicket,
+        durationMs: Int,
+        title: String?,
+        realtimeParagraphs: [TingwuRealtimeParagraph],
+        sleep: SleepHandler,
+        onWarning: TicketLifecycleWarningHandler?
+    ) async -> Bool {
+        let maxAttempts = finishRetryDelaysNs.count + 1
+        var lastError: Error?
+        for attempt in 1...maxAttempts {
+            do {
+                try await provider.finishTicket(
+                    ticket,
+                    durationMs: durationMs,
+                    title: title,
+                    realtimeParagraphs: realtimeParagraphs
+                )
+                return true
+            } catch {
+                lastError = error
+                if attempt < maxAttempts {
+                    await sleep(finishRetryDelaysNs[attempt - 1])
+                }
+            }
+        }
+        let detail = lastError?.localizedDescription ?? "未知错误"
+        await onWarning?("千问录音结束归档失败（\(ticket.minutesId)）：\(detail)，请检查千问云空间记录状态")
+        return false
+    }
+
+    private static func deleteTicketWithRetry(
+        ticket: TingwuSessionTicket,
+        provider: any TingwuTicketProviding,
+        sleep: SleepHandler,
+        onWarning: TicketLifecycleWarningHandler?
+    ) async {
+        var lastError: Error?
+        for delay in deleteRetryDelaysNs {
+            await sleep(delay)
+            do {
+                try await provider.deleteTicket(ticket)
+                return
+            } catch {
+                lastError = error
+            }
+        }
+        let detail = lastError?.localizedDescription ?? "未知错误"
+        await onWarning?("千问云空间记录自动清理失败（\(ticket.minutesId)）：\(detail)，请稍后在千问空间手动删除")
     }
 
     private func cleanupUnusedTickets(

@@ -286,7 +286,7 @@ public struct TranscriptColumnView: View {
                     Circle()
                         .fill(Color.mint)
                         .frame(width: 5, height: 5)
-                    Text(coordinator.config.asrStreamingBackend == .tingwuOpenAPI ? "听悟直连" : "听悟流式")
+                    Text(coordinator.effectiveASRStreamingBackend == .tingwuOpenAPI ? "听悟直连" : "听悟流式")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.mint)
                 }

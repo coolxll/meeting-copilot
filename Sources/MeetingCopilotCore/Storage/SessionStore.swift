@@ -730,7 +730,8 @@ public actor SessionStore {
         sessionId: String,
         segments: [TranscriptSegment],
         chapters: [MeetingChapter],
-        refinedAt: Date = Date()
+        refinedAt: Date = Date(),
+        allowWhenEgressDisabled: Bool = false
     ) async throws -> LoadedSession {
         guard Self.isValidSessionId(sessionId) else {
             throw SessionStoreError.sessionNotFound(sessionId)
@@ -745,9 +746,11 @@ public actor SessionStore {
         let metaData = try Data(contentsOf: metaURL)
         var latestMeta = try decoder.decode(SessionMetadata.self, from: metaData)
 
-        guard !latestMeta.aiEgressDisabled else {
-            try? flushTranscriptMarkdown(sessionId: sessionId)
-            throw QianwenRecordError.egressDisabled
+        if !allowWhenEgressDisabled {
+            guard !latestMeta.aiEgressDisabled else {
+                try? flushTranscriptMarkdown(sessionId: sessionId)
+                throw QianwenRecordError.egressDisabled
+            }
         }
 
         latestMeta.chapters = chapters

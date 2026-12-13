@@ -71,6 +71,7 @@ public struct QianwenOfflineParagraph: Codable, Sendable, Equatable {
     public let endMs: Int
     public let text: String
     public let originalSequence: Int?
+    public let speakerName: String?
 
     public init(
         paragraphId: String,
@@ -78,7 +79,8 @@ public struct QianwenOfflineParagraph: Codable, Sendable, Equatable {
         startMs: Int,
         endMs: Int,
         text: String,
-        originalSequence: Int? = nil
+        originalSequence: Int? = nil,
+        speakerName: String? = nil
     ) {
         self.paragraphId = paragraphId
         self.speakerId = speakerId
@@ -86,6 +88,7 @@ public struct QianwenOfflineParagraph: Codable, Sendable, Equatable {
         self.endMs = max(self.startMs, endMs)
         self.text = text
         self.originalSequence = originalSequence
+        self.speakerName = speakerName
     }
 }
 
@@ -164,11 +167,36 @@ public enum QianwenRecordError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
+public struct TingwuRealtimeParagraph: Codable, Sendable, Equatable {
+    public let speaker: String
+    public let content: String
+    public let wordFirstStartMs: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case speaker
+        case content
+        case wordFirstStartMs = "word_first_start"
+    }
+
+    public init(speaker: String, content: String, wordFirstStartMs: Int) {
+        let trimmedSpeaker = speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.speaker = trimmedSpeaker.isEmpty ? "发言人1" : trimmedSpeaker
+        self.content = content
+        self.wordFirstStartMs = max(0, wordFirstStartMs)
+    }
+}
+
 // MARK: - Protocols
 
 public protocol TingwuTicketProviding: Sendable {
     func mintTickets(count: Int, title: String) async throws -> [TingwuSessionTicket]
     func finishTicket(_ ticket: TingwuSessionTicket, durationSec: Int, title: String?) async throws
+    func finishTicket(
+        _ ticket: TingwuSessionTicket,
+        durationMs: Int,
+        title: String?,
+        realtimeParagraphs: [TingwuRealtimeParagraph]
+    ) async throws
     func deleteTicket(_ ticket: TingwuSessionTicket) async throws
     func runOfflineTranscription(
         audioFileURL: URL,
@@ -177,6 +205,18 @@ public protocol TingwuTicketProviding: Sendable {
         timeoutSec: Int,
         onProgress: (@Sendable (String) async -> Void)?
     ) async throws -> QianwenOfflineTranscriptionResult
+}
+
+public extension TingwuTicketProviding {
+    func finishTicket(
+        _ ticket: TingwuSessionTicket,
+        durationMs: Int,
+        title: String?,
+        realtimeParagraphs: [TingwuRealtimeParagraph]
+    ) async throws {
+        let durationSec = max(0, Int((Double(max(0, durationMs)) / 1000.0).rounded()))
+        try await finishTicket(ticket, durationSec: durationSec, title: title)
+    }
 }
 
 public protocol QianwenRPCTransport: Sendable {
@@ -561,13 +601,41 @@ public struct BridgeQianwenRecordProvider: ResumableOfflineTranscriptionProvidin
     }
 
     public func finishTicket(_ ticket: TingwuSessionTicket, durationSec: Int, title: String?) async throws {
+        try await finishTicket(
+            ticket,
+            durationMs: max(0, durationSec) * 1000,
+            title: title,
+            realtimeParagraphs: []
+        )
+    }
+
+    public func finishTicket(
+        _ ticket: TingwuSessionTicket,
+        durationMs: Int,
+        title: String?,
+        realtimeParagraphs: [TingwuRealtimeParagraph]
+    ) async throws {
         try await ensureBridgeReady()
+        let safeDurationMs = max(0, durationMs)
+        let safeDurationSec = max(0, Int((Double(safeDurationMs) / 1000.0).rounded()))
+        let sanitizedParagraphs: [JSONValue] = realtimeParagraphs.compactMap { paragraph in
+            let content = paragraph.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !content.isEmpty else { return nil }
+            let speaker = paragraph.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .object([
+                "speaker": .string(speaker.isEmpty ? "发言人1" : speaker),
+                "content": .string(content),
+                "word_first_start": .int(max(0, paragraph.wordFirstStartMs))
+            ])
+        }
         var payload: [String: JSONValue] = [
             "minutes_id": .string(ticket.minutesId),
             "note_id": .string(ticket.noteId),
             "task_id": .string(ticket.taskId),
             "material_id": .string(ticket.materialId),
-            "duration": .int(max(0, durationSec))
+            "duration_ms": .int(safeDurationMs),
+            "duration": .int(safeDurationSec),
+            "realtime_paragraphs": .array(sanitizedParagraphs)
         ]
         if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             payload["title"] = .string(title)
@@ -1389,8 +1457,24 @@ public struct OpenCLIQianwenRecordProvider: TingwuTicketProviding {
     }
 
     public func finishTicket(_ ticket: TingwuSessionTicket, durationSec: Int, title: String?) async throws {
+        try await finishTicket(
+            ticket,
+            durationMs: max(0, durationSec) * 1000,
+            title: title,
+            realtimeParagraphs: []
+        )
+    }
+
+    public func finishTicket(
+        _ ticket: TingwuSessionTicket,
+        durationMs: Int,
+        title: String?,
+        realtimeParagraphs: [TingwuRealtimeParagraph]
+    ) async throws {
         try Task.checkCancellation()
         let bin = try requireBinary()
+        let safeDurationMs = max(0, durationMs)
+        let safeDurationSec = max(0, Int((Double(safeDurationMs) / 1000.0).rounded()))
         var args = [
             "qianwen-record", "ticket",
             "--action", "finish",
@@ -1398,8 +1482,12 @@ public struct OpenCLIQianwenRecordProvider: TingwuTicketProviding {
             "--note-id", ticket.noteId,
             "--task-id", ticket.taskId,
             "--material-id", ticket.materialId,
-            "--duration", String(max(0, durationSec))
+            "--duration-ms", String(safeDurationMs),
+            "--duration", String(safeDurationSec)
         ]
+        if let paragraphsJSON = Self.encodeBoundedRealtimeParagraphsJSON(realtimeParagraphs) {
+            args.append(contentsOf: ["--realtime-paragraphs-json", paragraphsJSON])
+        }
         if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             args.append(contentsOf: ["--title", title])
         }
@@ -1414,6 +1502,56 @@ public struct OpenCLIQianwenRecordProvider: TingwuTicketProviding {
                 detail: Self.sanitizedFailureDetail(stdout: res.stdout, stderr: res.stderr, timedOut: res.timedOut)
             )
         }
+    }
+
+    internal static func encodeBoundedRealtimeParagraphsJSON(
+        _ paragraphs: [TingwuRealtimeParagraph],
+        maxBytes: Int = 60_000
+    ) -> String? {
+        let sanitized: [TingwuRealtimeParagraph] = paragraphs.compactMap { item in
+            let content = item.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !content.isEmpty else { return nil }
+            return TingwuRealtimeParagraph(
+                speaker: item.speaker,
+                content: content,
+                wordFirstStartMs: item.wordFirstStartMs
+            )
+        }
+        guard !sanitized.isEmpty else { return nil }
+
+        let encoder = JSONEncoder()
+        if let fullData = try? encoder.encode(sanitized), fullData.count <= maxBytes {
+            return String(data: fullData, encoding: .utf8)
+        }
+
+        // Keep the latest paragraphs that fit within maxBytes to stay well below macOS ARG_MAX.
+        var keptReversed: [TingwuRealtimeParagraph] = []
+        for item in sanitized.reversed() {
+            var candidate = keptReversed
+            candidate.append(item)
+            if let data = try? encoder.encode(Array(candidate.reversed())), data.count <= maxBytes {
+                keptReversed = candidate
+            } else if keptReversed.isEmpty {
+                // Single paragraph exceeds maxBytes: truncate its content so it still fits.
+                let prefixLimit = max(32, maxBytes / 4)
+                let truncated = TingwuRealtimeParagraph(
+                    speaker: item.speaker,
+                    content: String(item.content.prefix(prefixLimit)),
+                    wordFirstStartMs: item.wordFirstStartMs
+                )
+                if let data = try? encoder.encode([truncated]), data.count <= maxBytes {
+                    return String(data: data, encoding: .utf8)
+                }
+                return nil
+            } else {
+                break
+            }
+        }
+        guard !keptReversed.isEmpty,
+              let finalData = try? encoder.encode(Array(keptReversed.reversed())) else {
+            return nil
+        }
+        return String(data: finalData, encoding: .utf8)
     }
 
     public func deleteTicket(_ ticket: TingwuSessionTicket) async throws {
@@ -1692,6 +1830,22 @@ public struct CompositeQianwenRecordProvider: ResumableOfflineTranscriptionProvi
     public func finishTicket(_ ticket: TingwuSessionTicket, durationSec: Int, title: String?) async throws {
         try await route { provider in
             try await provider.finishTicket(ticket, durationSec: durationSec, title: title)
+        }
+    }
+
+    public func finishTicket(
+        _ ticket: TingwuSessionTicket,
+        durationMs: Int,
+        title: String?,
+        realtimeParagraphs: [TingwuRealtimeParagraph]
+    ) async throws {
+        try await route { provider in
+            try await provider.finishTicket(
+                ticket,
+                durationMs: durationMs,
+                title: title,
+                realtimeParagraphs: realtimeParagraphs
+            )
         }
     }
 

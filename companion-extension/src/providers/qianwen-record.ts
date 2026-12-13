@@ -582,8 +582,44 @@ export async function handleQianwenRpcAction(
         const noteId = asNonEmptyString(payload.noteId ?? payload.note_id, "noteId");
         const taskId = asNonEmptyString(payload.taskId ?? payload.task_id, "taskId");
         const materialId = asNonEmptyString(payload.materialId ?? payload.material_id, "materialId");
-        const rawDuration = firstFiniteNumber(payload.durationSec, payload.duration, payload.duration_sec);
-        const durationSec = rawDuration !== undefined ? Math.max(0, rawDuration) : 0;
+        const rawDurationMs = firstFiniteNumber(
+          payload.durationMs,
+          payload.duration_ms,
+          payload.audio_duration_ms,
+        );
+        const rawDurationSec = firstFiniteNumber(
+          payload.durationSec,
+          payload.duration,
+          payload.duration_sec,
+        );
+        const audioDurationMs =
+          rawDurationMs !== undefined
+            ? Math.max(0, rawDurationMs)
+            : rawDurationSec !== undefined
+              ? Math.max(0, rawDurationSec) * 1000
+              : 0;
+        const rawParagraphs = payload.realtimeParagraphs ?? payload.realtime_paragraphs;
+        const sanitizedParagraphs: Array<{ speaker: string; content: string; word_first_start: number }> = [];
+        if (Array.isArray(rawParagraphs)) {
+          for (const item of rawParagraphs) {
+            if (!isRecord(item)) {
+              continue;
+            }
+            const content = typeof item.content === "string" ? item.content.trim() : "";
+            if (!content) {
+              continue;
+            }
+            const rawSpeaker = typeof item.speaker === "string" ? item.speaker.trim() : "";
+            const speaker = rawSpeaker || "发言人1";
+            const rawStart = firstFiniteNumber(
+              item.word_first_start,
+              item.wordFirstStartMs,
+              item.wordFirstStart,
+            );
+            const word_first_start = rawStart !== undefined ? Math.max(0, Math.round(rawStart)) : 0;
+            sanitizedParagraphs.push({ speaker, content, word_first_start });
+          }
+        }
         const title = asOptionalTrimmedString(payload.title);
 
         const finRes = await rpc.noteApi("/api/qianwen_note/audio/task/finish", {
@@ -594,8 +630,8 @@ export async function handleQianwenRpcAction(
             note_id: noteId,
             minutes_id: minutesId,
             target_language: "",
-            audio_duration: durationSec,
-            realtime_paragraphs: [],
+            audio_duration: audioDurationMs,
+            realtime_paragraphs: sanitizedParagraphs,
           },
         });
         assertNoteApiOk(finRes, "audio/task/finish");

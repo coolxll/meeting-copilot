@@ -393,13 +393,54 @@ describe("handleQianwenRpcAction (all 11 actions)", () => {
         note_id: "note_1",
         minutes_id: "min_1",
         target_language: "",
-        audio_duration: 185,
+        audio_duration: 185000,
         realtime_paragraphs: [],
       },
     });
     expect(noteApi).toHaveBeenNthCalledWith(2, "/api/qianwen_note/note/update", {
       method: "POST",
       data: { minutes_id: "min_1", note_id: "note_1", title: "终稿会议" },
+    });
+  });
+
+  it("2b. ticket_finish prefers duration_ms over duration and sanitizes realtime_paragraphs", async () => {
+    const noteApi = vi.fn(async () => okNote({}));
+    const evaluator = createMockEvaluator({ noteApi });
+
+    const result = await handleQianwenRpcAction(
+      "ticket_finish",
+      {
+        minutes_id: "min_2",
+        note_id: "note_2",
+        task_id: "task_2",
+        material_id: "mat_2",
+        duration_ms: 6004.1,
+        duration: 6,
+        realtime_paragraphs: [
+          { speaker: "  ", content: "第一句", word_first_start: -50 },
+          { speaker: "发言人2", content: "   ", word_first_start: 100 },
+          { speaker: "对方·发言人2", content: "第二句", word_first_start: 1234.6 },
+        ],
+      },
+      evaluator,
+    );
+
+    expect(result).toEqual({ status: "finished" });
+    expect(noteApi).toHaveBeenCalledTimes(1);
+    expect(noteApi).toHaveBeenCalledWith("/api/qianwen_note/audio/task/finish", {
+      method: "POST",
+      data: {
+        task_id: "task_2",
+        material_id: "mat_2",
+        note_id: "note_2",
+        minutes_id: "min_2",
+        target_language: "",
+        audio_duration: 6004.1,
+        realtime_paragraphs: [
+          { speaker: "发言人1", content: "第一句", word_first_start: 0 },
+          { speaker: "对方·发言人2", content: "第二句", word_first_start: 1235 },
+        ],
+      },
     });
   });
 

@@ -10,6 +10,7 @@ public actor TranscriptionQueue {
         var segment: TranscriptSegment
         let fileURL: URL
         let provider: String
+        let recordingMode: RecordingMode
         var attemptIndex: Int = 0
     }
 
@@ -20,6 +21,9 @@ public actor TranscriptionQueue {
     private let echoGuard: EchoGuard
     private var echoGuardMode: EchoGuardMode
     private let routeDetector: RouteDetector
+    private var onlineDiarizationEnabled: Bool
+    private var recordingMode: RecordingMode
+    private var localOnly: Bool
 
     private struct RecentCompletedSessionCache {
         var segments: [TranscriptSegment]
@@ -47,7 +51,10 @@ public actor TranscriptionQueue {
         retryDelays: [TimeInterval] = [2, 5, 15, 30, 60],
         echoGuard: EchoGuard = EchoGuard(),
         echoGuardMode: EchoGuardMode = .auto,
-        routeDetector: @escaping RouteDetector = { EchoGuard.detectDefaultOutputRoute() }
+        routeDetector: @escaping RouteDetector = { EchoGuard.detectDefaultOutputRoute() },
+        onlineDiarizationEnabled: Bool = false,
+        recordingMode: RecordingMode = .micOnly,
+        localOnly: Bool = false
     ) {
         self.store = store
         self.transcriber = transcriber
@@ -56,6 +63,9 @@ public actor TranscriptionQueue {
         self.echoGuard = echoGuard
         self.echoGuardMode = echoGuardMode
         self.routeDetector = routeDetector
+        self.onlineDiarizationEnabled = onlineDiarizationEnabled
+        self.recordingMode = recordingMode
+        self.localOnly = localOnly
     }
 
     deinit {
@@ -79,6 +89,23 @@ public actor TranscriptionQueue {
 
     public func updateEchoGuardMode(_ mode: EchoGuardMode) {
         self.echoGuardMode = mode
+    }
+
+    public func updateOnlineDiarization(enabled: Bool, recordingMode: RecordingMode) {
+        self.onlineDiarizationEnabled = enabled
+        self.recordingMode = recordingMode
+    }
+
+    public func updateOnlineDiarizationEnabled(_ enabled: Bool) {
+        self.onlineDiarizationEnabled = enabled
+    }
+
+    public func updateRecordingMode(_ mode: RecordingMode) {
+        self.recordingMode = mode
+    }
+
+    public func updateLocalOnly(_ localOnly: Bool) {
+        self.localOnly = localOnly
     }
 
     public func clearSessionCache(sessionId: String) {
@@ -140,7 +167,14 @@ public actor TranscriptionQueue {
         let persistedInitial = try await store.appendSegment(initialSegment, sessionId: sessionId)
         await notifyUpdate(sessionId: sessionId, segment: persistedInitial)
 
-        let job = Job(sessionId: sessionId, segment: persistedInitial, fileURL: chunk.fileURL, provider: provider, attemptIndex: 0)
+        let job = Job(
+            sessionId: sessionId,
+            segment: persistedInitial,
+            fileURL: chunk.fileURL,
+            provider: provider,
+            recordingMode: self.recordingMode,
+            attemptIndex: 0
+        )
         enqueued = true
         enqueueJobInternal(job)
     }
@@ -190,7 +224,14 @@ public actor TranscriptionQueue {
             let persisted = try await store.updateSegment(seg, sessionId: sessionId)
             await notifyUpdate(sessionId: sessionId, segment: persisted)
             enqueuedKeys.insert(candidate.key)
-            enqueueJobInternal(Job(sessionId: sessionId, segment: persisted, fileURL: candidate.fileURL, provider: provider, attemptIndex: 0))
+            enqueueJobInternal(Job(
+                sessionId: sessionId,
+                segment: persisted,
+                fileURL: candidate.fileURL,
+                provider: provider,
+                recordingMode: loaded.metadata.audioMode,
+                attemptIndex: 0
+            ))
             count += 1
         }
         return count
@@ -211,7 +252,9 @@ public actor TranscriptionQueue {
         }
 
         let loaded = try await store.loadSession(sessionId: sessionId)
-        guard var seg = loaded.segments.first(where: { $0.chunkId == chunkId }) else { return }
+        let targetChunkId = Self.baseChunkId(from: chunkId)
+        guard var seg = loaded.segments.first(where: { $0.chunkId == targetChunkId })
+            ?? loaded.segments.first(where: { $0.chunkId == chunkId }) else { return }
         let fileURL = loaded.directoryURL.appendingPathComponent(seg.audioFile)
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             throw ASRClientError.missingAudioFile(fileURL.path)
@@ -219,11 +262,18 @@ public actor TranscriptionQueue {
         seg.status = .pending
         seg.errorMessage = nil
         seg.updatedAt = Date()
-        removeCachedSegment(chunkId: chunkId, sessionId: sessionId)
+        removeCachedSegment(chunkId: seg.chunkId, sessionId: sessionId)
         let persisted = try await store.updateSegment(seg, sessionId: sessionId)
         await notifyUpdate(sessionId: sessionId, segment: persisted)
         enqueued = true
-        enqueueJobInternal(Job(sessionId: sessionId, segment: persisted, fileURL: fileURL, provider: provider, attemptIndex: 0))
+        enqueueJobInternal(Job(
+            sessionId: sessionId,
+            segment: persisted,
+            fileURL: fileURL,
+            provider: provider,
+            recordingMode: loaded.metadata.audioMode,
+            attemptIndex: 0
+        ))
     }
 
     public func waitUntilIdle() async {
@@ -272,33 +322,136 @@ public actor TranscriptionQueue {
         await notifyUpdate(sessionId: job.sessionId, segment: current)
 
         do {
-            let result = try await activeTranscriber.transcribe(fileURL: job.fileURL, provider: job.provider)
-            let finalSegment: TranscriptSegment
+            let shouldDiarize: Bool
+            if self.onlineDiarizationEnabled {
+                switch job.recordingMode {
+                case .dual:
+                    shouldDiarize = (current.speaker == .remote)
+                case .micOnly:
+                    shouldDiarize = (current.speaker == .me)
+                }
+            } else {
+                shouldDiarize = false
+            }
+
+            let result = try await activeTranscriber.transcribe(
+                fileURL: job.fileURL,
+                provider: job.provider,
+                diarize: shouldDiarize,
+                sessionId: shouldDiarize ? job.sessionId : nil,
+                track: shouldDiarize ? current.speaker : nil,
+                localOnly: self.localOnly
+            )
+
+            let baseId = Self.baseChunkId(from: current.chunkId)
             switch result {
             case .skippedEmpty:
+                await suppressStaleSubSegments(baseChunkId: baseId, keepCount: 1, sessionId: job.sessionId)
                 current.status = .skippedEmpty
                 current.text = ""
                 current.errorMessage = nil
                 current.updatedAt = Date()
-                finalSegment = current
+                let persistedFinal = (try? await store.updateSegment(current, sessionId: job.sessionId)) ?? current
+                await notifyUpdate(sessionId: job.sessionId, segment: persistedFinal)
+
             case .text(let text, let usedProvider):
+                await suppressStaleSubSegments(baseChunkId: baseId, keepCount: 1, sessionId: job.sessionId)
                 current.status = .done
                 current.text = text
                 current.provider = usedProvider ?? job.provider
                 current.errorMessage = nil
                 current.updatedAt = Date()
-                finalSegment = await applyEchoGuardIfNeeded(segment: current, sessionId: job.sessionId)
-            }
+                let finalSegment = await applyEchoGuardIfNeeded(segment: current, sessionId: job.sessionId)
+                let persistedFinal = (try? await store.updateSegment(finalSegment, sessionId: job.sessionId)) ?? finalSegment
+                if persistedFinal.status == .done {
+                    recordCompletedSegment(persistedFinal, sessionId: job.sessionId)
+                }
+                await notifyUpdate(sessionId: job.sessionId, segment: persistedFinal)
+                if persistedFinal.status == .done && persistedFinal.speaker == .remote {
+                    await retroactivelySuppressEchoes(forRemoteSegment: persistedFinal, sessionId: job.sessionId)
+                }
 
-            let persistedFinal = (try? await store.updateSegment(finalSegment, sessionId: job.sessionId)) ?? finalSegment
-            if persistedFinal.status == .done {
-                recordCompletedSegment(persistedFinal, sessionId: job.sessionId)
-            }
-            await notifyUpdate(sessionId: job.sessionId, segment: persistedFinal)
+            case .diarized(let rawSubs, let usedProvider):
+                let validSubs = rawSubs.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                if validSubs.isEmpty {
+                    await suppressStaleSubSegments(baseChunkId: baseId, keepCount: 1, sessionId: job.sessionId)
+                    current.status = .skippedEmpty
+                    current.text = ""
+                    current.errorMessage = nil
+                    current.updatedAt = Date()
+                    let persistedFinal = (try? await store.updateSegment(current, sessionId: job.sessionId)) ?? current
+                    await notifyUpdate(sessionId: job.sessionId, segment: persistedFinal)
+                } else if validSubs.count == 1 {
+                    let sub = validSubs[0]
+                    await suppressStaleSubSegments(baseChunkId: baseId, keepCount: 1, sessionId: job.sessionId)
+                    current.status = .done
+                    current.text = sub.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    current.provider = usedProvider ?? job.provider
+                    current.speakerLabel = TranscriptSegment.formatDiarizedSpeakerLabel(
+                        rawSpeakerId: sub.speakerId,
+                        speakerName: sub.speakerName,
+                        track: current.speaker,
+                        recordingMode: job.recordingMode
+                    )
+                    current.errorMessage = nil
+                    current.updatedAt = Date()
+                    let finalSegment = await applyEchoGuardIfNeeded(segment: current, sessionId: job.sessionId)
+                    let persistedFinal = (try? await store.updateSegment(finalSegment, sessionId: job.sessionId)) ?? finalSegment
+                    if persistedFinal.status == .done {
+                        recordCompletedSegment(persistedFinal, sessionId: job.sessionId)
+                    }
+                    await notifyUpdate(sessionId: job.sessionId, segment: persistedFinal)
+                    if persistedFinal.status == .done && persistedFinal.speaker == .remote {
+                        await retroactivelySuppressEchoes(forRemoteSegment: persistedFinal, sessionId: job.sessionId)
+                    }
+                } else {
+                    await suppressStaleSubSegments(baseChunkId: baseId, keepCount: validSubs.count, sessionId: job.sessionId)
+                    let origStart = current.startOffsetSec
+                    let now = Date()
+                    let resolvedProvider = usedProvider ?? job.provider
 
-            // Retroactive echo check: if a remote segment finished slightly after a mic segment, suppress the echo mic segment.
-            if persistedFinal.status == .done && persistedFinal.speaker == .remote {
-                await retroactivelySuppressEchoes(forRemoteSegment: persistedFinal, sessionId: job.sessionId)
+                    for (idx, sub) in validSubs.enumerated() {
+                        let subChunkId = (idx == 0) ? baseId : String(format: "%@#%02d", baseId, idx + 1)
+                        let subStart = origStart + sub.startOffsetSec
+                        let subEnd: Double
+                        if sub.endOffsetSec > 0 || sub.startOffsetSec > 0 {
+                            subEnd = max(subStart, origStart + sub.endOffsetSec)
+                        } else {
+                            subEnd = max(subStart, current.endOffsetSec)
+                        }
+                        let label = TranscriptSegment.formatDiarizedSpeakerLabel(
+                            rawSpeakerId: sub.speakerId,
+                            speakerName: sub.speakerName,
+                            track: current.speaker,
+                            recordingMode: job.recordingMode
+                        )
+                        let expanded = TranscriptSegment(
+                            chunkId: subChunkId,
+                            sequence: current.sequence,
+                            speaker: current.speaker,
+                            startOffsetSec: subStart,
+                            endOffsetSec: subEnd,
+                            audioFile: current.audioFile,
+                            status: .done,
+                            text: sub.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                            provider: resolvedProvider,
+                            attempts: current.attempts,
+                            echoSuppressed: false,
+                            errorMessage: nil,
+                            updatedAt: now,
+                            speakerLabel: label
+                        )
+                        let checked = await applyEchoGuardIfNeeded(segment: expanded, sessionId: job.sessionId)
+                        let persisted = (try? await store.updateSegment(checked, sessionId: job.sessionId)) ?? checked
+                        if persisted.status == .done {
+                            recordCompletedSegment(persisted, sessionId: job.sessionId)
+                        }
+                        await notifyUpdate(sessionId: job.sessionId, segment: persisted)
+                        if persisted.status == .done && persisted.speaker == .remote {
+                            await retroactivelySuppressEchoes(forRemoteSegment: persisted, sessionId: job.sessionId)
+                        }
+                    }
+                }
             }
 
             finishWorkerSlot(releasingKey: key)
@@ -546,6 +699,39 @@ public actor TranscriptionQueue {
             insertAt -= 1
         }
         segments.insert(segment, at: insertAt)
+    }
+
+    private static func baseChunkId(from chunkId: String) -> String {
+        if let hashIdx = chunkId.firstIndex(of: "#") {
+            return String(chunkId[..<hashIdx])
+        }
+        return chunkId
+    }
+
+    private func suppressStaleSubSegments(baseChunkId: String, keepCount: Int, sessionId: String) async {
+        guard let loaded = try? await store.loadSession(sessionId: sessionId) else { return }
+        let prefix = "\(baseChunkId)#"
+        let validSiblingIds: Set<String>
+        if keepCount > 1 {
+            validSiblingIds = Set((2...keepCount).map { String(format: "%@#%02d", baseChunkId, $0) })
+        } else {
+            validSiblingIds = []
+        }
+
+        let stale = loaded.segments.filter { seg in
+            seg.chunkId.hasPrefix(prefix)
+                && !validSiblingIds.contains(seg.chunkId)
+                && seg.status != .skippedEmpty
+        }
+        for var seg in stale {
+            seg.status = .skippedEmpty
+            seg.text = ""
+            seg.errorMessage = nil
+            seg.updatedAt = Date()
+            removeCachedSegment(chunkId: seg.chunkId, sessionId: sessionId)
+            let persisted = (try? await store.updateSegment(seg, sessionId: sessionId)) ?? seg
+            await notifyUpdate(sessionId: sessionId, segment: persisted)
+        }
     }
 
     private func jobKey(sessionId: String, chunkId: String) -> String {

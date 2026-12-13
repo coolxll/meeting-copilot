@@ -329,11 +329,12 @@ extension MeetingCoordinator {
                         )
                     }
                 }
-            } else if isRecording && config.asrStreamingBackend != .asrHub {
+            } else if isRecording && effectiveASRStreamingBackend != .asrHub {
                 tingwuStatusNotice = "本场已关闭 AI 外发，录音转写已自动切回自控 asr-hub"
             }
         }
         Task {
+            await syncTranscriptionQueueDiarizationState()
             await syncSidebarEngineState()
         }
         if currentSession == nil {

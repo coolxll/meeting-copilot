@@ -202,19 +202,19 @@ public struct NewMeetingSetupView: View {
 
             HStack(spacing: 10) {
                 audioModeCard(
-                    mode: .dual,
-                    icon: "waveform",
-                    title: "双轨 · 线上会议",
-                    subtitle: "系统音 + 麦克风 · 腾讯/飞书/Zoom",
-                    accent: .cyan
-                )
-
-                audioModeCard(
                     mode: .micOnly,
                     icon: "mic.fill",
                     title: "仅麦克风 · 线下当面",
                     subtitle: "纯麦克风收音 · 会议室/面聊",
                     accent: .green
+                )
+
+                audioModeCard(
+                    mode: .dual,
+                    icon: "waveform",
+                    title: "双轨 · 线上会议",
+                    subtitle: "系统音 + 麦克风 · 腾讯/飞书/Zoom",
+                    accent: .cyan
                 )
             }
 
@@ -308,6 +308,91 @@ public struct NewMeetingSetupView: View {
                 .help("打开「音频与转写」设置进行实时测麦")
             }
             .padding(.top, 2)
+
+            // Compact single-line per-meeting ASR streaming backend override selector
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("⚡ 转写引擎")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .fixedSize()
+
+                    Menu {
+                        Button {
+                            coordinator.selectDraftASRStreamingBackend(nil)
+                        } label: {
+                            Label(
+                                "跟随默认（\(coordinator.config.asrStreamingBackend.shortSetupLabel)）",
+                                systemImage: coordinator.draftASRStreamingBackend == nil ? "checkmark" : "circle"
+                            )
+                        }
+
+                        Divider()
+
+                        ForEach(RealtimeASRBackendKind.allCases) { backend in
+                            Button {
+                                coordinator.selectDraftASRStreamingBackend(backend)
+                            } label: {
+                                Label(
+                                    backend.displayName,
+                                    systemImage: coordinator.draftASRStreamingBackend == backend ? "checkmark" : "waveform"
+                                )
+                            }
+                        }
+
+                        Divider()
+
+                        Button {
+                            coordinator.selectedSettingsTab = .audioAndASR
+                            onOpenSettings()
+                        } label: {
+                            Label("打开「音频与转写」设置…", systemImage: "gearshape")
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if let overridden = coordinator.draftASRStreamingBackend {
+                                Text(overridden.shortSetupLabel)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Text("本场")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(.cyan)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.cyan.opacity(0.16), in: Capsule())
+                            } else {
+                                Text("默认 · \(coordinator.config.asrStreamingBackend.shortSetupLabel)")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.9))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.5))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.7)
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    .help("仅覆盖本场会议使用的实时转写引擎，不修改全局默认设置")
+                }
+
+                if coordinator.aiEgressDisabled && coordinator.effectiveDraftASRStreamingBackend != .asrHub {
+                    Text("已开启本地隐私模式：开录后将自动走自控 asr-hub")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.orange.opacity(0.92))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 

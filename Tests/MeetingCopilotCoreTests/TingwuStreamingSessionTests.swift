@@ -1082,4 +1082,272 @@ struct TingwuStreamingSessionTests {
         #expect(postStopWatermarks[.remote] == 18.2)
         #expect(postStopWatermarks[.me] == 16.0)
     }
+
+    // MARK: - Ticket Finish Protocol Completeness, Retry & Auto-Cleanup
+
+    private actor DetailedTicketProvider: TingwuTicketProviding {
+        struct FinishCall: Sendable {
+            let ticket: TingwuSessionTicket
+            let durationMs: Int
+            let title: String?
+            let paragraphs: [TingwuRealtimeParagraph]
+        }
+
+        private var counter = 0
+        var finishFailuresRemaining: Int
+        var deleteFailuresRemaining: Int
+        private(set) var finishAttempts: Int = 0
+        private(set) var deleteAttempts: Int = 0
+        private(set) var finishCalls: [FinishCall] = []
+        private(set) var deletedMinutesIds: [String] = []
+
+        init(finishFailuresRemaining: Int = 0, deleteFailuresRemaining: Int = 0) {
+            self.finishFailuresRemaining = finishFailuresRemaining
+            self.deleteFailuresRemaining = deleteFailuresRemaining
+        }
+
+        func mintTickets(count: Int, title: String) async throws -> [TingwuSessionTicket] {
+            var out: [TingwuSessionTicket] = []
+            for _ in 0..<count {
+                counter += 1
+                let idx = counter
+                out.append(TingwuSessionTicket(
+                    minutesId: "min_detail_\(idx)",
+                    noteId: "note_detail_\(idx)",
+                    taskId: "task_detail_\(idx)",
+                    materialId: "mat_detail_\(idx)",
+                    meetingJoinUrl: "wss://tingwu.mock.local/api/ws/v1?mc=detail_\(idx)"
+                ))
+            }
+            return out
+        }
+
+        func finishTicket(_ ticket: TingwuSessionTicket, durationSec: Int, title: String?) async throws {
+            try await finishTicket(ticket, durationMs: durationSec * 1000, title: title, realtimeParagraphs: [])
+        }
+
+        func finishTicket(
+            _ ticket: TingwuSessionTicket,
+            durationMs: Int,
+            title: String?,
+            realtimeParagraphs: [TingwuRealtimeParagraph]
+        ) async throws {
+            finishAttempts += 1
+            if finishFailuresRemaining > 0 {
+                finishFailuresRemaining -= 1
+                throw QianwenRecordError.invalidResponse("transient finish failure")
+            }
+            finishCalls.append(FinishCall(
+                ticket: ticket,
+                durationMs: durationMs,
+                title: title,
+                paragraphs: realtimeParagraphs
+            ))
+        }
+
+        func deleteTicket(_ ticket: TingwuSessionTicket) async throws {
+            deleteAttempts += 1
+            if deleteFailuresRemaining > 0 {
+                deleteFailuresRemaining -= 1
+                throw QianwenRecordError.invalidResponse("ticket delete not confirmed (status=not_in_space)")
+            }
+            deletedMinutesIds.append(ticket.minutesId)
+        }
+
+        func runOfflineTranscription(
+            audioFileURL: URL,
+            title: String,
+            includeSummary: Bool,
+            timeoutSec: Int,
+            onProgress: (@Sendable (String) async -> Void)?
+        ) async throws -> QianwenOfflineTranscriptionResult {
+            throw QianwenRecordError.invalidResponse("unused")
+        }
+    }
+
+    private actor WarningCollector {
+        private(set) var warnings: [String] = []
+        func append(_ msg: String) { warnings.append(msg) }
+    }
+
+    @Test("finishTicket receives millisecond durationMs and collected realtimeParagraphs")
+    func finishTicketReceivesDurationMsAndRealtimeParagraphs() async throws {
+        let tmpBase = FileManager.default.temporaryDirectory.appendingPathComponent("mc-fin-ms-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpBase) }
+
+        let store = SessionStore(baseDirectory: tmpBase)
+        let meta = try await store.createSession(
+            title: "Finish Protocol Test",
+            scenario: .techReview,
+            audioMode: .micOnly,
+            captureEngine: .processTap,
+            asrProvider: "tingwu_qianwen"
+        )
+
+        let transport = ScriptedWSTransport()
+        let provider = DetailedTicketProvider()
+        let streaming = TingwuStreamingSession(
+            store: store,
+            ticketProvider: provider,
+            clientFactory: { TingwuRealtimeClient(transport: transport) },
+            sleep: { _ in }
+        )
+
+        try await streaming.start(
+            sessionId: meta.sessionId,
+            recordingMode: .micOnly,
+            title: meta.title
+        )
+
+        guard let ticket = await streaming.activeTicket(for: .me),
+              let conn = await transport.connection(for: ticket.meetingJoinUrl) else {
+            Issue.record("Missing micOnly connection")
+            return
+        }
+
+        // Send 2.5s of 16kHz PCM so durationMs is at least 2500ms.
+        let samples = Array(repeating: Float(0.05), count: 40_000)
+        await streaming.ingestPCM(track: .me, samples: samples, batchEndOffsetSec: 2.5)
+        await conn.push(#"{"header":{"name":"SentenceEnd","status":20000000},"payload":{"index":1,"begin_time":420,"time":1500,"result":"第一段实时转写","speaker_id":"1"}}"#)
+        await conn.push(#"{"header":{"name":"SentenceEnd","status":20000000},"payload":{"index":2,"begin_time":1600,"time":2400,"result":"第二段实时转写","speaker_id":"2"}}"#)
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        await streaming.stop()
+
+        let calls = await provider.finishCalls
+        #expect(calls.count == 1)
+        #expect(calls[0].durationMs >= 2500)
+        #expect(calls[0].title == "Finish Protocol Test")
+        #expect(calls[0].paragraphs.count == 2)
+        #expect(calls[0].paragraphs[0] == TingwuRealtimeParagraph(speaker: "发言人1", content: "第一段实时转写", wordFirstStartMs: 420))
+        #expect(calls[0].paragraphs[1] == TingwuRealtimeParagraph(speaker: "发言人2", content: "第二段实时转写", wordFirstStartMs: 1600))
+    }
+
+    @Test("finishTicket retries transient failures and emits warning when retries are exhausted")
+    func finishTicketRetriesAndWarnsWhenExhausted() async throws {
+        let tmpBase = FileManager.default.temporaryDirectory.appendingPathComponent("mc-fin-retry-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpBase) }
+
+        let store = SessionStore(baseDirectory: tmpBase)
+        let meta = try await store.createSession(
+            title: "Retry Finish Test",
+            scenario: .techReview,
+            audioMode: .micOnly,
+            captureEngine: .processTap,
+            asrProvider: "tingwu_qianwen"
+        )
+
+        // Case 1: Succeeds on 3rd attempt (2 transient failures) -> no warning
+        let transport1 = ScriptedWSTransport()
+        let provider1 = DetailedTicketProvider(finishFailuresRemaining: 2)
+        let warnings1 = WarningCollector()
+        let session1 = TingwuStreamingSession(
+            store: store,
+            ticketProvider: provider1,
+            clientFactory: { TingwuRealtimeClient(transport: transport1) },
+            sleep: { _ in }
+        )
+        try await session1.start(
+            sessionId: meta.sessionId,
+            recordingMode: .micOnly,
+            title: meta.title,
+            onTicketLifecycleWarning: { msg in await warnings1.append(msg) }
+        )
+        await session1.stop()
+
+        #expect(await provider1.finishAttempts == 3)
+        #expect(await provider1.finishCalls.count == 1)
+        #expect(await warnings1.warnings.isEmpty)
+
+        // Case 2: Fails all 3 attempts -> emits warning and does NOT trigger deleteTicket
+        let transport2 = ScriptedWSTransport()
+        let provider2 = DetailedTicketProvider(finishFailuresRemaining: 5)
+        let warnings2 = WarningCollector()
+        let session2 = TingwuStreamingSession(
+            store: store,
+            ticketProvider: provider2,
+            clientFactory: { TingwuRealtimeClient(transport: transport2) },
+            sleep: { _ in }
+        )
+        try await session2.start(
+            sessionId: meta.sessionId,
+            recordingMode: .micOnly,
+            title: meta.title,
+            autoCleanupCloudRecords: true,
+            onTicketLifecycleWarning: { msg in await warnings2.append(msg) }
+        )
+        await session2.stop()
+        await session2.waitForPendingCloudCleanups()
+
+        #expect(await provider2.finishAttempts == 3)
+        #expect(await provider2.deleteAttempts == 0)
+        let collected2 = await warnings2.warnings
+        #expect(collected2.count == 1)
+        #expect(collected2[0].contains("归档失败"))
+    }
+
+    @Test("autoCleanupCloudRecords retries deleteTicket on transient not_in_space and warns if exhausted")
+    func autoCleanupCloudRecordsRetriesAndWarns() async throws {
+        let tmpBase = FileManager.default.temporaryDirectory.appendingPathComponent("mc-cleanup-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpBase) }
+
+        let store = SessionStore(baseDirectory: tmpBase)
+        let meta = try await store.createSession(
+            title: "Auto Cleanup Test",
+            scenario: .techReview,
+            audioMode: .micOnly,
+            captureEngine: .processTap,
+            asrProvider: "tingwu_qianwen"
+        )
+
+        // Case 1: Transient not_in_space on first attempt, succeeds on 2nd attempt
+        let transport1 = ScriptedWSTransport()
+        let provider1 = DetailedTicketProvider(deleteFailuresRemaining: 1)
+        let warnings1 = WarningCollector()
+        let session1 = TingwuStreamingSession(
+            store: store,
+            ticketProvider: provider1,
+            clientFactory: { TingwuRealtimeClient(transport: transport1) },
+            sleep: { _ in }
+        )
+        try await session1.start(
+            sessionId: meta.sessionId,
+            recordingMode: .micOnly,
+            title: meta.title,
+            autoCleanupCloudRecords: true,
+            onTicketLifecycleWarning: { msg in await warnings1.append(msg) }
+        )
+        await session1.stop()
+        await session1.waitForPendingCloudCleanups()
+
+        #expect(await provider1.deleteAttempts == 2)
+        #expect(await provider1.deletedMinutesIds == ["min_detail_1"])
+        #expect(await warnings1.warnings.isEmpty)
+
+        // Case 2: All 3 delete attempts fail -> emits non-blocking warning
+        let transport2 = ScriptedWSTransport()
+        let provider2 = DetailedTicketProvider(deleteFailuresRemaining: 5)
+        let warnings2 = WarningCollector()
+        let session2 = TingwuStreamingSession(
+            store: store,
+            ticketProvider: provider2,
+            clientFactory: { TingwuRealtimeClient(transport: transport2) },
+            sleep: { _ in }
+        )
+        try await session2.start(
+            sessionId: meta.sessionId,
+            recordingMode: .micOnly,
+            title: meta.title,
+            autoCleanupCloudRecords: true,
+            onTicketLifecycleWarning: { msg in await warnings2.append(msg) }
+        )
+        await session2.stop()
+        await session2.waitForPendingCloudCleanups()
+
+        #expect(await provider2.deleteAttempts == 3)
+        #expect(await provider2.deletedMinutesIds.isEmpty)
+        let collected2 = await warnings2.warnings
+        #expect(collected2.count == 1)
+        #expect(collected2[0].contains("自动清理失败"))
+    }
 }

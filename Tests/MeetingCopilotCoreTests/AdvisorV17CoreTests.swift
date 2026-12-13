@@ -344,12 +344,14 @@ struct AdvisorV17CoreTests {
         """#.utf8)
 
         #expect(AppConfig.default.stealthNotchWhenIdle == false)
+        #expect(AppConfig.default.tingwuAutoCleanupCloudRecords == false)
 
         let decodedConfig = try MeetingCoding.makeDecoder().decode(AppConfig.self, from: legacyConfigJSON)
         #expect(decodedConfig.workbenchOpacity == 1.0)
         #expect(decodedConfig.secondScreenEnabled == false)
         #expect(decodedConfig.secondScreenPort == 47823)
         #expect(decodedConfig.stealthNotchWhenIdle == false)
+        #expect(decodedConfig.tingwuAutoCleanupCloudRecords == false)
 
         // Out-of-range opacity clamping (both low & high)
         let lowOpacityJSON = Data(#"{"workbenchOpacity": 0.12, "secondScreenEnabled": true, "secondScreenPort": 49001}"#.utf8)
@@ -358,15 +360,18 @@ struct AdvisorV17CoreTests {
         #expect(decodedLow.secondScreenEnabled == true)
         #expect(decodedLow.secondScreenPort == 49001)
         #expect(decodedLow.stealthNotchWhenIdle == false)
+        #expect(decodedLow.tingwuAutoCleanupCloudRecords == false)
 
         let highConfig = AppConfig(
             workbenchOpacity: 1.75,
             secondScreenEnabled: true,
             secondScreenPort: 48888,
-            stealthNotchWhenIdle: true
+            stealthNotchWhenIdle: true,
+            tingwuAutoCleanupCloudRecords: true
         )
         #expect(highConfig.workbenchOpacity == 1.0)
         #expect(highConfig.stealthNotchWhenIdle == true)
+        #expect(highConfig.tingwuAutoCleanupCloudRecords == true)
         let nanConfig = AppConfig(workbenchOpacity: .nan)
         #expect(nanConfig.workbenchOpacity == 1.0)
 
@@ -376,6 +381,7 @@ struct AdvisorV17CoreTests {
         #expect(roundTrippedConfig.secondScreenEnabled == true)
         #expect(roundTrippedConfig.secondScreenPort == 48888)
         #expect(roundTrippedConfig.stealthNotchWhenIdle == true)
+        #expect(roundTrippedConfig.tingwuAutoCleanupCloudRecords == true)
 
         // Legacy SessionMetadata without steeringAnchors or speakerAliases
         let legacyMetaJSON = Data(#"""

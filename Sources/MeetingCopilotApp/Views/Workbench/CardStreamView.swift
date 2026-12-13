@@ -621,23 +621,25 @@ public struct CardStreamView: View {
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5.5)
                         .background(
-                            (coordinator.aiEgressDisabled ? Color.gray.opacity(0.3) : Color.teal.opacity(0.68)),
+                            (coordinator.isOfflineRefinementBlockedByPrivacy ? Color.gray.opacity(0.3) : Color.teal.opacity(0.68)),
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
                                 .strokeBorder(
-                                    coordinator.aiEgressDisabled ? Color.white.opacity(0.15) : Color.teal.opacity(0.95),
+                                    coordinator.isOfflineRefinementBlockedByPrivacy ? Color.white.opacity(0.15) : Color.teal.opacity(0.95),
                                     lineWidth: 0.8
                                 )
                         )
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
-                    .disabled(coordinator.isRefiningOffline || coordinator.aiEgressDisabled || coordinator.isSessionActive)
-                    .help(coordinator.aiEgressDisabled
-                          ? "本场已关闭 AI 外发，无法执行云端离线精转"
-                          : "合并本地音频切片并提交云端离线精转，回填多人声纹与自动章节速览")
+                    .disabled(coordinator.isRefiningOffline || coordinator.isOfflineRefinementBlockedByPrivacy || coordinator.isSessionActive)
+                    .help(coordinator.isOfflineRefinementBlockedByPrivacy
+                          ? "本场已关闭 AI 外发，无法执行千问云端离线精转（可在设置切换为自动或 asr-hub 本地声纹精转）"
+                          : (coordinator.resolvedOfflineRefinementBackend == .asrHubLocal
+                             ? "合并本地音频切片并提交自控 asr-hub 声纹离线精转（隐私模式下强制 local_only）"
+                             : "合并本地音频切片并提交云端离线精转，回填多人声纹与自动章节速览"))
                 }
             }
 

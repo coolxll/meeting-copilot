@@ -260,12 +260,15 @@ struct CopilotSessionManagerTests {
         if let obsURL = result.obsidianExportURL {
             let obsContent = try String(contentsOf: obsURL, encoding: .utf8)
             #expect(obsContent.contains("完整答复"))
-            #expect(obsContent.contains("支付回调必须保证幂等键唯一"))
+            #expect(obsContent.contains("[原始转写]("))
             let vaultFiles = try FileManager.default.contentsOfDirectory(
                 at: obsURL.deletingLastPathComponent(),
                 includingPropertiesForKeys: nil
             )
             #expect(vaultFiles.allSatisfy { $0.pathExtension == "md" })
+            let transcriptURL = try #require(vaultFiles.first { $0.lastPathComponent.hasSuffix("_原始转写.md") })
+            let transcriptContent = try String(contentsOf: transcriptURL, encoding: .utf8)
+            #expect(transcriptContent.contains("支付回调必须保证幂等键唯一"))
         }
     }
 

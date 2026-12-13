@@ -991,9 +991,14 @@ extension MeetingCoordinator {
                 bearerToken: settingsDraft.asrTokenInput
             )
             let health = try await client.checkHealth()
+            asrHubOnlineDiarizationAvailable = health.diarizationOnlineSupported
+            await syncTranscriptionQueueDiarizationState()
             if health.isHealthy {
                 let providers = health.enabledProviders.isEmpty ? "默认" : health.enabledProviders.joined(separator: ", ")
-                healthCheckMessage = "✅ 连接成功 · 可用引擎：\(providers)"
+                let diarizationNote = health.diarizationAvailable
+                    ? (health.diarizationOnlineSupported ? " · 声纹分离已就绪（支持实时+离线）" : " · 声纹分离已就绪（离线）")
+                    : ""
+                healthCheckMessage = "✅ 连接成功 · 可用引擎：\(providers)\(diarizationNote)"
             } else {
                 healthCheckMessage = "⚠️ 服务在线但 ASR 未启用 (status=\(health.status))"
             }
@@ -1135,12 +1140,13 @@ extension MeetingCoordinator {
         let effectiveMode = mode ?? config.recordingMode
         let displayTitle = title ?? "默认标题"
         let effectiveScenario = scenario ?? config.defaultScenario
+        let effectiveBackend = effectiveASRStreamingBackend
         let backendNotice: String
-        switch config.asrStreamingBackend {
+        switch effectiveBackend {
         case .asrHub:
-            backendNotice = "\(config.asrStreamingBackend.displayName)（本地/自控 asr-hub，不上传云端流式转写）"
+            backendNotice = "\(effectiveBackend.displayName)（本地/自控 asr-hub，不上传云端流式转写）"
         case .tingwuQianwen, .tingwuOpenAPI:
-            backendNotice = "\(config.asrStreamingBackend.displayName)（云端实时流式转写）"
+            backendNotice = "\(effectiveBackend.displayName)（云端实时流式转写）"
         }
 
         let alert = NSAlert()

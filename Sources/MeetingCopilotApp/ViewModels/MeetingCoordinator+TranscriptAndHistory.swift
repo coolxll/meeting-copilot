@@ -1279,12 +1279,17 @@ extension MeetingCoordinator {
         hasExplicitDraftRecordingModeSelection = true
     }
 
+    public func selectDraftASRStreamingBackend(_ backend: RealtimeASRBackendKind?) {
+        draftASRStreamingBackend = backend
+    }
+
     func clearPreservedNewSessionDraftFields() {
         draftTitle = ""
         draftScenario = config.defaultScenario
         hasExplicitDraftScenarioSelection = false
         draftRecordingMode = config.recordingMode
         hasExplicitDraftRecordingModeSelection = false
+        draftASRStreamingBackend = nil
         draftSteeringAnchors = []
         draftAIEgressDisabled = false
         hasStandbyAnchorsPending = false
@@ -1347,6 +1352,7 @@ extension MeetingCoordinator {
         pendingTacticalInputFocus = false
 
         currentSession = nil
+        activeSessionASRStreamingBackend = nil
         closeSpeakerRenamePopover()
         closeTranscriptSearchBar()
         replaceTranscriptState(segments: [], bookmarks: [])

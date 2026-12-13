@@ -98,7 +98,7 @@ extension MeetingCoordinator {
     }
 
     public var isRealtimeASRConfigured: Bool {
-        switch config.asrStreamingBackend {
+        switch effectiveASRStreamingBackend {
         case .tingwuQianwen:
             switch config.tingwuTicketSource {
             case .opencli:
@@ -119,7 +119,7 @@ extension MeetingCoordinator {
     }
 
     public var realtimeASRReadinessLabel: String {
-        switch config.asrStreamingBackend {
+        switch effectiveASRStreamingBackend {
         case .asrHub:
             return isRealtimeASRConfigured ? "asr-hub" : "asr-hub 未配置"
         case .tingwuQianwen:
@@ -169,6 +169,21 @@ extension MeetingCoordinator {
                 }
                 return lhs.track.rawValue < rhs.track.rawValue
             }
+    }
+
+    public var resolvedOfflineRefinementBackend: OfflineRefinementBackendKind {
+        switch config.offlineRefinementBackend {
+        case .auto:
+            return aiEgressDisabled ? .asrHubLocal : .qianwenCloud
+        case .qianwenCloud:
+            return .qianwenCloud
+        case .asrHubLocal:
+            return .asrHubLocal
+        }
+    }
+
+    public var isOfflineRefinementBlockedByPrivacy: Bool {
+        aiEgressDisabled && resolvedOfflineRefinementBackend == .qianwenCloud
     }
 
     public var canRefineOffline: Bool {
@@ -243,8 +258,9 @@ extension MeetingCoordinator {
         guard !isRefiningOffline, !isSessionActive, let meta = currentSession, meta.status == .ended else {
             return
         }
-        if aiEgressDisabled {
-            showToast("本场已关闭 AI 外发，无法执行云端离线精转")
+        let targetBackend = resolvedOfflineRefinementBackend
+        if aiEgressDisabled && targetBackend == .qianwenCloud {
+            showToast("本场已关闭 AI 外发，无法执行千问云端离线精转（可在设置中切换为自动或 asr-hub 本地声纹精转）")
             return
         }
 
@@ -252,16 +268,41 @@ extension MeetingCoordinator {
         let generation = activeOfflineRefinementGeneration
         let targetSessionId = meta.sessionId
         let latestMeta = (try? await store.loadSession(sessionId: targetSessionId).metadata) ?? meta
-        let resumeMinutesId = latestMeta.pendingRefinementMinutesId
-        let service = OfflineRefinementService(
-            store: store,
-            ticketProvider: makeQianwenTicketProvider()
-        )
+        let resumeMinutesId: String? = (targetBackend == .qianwenCloud) ? latestMeta.pendingRefinementMinutesId : nil
+
+        let service: OfflineRefinementService
+        switch targetBackend {
+        case .asrHubLocal:
+            let token = committedASRToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            let client: ASRHubClient
+            do {
+                client = try ASRHubClient(baseURLString: config.asrBaseURL, bearerToken: token)
+            } catch {
+                showToast("自控 asr-hub 地址无效：\(error.localizedDescription)")
+                return
+            }
+            let hubProvider = ASRHubOfflineRefinementProvider(
+                client: client,
+                asrProvider: config.asrProvider
+            )
+            service = OfflineRefinementService(store: store, provider: hubProvider)
+        case .qianwenCloud, .auto:
+            service = OfflineRefinementService(
+                store: store,
+                ticketProvider: makeQianwenTicketProvider()
+            )
+        }
 
         isRefiningOffline = true
-        offlineRefinementProgress = (resumeMinutesId?.isEmpty == false)
-            ? "正在恢复云端离线精转…"
-            : "正在准备云端离线精转…"
+        if targetBackend == .asrHubLocal {
+            offlineRefinementProgress = aiEgressDisabled
+                ? "正在准备 asr-hub 本地声纹精转（local_only）…"
+                : "正在准备 asr-hub 声纹离线精转…"
+        } else {
+            offlineRefinementProgress = (resumeMinutesId?.isEmpty == false)
+                ? "正在恢复云端离线精转…"
+                : "正在准备云端离线精转…"
+        }
 
         let storeRef = self.store
         let task = Task { @MainActor [weak self] in
@@ -279,7 +320,7 @@ extension MeetingCoordinator {
                     sessionId: targetSessionId,
                     includeMeTrack: includeMeTrack,
                     includeSummary: false,
-                    timeoutSec: 240,
+                    timeoutSec: nil,
                     resumeMinutesId: resumeMinutesId,
                     onMinutesIdSubmitted: { [weak self] minutesId in
                         let trimmed = minutesId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -309,14 +350,14 @@ extension MeetingCoordinator {
                 )
 
                 guard !Task.isCancelled,
-                      !self.aiEgressDisabled,
+                      (targetBackend == .asrHubLocal || !self.aiEgressDisabled),
                       self.activeOfflineRefinementGeneration == generation,
                       self.currentSession?.sessionId == targetSessionId else {
                     return
                 }
 
                 var finalMeta = result.session.metadata
-                if finalMeta.pendingRefinementMinutesId != nil {
+                if targetBackend == .qianwenCloud && finalMeta.pendingRefinementMinutesId != nil {
                     if let cleared = try? await storeRef.mutateSessionMetadata(sessionId: targetSessionId, {
                         $0.pendingRefinementMinutesId = nil
                     }) {
@@ -333,7 +374,44 @@ extension MeetingCoordinator {
                 if !result.chapters.isEmpty {
                     self.isChaptersExpanded = true
                 }
-                self.showToast("✅ 离线精转完成：识别 \(result.speakerLabels.count) 位发言人、\(result.chapters.count) 个章节")
+                if result.chapters.isEmpty {
+                    self.showToast("✅ 离线精转完成：识别 \(result.speakerLabels.count) 位发言人")
+                } else {
+                    self.showToast("✅ 离线精转完成：识别 \(result.speakerLabels.count) 位发言人、\(result.chapters.count) 个章节")
+                }
+
+                let refinedMinutesId = result.minutesId.trimmingCharacters(in: .whitespacesAndNewlines)
+                if targetBackend == .qianwenCloud, self.config.tingwuAutoCleanupCloudRecords, !refinedMinutesId.isEmpty {
+                    let cleanupProvider = self.makeQianwenTicketProvider()
+                    let stubTicket = TingwuSessionTicket(
+                        minutesId: refinedMinutesId,
+                        noteId: result.noteId,
+                        taskId: "",
+                        materialId: "",
+                        meetingJoinUrl: ""
+                    )
+                    Task { [weak self] in
+                        var lastError: Error?
+                        let delaysNs: [UInt64] = [1_500_000_000, 3_000_000_000, 5_000_000_000]
+                        for delay in delaysNs {
+                            try? await Task.sleep(nanoseconds: delay)
+                            do {
+                                try await cleanupProvider.deleteTicket(stubTicket)
+                                return
+                            } catch {
+                                lastError = error
+                            }
+                        }
+                        let detail = lastError?.localizedDescription ?? "未知错误"
+                        await MainActor.run { [weak self] in
+                            self?.showToast(
+                                "离线精转云端记录自动清理失败（\(refinedMinutesId)）：\(detail)",
+                                severity: .warning,
+                                durationSeconds: 5.0
+                            )
+                        }
+                    }
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -459,6 +537,8 @@ extension MeetingCoordinator {
             guard let client = try? ASRHubClient(baseURLString: probeBaseURL, bearerToken: probeToken) else { return }
             do {
                 let health = try await client.checkHealth()
+                self.asrHubOnlineDiarizationAvailable = health.diarizationOnlineSupported
+                await self.syncTranscriptionQueueDiarizationState()
                 guard (self.recordingState == .recording || self.recordingState == .starting),
                       self.currentSession?.sessionId == sessionId,
                       !self.isTingwuStreamingActive,
@@ -623,7 +703,7 @@ extension MeetingCoordinator {
     func configureTranscriptionQueue(retryLockedKeychain: Bool = false) async {
         let shouldRetryKeychain = retryLockedKeychain
             && (committedASRTokenLoadFailed
-                || (config.asrStreamingBackend == .tingwuOpenAPI && committedTingwuOfficialJoinURLLoadFailed))
+                || (effectiveASRStreamingBackend == .tingwuOpenAPI && committedTingwuOfficialJoinURLLoadFailed))
         if shouldRetryKeychain {
             let previousOpenAIKey = committedOpenAIAPIKey
             if let result = try? secretsVault.loadOrMigrateAll() {
@@ -667,6 +747,15 @@ extension MeetingCoordinator {
             }
             transcriptionQueue = queue
         }
+        await syncTranscriptionQueueDiarizationState()
+    }
+
+    func syncTranscriptionQueueDiarizationState() async {
+        guard let queue = transcriptionQueue else { return }
+        let mode = currentSession?.audioMode ?? config.recordingMode
+        let onlineEnabled = config.asrHubOnlineDiarizationEnabled && asrHubOnlineDiarizationAvailable
+        await queue.updateOnlineDiarization(enabled: onlineEnabled, recordingMode: mode)
+        await queue.updateLocalOnly(aiEgressDisabled)
     }
 
 }
