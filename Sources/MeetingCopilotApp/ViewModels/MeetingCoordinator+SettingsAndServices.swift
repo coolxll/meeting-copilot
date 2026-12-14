@@ -1026,8 +1026,46 @@ extension MeetingCoordinator {
             let reply = try await backend.testConnection()
             let snippet = reply.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32)
             openAIHealthCheckMessage = "✅ 连接成功（\(draft.openAICompatModel)）：\(snippet)"
+            if let models = try? await backend.listModels(), !models.isEmpty {
+                openAIAvailableModels = models
+            }
         } catch {
             openAIHealthCheckMessage = "❌ 连接失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func fetchOpenAIAvailableModels(silent: Bool = false) async {
+        let draft = settingsDraft.draftConfig
+        let baseURL = draft.openAICompatBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !baseURL.isEmpty else {
+            if !silent {
+                openAIHealthCheckMessage = "❌ 请先填写 API Base URL"
+            }
+            return
+        }
+        isFetchingOpenAIModels = true
+        defer { isFetchingOpenAIModels = false }
+
+        do {
+            let probeModel = draft.openAICompatModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let backend = try OpenAICompatibleCopilotBackend(
+                baseURLString: baseURL,
+                apiKey: settingsDraft.openAIAPIKeyInput,
+                model: probeModel.isEmpty ? "auto" : probeModel,
+                allowInsecureHTTP: draft.allowInsecureOpenAIHTTP,
+                timeoutSeconds: 15
+            )
+            let models = try await backend.listModels()
+            openAIAvailableModels = models
+            if !silent {
+                openAIHealthCheckMessage = models.isEmpty
+                    ? "⚠️ 接口未返回可用模型列表，可手动输入模型名"
+                    : "✅ 已拉取 \(models.count) 个可用模型，可在上方下拉框直接选择"
+            }
+        } catch {
+            if !silent {
+                openAIHealthCheckMessage = "❌ 拉取模型列表失败：\(error.localizedDescription)"
+            }
         }
     }
 

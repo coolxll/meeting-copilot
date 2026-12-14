@@ -878,29 +878,37 @@ public struct SettingsView: View {
                     }
             }
 
-            TextField("主模型", text: $settingsDraft.draftConfig.openAICompatModel, prompt: Text("deepseek-chat"))
-                .textFieldStyle(.roundedBorder)
-                .onChange(of: settingsDraft.draftConfig.openAICompatModel) { _, _ in
-                    coordinator.clearOpenAIHealthCheckMessage()
-                }
+            openAIModelRow(
+                label: "默认模型（问答 / 兜底）",
+                hint: "用于会中手动提问、划句分析，以及下方留空时的兜底模型",
+                prompt: "deepseek-chat",
+                text: $settingsDraft.draftConfig.openAICompatModel,
+                allowClear: false
+            )
 
-            TextField("快通道模型（可选，留空沿用主模型）", text: $settingsDraft.draftConfig.openAICompatFastModel, prompt: Text("deepseek-chat"))
-                .textFieldStyle(.roundedBorder)
-                .onChange(of: settingsDraft.draftConfig.openAICompatFastModel) { _, _ in
-                    coordinator.clearOpenAIHealthCheckMessage()
-                }
+            openAIModelRow(
+                label: "实时术语模型（快通道，可选）",
+                hint: "会中每 20–40 秒快速提取生僻术语卡片，建议选轻量快模型；留空沿用默认模型",
+                prompt: "留空沿用默认模型",
+                text: $settingsDraft.draftConfig.openAICompatFastModel,
+                allowClear: true
+            )
 
-            TextField("慢通道模型（可选，留空沿用主模型）", text: $settingsDraft.draftConfig.openAICompatSlowModel, prompt: Text("deepseek-chat"))
-                .textFieldStyle(.roundedBorder)
-                .onChange(of: settingsDraft.draftConfig.openAICompatSlowModel) { _, _ in
-                    coordinator.clearOpenAIHealthCheckMessage()
-                }
+            openAIModelRow(
+                label: "风险雷达模型（慢通道，可选）",
+                hint: "会中定期扫描潜在风险、盲区与扩展建议；留空沿用默认模型",
+                prompt: "留空沿用默认模型",
+                text: $settingsDraft.draftConfig.openAICompatSlowModel,
+                allowClear: true
+            )
 
-            TextField("会后终稿纪要模型（可选，留空沿用慢通道/主模型）", text: $settingsDraft.draftConfig.openAICompatSummaryModel, prompt: Text("留空则沿用慢通道或主模型"))
-                .textFieldStyle(.roundedBorder)
-                .onChange(of: settingsDraft.draftConfig.openAICompatSummaryModel) { _, _ in
-                    coordinator.clearOpenAIHealthCheckMessage()
-                }
+            openAIModelRow(
+                label: "会后终稿纪要模型（可选）",
+                hint: "会后汇总全文、纠偏并生成结构化纪要；留空沿用风险雷达/默认模型",
+                prompt: "留空沿用风险雷达或默认模型",
+                text: $settingsDraft.draftConfig.openAICompatSummaryModel,
+                allowClear: true
+            )
 
             Picker("ChatGPT Web 纪要思考强度", selection: $settingsDraft.draftConfig.chatGPTSummaryThinkingEffort) {
                 ForEach(ChatGPTThinkingEffort.allCases) { effort in
@@ -927,7 +935,7 @@ public struct SettingsView: View {
                     .foregroundStyle(.orange)
             }
 
-            HStack {
+            HStack(spacing: 8) {
                 Button {
                     Task { await coordinator.testOpenAIConnection() }
                 } label: {
@@ -938,6 +946,20 @@ public struct SettingsView: View {
                     }
                 }
                 .disabled(coordinator.isTestingOpenAIAPI || !coordinator.settingsDraft.isOpenAIAPIConfigured)
+
+                Button {
+                    Task { await coordinator.fetchOpenAIAvailableModels() }
+                } label: {
+                    if coordinator.isFetchingOpenAIModels {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(coordinator.openAIAvailableModels.isEmpty ? "拉取模型列表" : "刷新模型列表 (\(coordinator.openAIAvailableModels.count))")
+                    }
+                }
+                .disabled(
+                    coordinator.isFetchingOpenAIModels
+                        || coordinator.settingsDraft.draftConfig.openAICompatBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
 
                 if let status = coordinator.openAIHealthCheckMessage {
                     Text(status)
@@ -2704,6 +2726,71 @@ public struct SettingsView: View {
             return auditTimeOnlyFormatter.string(from: date)
         }
         return auditMonthDayTimeFormatter.string(from: date)
+    }
+
+    @ViewBuilder
+    private func openAIModelRow(
+        label: String,
+        hint: String,
+        prompt: String,
+        text: Binding<String>,
+        allowClear: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                TextField(label, text: text, prompt: Text(prompt))
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: text.wrappedValue) { _, _ in
+                        coordinator.clearOpenAIHealthCheckMessage()
+                    }
+
+                Menu {
+                    if allowClear {
+                        Button("留空（沿用默认模型）") {
+                            text.wrappedValue = ""
+                        }
+                        if !coordinator.openAIAvailableModels.isEmpty {
+                            Divider()
+                        }
+                    }
+                    if coordinator.openAIAvailableModels.isEmpty {
+                        Button("拉取可用模型列表…") {
+                            Task { await coordinator.fetchOpenAIAvailableModels() }
+                        }
+                    } else {
+                        ForEach(coordinator.openAIAvailableModels, id: \.self) { modelID in
+                            Button {
+                                text.wrappedValue = modelID
+                            } label: {
+                                if text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) == modelID {
+                                    Label(modelID, systemImage: "checkmark")
+                                } else {
+                                    Text(modelID)
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("刷新模型列表") {
+                            Task { await coordinator.fetchOpenAIAvailableModels() }
+                        }
+                    }
+                } label: {
+                    Text("选择")
+                        .font(.caption)
+                }
+                .menuStyle(.borderedButton)
+                .fixedSize()
+                .disabled(
+                    coordinator.isFetchingOpenAIModels
+                        || coordinator.settingsDraft.draftConfig.openAICompatBaseURL
+                            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+
+            Text(hint)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private static func mcpAuditStatusColor(_ status: String) -> Color {

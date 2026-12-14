@@ -370,6 +370,8 @@ public final class MeetingCoordinator {
     var committedOpenAIAPIKeyLoadFailed: Bool = false
     public var openAIBackendInitError: String?
     public var isTestingOpenAIAPI: Bool = false
+    public var isFetchingOpenAIModels: Bool = false
+    public var openAIAvailableModels: [String] = []
     public var openAIHealthCheckMessage: String?
 
     // Milestone A: Native Local CLI Engine State

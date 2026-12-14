@@ -457,6 +457,58 @@ public actor OpenAICompatibleCopilotBackend: CopilotBackend, SidebarInsightBacke
         return baseURL.appendingPathComponent("chat").appendingPathComponent("completions")
     }
 
+    private func modelsEndpointURL() -> URL {
+        let path = baseURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if path.hasSuffix("chat/completions") {
+            let trimmed = baseURL.deletingLastPathComponent().deletingLastPathComponent()
+            return trimmed.appendingPathComponent("models")
+        }
+        return baseURL.appendingPathComponent("models")
+    }
+
+    /// Queries OpenAI-compatible `GET /models` to populate model dropdown options in Settings.
+    public func listModels() async throws -> [String] {
+        var request = URLRequest(url: modelsEndpointURL())
+        request.httpMethod = "GET"
+        request.timeoutInterval = min(timeoutSeconds, 15)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+
+        let (data, response) = try await urlSession.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw OpenAICompatibleBackendError.httpError(0, "非 HTTP 响应")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let bodySnippet = String(data: data, encoding: .utf8)?.prefix(160) ?? ""
+            throw OpenAICompatibleBackendError.httpError(http.statusCode, String(bodySnippet))
+        }
+
+        struct ModelsEnvelope: Decodable {
+            struct ModelEntry: Decodable {
+                let id: String
+            }
+            let data: [ModelEntry]?
+        }
+
+        let ids: [String]
+        if let envelope = try? JSONDecoder().decode(ModelsEnvelope.self, from: data),
+           let entries = envelope.data {
+            ids = entries.map(\.id)
+        } else if let direct = try? JSONDecoder().decode([String].self, from: data) {
+            ids = direct
+        } else {
+            throw OpenAICompatibleBackendError.emptyResponse
+        }
+
+        var seen: Set<String> = []
+        return ids
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
     private func makeBaseURLRequest(accept: String) -> URLRequest {
         var request = URLRequest(url: completionsEndpointURL())
         request.httpMethod = "POST"
