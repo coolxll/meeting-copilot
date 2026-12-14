@@ -916,4 +916,40 @@ struct KeychainVaultTests {
         #expect(entitledBackend.storedData(account: KeychainSecretsVault.vaultAccount, useDataProtection: true) != nil)
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
     }
+
+    @Test("Migrates login Keychain to 0600 local file when DP read returns itemNotFound but DP write throws -34018")
+    func localFallbackFileMigratesWhenDPReadReturnsNotFoundAndWriteThrowsMissingEntitlement() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mc-local-vault-dpwrite-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fileURL = tmpDir.appendingPathComponent("secrets_vault.json")
+
+        // Simulate macOS secd behavior on self-signed builds:
+        // DP read returns nil (errSecItemNotFound), while DP upsert throws errSecMissingEntitlement (-34018).
+        let backend = InMemoryKeychainBackend(dataProtectionEntitled: true)
+        backend.setUpsertError(
+            .unexpectedStatus(errSecMissingEntitlement),
+            account: KeychainSecretsVault.vaultAccount,
+            useDataProtection: true
+        )
+        let seededPayload = try JSONSerialization.data(withJSONObject: [
+            KeychainStore.asrTokenAccount: "asr-migrated",
+            KeychainStore.openAICompatAPIKeyAccount: "sk-migrated"
+        ])
+        backend.seedData(seededPayload, account: KeychainSecretsVault.vaultAccount, useDataProtection: false)
+
+        let vault = KeychainSecretsVault(localFallbackFileURL: fileURL, backend: backend)
+        let firstLoad = try vault.loadOrMigrateAll()
+        #expect(firstLoad.secrets[KeychainStore.asrTokenAccount] == "asr-migrated")
+        #expect(firstLoad.secrets[KeychainStore.openAICompatAPIKeyAccount] == "sk-migrated")
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(backend.storedData(account: KeychainSecretsVault.vaultAccount, useDataProtection: false) == nil)
+
+        // Next load reads directly from the 0600 local file with zero login.keychain-db reads.
+        backend.resetOps()
+        let secondLoad = try vault.loadOrMigrateAll()
+        #expect(secondLoad.secrets == firstLoad.secrets)
+        let loginReads = backend.ops().filter { $0.useDataProtection == false && $0.kind == .readData }
+        #expect(loginReads.isEmpty)
+    }
 }

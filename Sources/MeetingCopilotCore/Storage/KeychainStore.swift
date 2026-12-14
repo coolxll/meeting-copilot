@@ -1074,6 +1074,23 @@ public struct KeychainSecretsVault: Sendable {
             if let fileURL = localFallbackFileURL, FileManager.default.fileExists(atPath: fileURL.path) {
                 try? FileManager.default.removeItem(at: fileURL)
             }
+        } catch KeychainError.unexpectedStatus(errSecMissingEntitlement) {
+            // On macOS, Data Protection reads (`SecItemCopyMatching`) can return `errSecItemNotFound`
+            // on unentitled/self-signed builds and only surface `-34018` on write (`SecItemAdd`).
+            // Persist to the 0600 local fallback file and delete the login Keychain copy so future launches
+            // never prompt again.
+            if let fileURL = localFallbackFileURL {
+                do {
+                    try writeLocalFallbackFile(vaultData, to: fileURL)
+                    try? backend.deleteItem(
+                        service: service,
+                        account: account,
+                        useDataProtection: false
+                    )
+                } catch {
+                    // Keep login Keychain copy intact if local file write fails.
+                }
+            }
         } catch {
             // Keep fallback copy intact if Data Protection migration write fails.
         }
