@@ -102,6 +102,43 @@ public struct SummaryDocumentView: View {
                         : "基于完整逐字稿、书签与高价值卡片生成或重新生成复盘纪要"
                 )
 
+                let summaryTargets = coordinator.availableSummaryTargets
+                if !summaryTargets.isEmpty {
+                    Menu {
+                        ForEach(summaryTargets) { target in
+                            Button(target.displayName) {
+                                Task { await coordinator.generatePostMeetingSummaryAndArchive(targetOverride: target) }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "cpu")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text("选模型")
+                                .font(.system(size: 9.5, weight: .medium))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(
+                            (coordinator.aiEgressDisabled || !coordinator.canGeneratePostMeetingSummary)
+                                ? Color.white.opacity(0.06)
+                                : Color.indigo.opacity(0.52),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(
+                        coordinator.isGeneratingSummary
+                            || coordinator.aiEgressDisabled
+                            || !coordinator.canGeneratePostMeetingSummary
+                    )
+                    .help("选择本次生成/重新生成会议纪要使用的模型或网页会话")
+                }
+
                 // Offline Refinement (when available)
                 if coordinator.canRefineOffline {
                     Button {
@@ -257,6 +294,41 @@ public struct SummaryDocumentView: View {
                         || coordinator.aiEgressDisabled
                         || !coordinator.canGeneratePostMeetingSummary
                 )
+
+                let emptyStateTargets = coordinator.availableSummaryTargets
+                if !emptyStateTargets.isEmpty {
+                    Menu {
+                        ForEach(emptyStateTargets) { target in
+                            Button(target.displayName) {
+                                Task { await coordinator.generatePostMeetingSummaryAndArchive(targetOverride: target) }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("选模型")
+                                .font(.system(size: 11, weight: .medium))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            (coordinator.aiEgressDisabled || !coordinator.canGeneratePostMeetingSummary)
+                                ? Color.gray.opacity(0.25)
+                                : Color.indigo.opacity(0.6),
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(
+                        coordinator.isGeneratingSummary
+                            || coordinator.aiEgressDisabled
+                            || !coordinator.canGeneratePostMeetingSummary
+                    )
+                    .help("选择本次生成复盘纪要使用的模型或网页会话")
+                }
 
                 if coordinator.canRefineOffline {
                     Button {
