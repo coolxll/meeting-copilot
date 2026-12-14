@@ -1348,6 +1348,11 @@ public struct AppConfig: Codable, Sendable, Equatable {
     // Phase 4 Custom Global HotKeys (nil = all defaults)
     public var hotKeyBindings: [String: HotKeyBinding]?
 
+    // Optional Calendar Prefill Source & Auto-Naming
+    public var calendarPrefillSource: CalendarPrefillSource
+    public var externalCalendarCommand: String
+    public var autoApplyCalendarTitleOnStart: Bool
+
     public static let `default` = AppConfig()
 
     public static let localCLITimeoutRange: ClosedRange<TimeInterval> = 15...600
@@ -1433,6 +1438,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
         case secondScreenEnabled
         case secondScreenPort
         case hotKeyBindings
+        case calendarPrefillSource
+        case externalCalendarCommand
+        case autoApplyCalendarTitleOnStart
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -1521,6 +1529,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.secondScreenEnabled = try container.decodeIfPresent(Bool.self, forKey: .secondScreenEnabled) ?? defaults.secondScreenEnabled
         self.secondScreenPort = try container.decodeIfPresent(Int.self, forKey: .secondScreenPort) ?? defaults.secondScreenPort
         self.hotKeyBindings = try container.decodeIfPresent([String: HotKeyBinding].self, forKey: .hotKeyBindings)
+        self.calendarPrefillSource = try container.decodeIfPresent(CalendarPrefillSource.self, forKey: .calendarPrefillSource) ?? defaults.calendarPrefillSource
+        self.externalCalendarCommand = try container.decodeIfPresent(String.self, forKey: .externalCalendarCommand) ?? defaults.externalCalendarCommand
+        self.autoApplyCalendarTitleOnStart = try container.decodeIfPresent(Bool.self, forKey: .autoApplyCalendarTitleOnStart) ?? defaults.autoApplyCalendarTitleOnStart
     }
 
     public init(
@@ -1588,7 +1599,10 @@ public struct AppConfig: Codable, Sendable, Equatable {
         offlineRefinementBackend: OfflineRefinementBackendKind = .auto,
         asrHubOnlineDiarizationEnabled: Bool = true,
         openAICompatPolishModel: String = "",
-        autoPolishTranscriptEnabled: Bool = true
+        autoPolishTranscriptEnabled: Bool = true,
+        calendarPrefillSource: CalendarPrefillSource = .appleCalendar,
+        externalCalendarCommand: String = "",
+        autoApplyCalendarTitleOnStart: Bool = true
     ) {
         self.asrBaseURL = asrBaseURL
         self.asrProvider = asrProvider
@@ -1655,6 +1669,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.asrHubOnlineDiarizationEnabled = asrHubOnlineDiarizationEnabled
         self.openAICompatPolishModel = openAICompatPolishModel
         self.autoPolishTranscriptEnabled = autoPolishTranscriptEnabled
+        self.calendarPrefillSource = calendarPrefillSource
+        self.externalCalendarCommand = externalCalendarCommand
+        self.autoApplyCalendarTitleOnStart = autoApplyCalendarTitleOnStart
     }
 
     /// Merges built-in recipes with user custom recipes, deduplicated by normalized slash command

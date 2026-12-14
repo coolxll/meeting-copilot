@@ -466,6 +466,11 @@ extension MeetingCoordinator {
         isRefiningOffline = false
         offlineRefinementProgress = nil
         cancelTranscriptPolishTasks()
+        activeScenarioClassifyTask?.cancel()
+        activeScenarioClassifyTask = nil
+        llmScenarioClassifyInFlightSessionId = nil
+        activeCalendarAutoTitleTask?.cancel()
+        activeCalendarAutoTitleTask = nil
         let qaBackend = activeQABackend
         activeQABackend = nil
         let oaiReqId = activeOpenAIRequestId

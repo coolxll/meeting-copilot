@@ -229,6 +229,9 @@ public actor MCPProtocolHandler {
     private let store: SessionStore
     private let cardStore: CardStore
     private let auditStore: MCPAccessAuditStore?
+    private let defaultClientName: String?
+    private var initializedClientName: String?
+    private var clientNameBySessionId: [String: String] = [:]
     nonisolated public let transportName: String
     nonisolated public let allowEgressDisabledReads: Bool
 
@@ -236,7 +239,8 @@ public actor MCPProtocolHandler {
         store: SessionStore,
         allowEgressDisabledReads: Bool = false,
         auditStore: MCPAccessAuditStore? = nil,
-        transportName: String = "stdio"
+        transportName: String = "stdio",
+        defaultClientName: String? = nil
     ) {
         self.store = store
         self.storeBaseDirectory = store.baseDirectory
@@ -244,17 +248,26 @@ public actor MCPProtocolHandler {
         self.allowEgressDisabledReads = allowEgressDisabledReads
         self.auditStore = auditStore
         self.transportName = transportName
+        self.defaultClientName = Self.normalizeClientLabel(defaultClientName)
     }
 
     /// Processes a single JSON-RPC 2.0 request. Returns `nil` for JSON-RPC notifications (no `id`).
     public func handleMessage(_ data: Data) async -> Data? {
-        await handleMessage(data, transportOverride: nil, auditStoreOverride: nil)
+        await handleMessage(
+            data,
+            transportOverride: nil,
+            auditStoreOverride: nil,
+            clientNameOverride: nil,
+            mcpSessionId: nil
+        )
     }
 
     internal func handleMessage(
         _ data: Data,
         transportOverride: String?,
-        auditStoreOverride: MCPAccessAuditStore?
+        auditStoreOverride: MCPAccessAuditStore?,
+        clientNameOverride: String? = nil,
+        mcpSessionId: String? = nil
     ) async -> Data? {
         let request: JSONRPCRequest
         do {
@@ -273,7 +286,9 @@ public actor MCPProtocolHandler {
         let response = await dispatch(
             request,
             transport: effectiveTransport,
-            auditStore: effectiveAuditStore
+            auditStore: effectiveAuditStore,
+            clientNameOverride: clientNameOverride,
+            mcpSessionId: mcpSessionId
         )
         guard let response else { return nil }
         return encodeResponse(response)
@@ -287,13 +302,67 @@ public actor MCPProtocolHandler {
 
     // MARK: - Method Dispatch
 
+    private static func normalizeClientLabel(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .unicodeScalars
+            .filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) }
+        let str = String(String.UnicodeScalarView(cleaned)).trimmingCharacters(in: .whitespaces)
+        guard !str.isEmpty else { return nil }
+        return str.count > 48 ? String(str.prefix(48)) : str
+    }
+
+    private static func extractInitializeClientName(from params: JSONValue?) -> String? {
+        guard let clientInfo = params?.objectValue?["clientInfo"]?.objectValue,
+              let rawName = clientInfo["name"]?.stringValue,
+              let name = normalizeClientLabel(rawName) else {
+            return nil
+        }
+        if let rawVersion = clientInfo["version"]?.stringValue,
+           let version = normalizeClientLabel(rawVersion) {
+            return normalizeClientLabel("\(name)/\(version)")
+        }
+        return name
+    }
+
+    private func resolveAuditClientName(
+        transport: String,
+        clientNameOverride: String?,
+        mcpSessionId: String?
+    ) -> String? {
+        if let sid = mcpSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sid.isEmpty,
+           let sessionClient = clientNameBySessionId[sid] {
+            return sessionClient
+        }
+        if transport == "stdio", let initializedClientName {
+            return initializedClientName
+        }
+        if let override = Self.normalizeClientLabel(clientNameOverride) {
+            return override
+        }
+        return initializedClientName ?? defaultClientName
+    }
+
     private func dispatch(
         _ request: JSONRPCRequest,
         transport: String,
-        auditStore: MCPAccessAuditStore?
+        auditStore: MCPAccessAuditStore?,
+        clientNameOverride: String?,
+        mcpSessionId: String?
     ) async -> JSONRPCResponse? {
         switch request.method {
         case "initialize":
+            if let clientName = Self.extractInitializeClientName(from: request.params) {
+                if let sid = mcpSessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+                    if clientNameBySessionId.count >= 32 {
+                        clientNameBySessionId.removeAll(keepingCapacity: true)
+                    }
+                    clientNameBySessionId[sid] = clientName
+                }
+                initializedClientName = clientName
+            }
             let requestedVersion = request.params?.objectValue?["protocolVersion"]?.stringValue
             let negotiated = (requestedVersion.flatMap { Self.supportedProtocolVersions.contains($0) ? $0 : nil }) ?? "2024-11-05"
             let result: JSONValue = .object([
@@ -320,6 +389,11 @@ public actor MCPProtocolHandler {
             ]))
 
         case "tools/call":
+            let clientName = resolveAuditClientName(
+                transport: transport,
+                clientNameOverride: clientNameOverride,
+                mcpSessionId: mcpSessionId
+            )
             guard let params = request.params?.objectValue,
                   let toolName = params["name"]?.stringValue else {
                 if let auditStore {
@@ -328,7 +402,8 @@ public actor MCPProtocolHandler {
                         transport: transport,
                         toolName: "unknown",
                         status: "error",
-                        resultCount: nil
+                        resultCount: nil,
+                        clientName: clientName
                     ))
                 }
                 return .failure(id: request.id, code: -32602, message: "Missing required tool 'name'")
@@ -341,7 +416,8 @@ public actor MCPProtocolHandler {
                     transport: transport,
                     toolName: toolName,
                     status: outcome.auditStatus,
-                    resultCount: outcome.resultCount
+                    resultCount: outcome.resultCount,
+                    clientName: clientName
                 ))
             }
             return .success(id: request.id, result: outcome.response)

@@ -619,6 +619,7 @@ public struct CardStreamView: View {
                                 )
                         }
                         .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
                         .fixedSize()
                         .disabled(coordinator.isGeneratingSummary || coordinator.aiEgressDisabled)
                         .help("选择本次生成终稿纪要的模型或通道")

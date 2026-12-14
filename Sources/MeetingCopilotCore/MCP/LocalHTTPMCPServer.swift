@@ -652,6 +652,25 @@ public actor LocalHTTPMCPServer {
         return token.isEmpty ? nil : token
     }
 
+    private static func extractClientName(from headers: [String: String]) -> String? {
+        for key in ["x-mcp-client", "x-client-name"] {
+            if let val = headers[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                return val
+            }
+        }
+        if let ua = headers["user-agent"]?.trimmingCharacters(in: .whitespacesAndNewlines), !ua.isEmpty {
+            // Keep the first product token (e.g. "curl/8.7.1", "Claude/1.2", "python-httpx/0.27")
+            if let firstToken = ua.split(whereSeparator: \.isWhitespace).first, !firstToken.isEmpty {
+                return String(firstToken)
+            }
+        }
+        if let origin = headers["origin"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let host = URL(string: origin)?.host, !host.isEmpty {
+            return host
+        }
+        return nil
+    }
+
     private static func routeRequest(
         _ request: ParsedHTTPRequest,
         handler: MCPProtocolHandler,
@@ -712,10 +731,14 @@ public actor LocalHTTPMCPServer {
         }
 
         if request.method == "POST" && path == "/mcp" {
+            let httpClientName = extractClientName(from: request.headers)
+            let mcpSessionId = request.headers["mcp-session-id"]?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let responseData = await handler.handleMessage(
                 request.body,
                 transportOverride: "http",
-                auditStoreOverride: auditStore
+                auditStoreOverride: auditStore,
+                clientNameOverride: httpClientName,
+                mcpSessionId: mcpSessionId
             ) {
                 return ("200 OK", "application/json; charset=utf-8", [], responseData)
             } else {

@@ -415,6 +415,13 @@ struct MCPErgonomicsTests {
         _ = try await callJSONRPC(handler: stdioHandler, payload: #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         #expect(await auditStore.recent(limit: 20).isEmpty)
 
+        // 0. Initialize stdio handler with clientInfo so subsequent calls record source client
+        _ = try await callJSONRPC(
+            handler: stdioHandler,
+            payload: #"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"claude-code","version":"1.2.3"}}}"#
+        )
+        #expect(await auditStore.recent(limit: 20).isEmpty)
+
         // 1. OK call: search_transcripts with secret query
         let searchResp = extractToolResult(try await callJSONRPC(
             handler: stdioHandler,
@@ -436,7 +443,7 @@ struct MCPErgonomicsTests {
         ))
         #expect(errorResp.isError == true)
 
-        // 4. HTTP transport call via LocalHTTPMCPServer with Bearer token
+        // 4. HTTP transport call via LocalHTTPMCPServer with Bearer token & User-Agent
         let httpHandler = MCPProtocolHandler(store: store) // no explicit auditStore; server wires baseDir audit store with transport="http"
         let testPort = UInt16.random(in: 49200...54700)
         let server = LocalHTTPMCPServer(
@@ -451,6 +458,7 @@ struct MCPErgonomicsTests {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(secretBearerToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("CodexCLI/0.9 (macOS)", forHTTPHeaderField: "User-Agent")
         req.httpBody = Data(#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_sessions","arguments":{"limit":10}}}"#.utf8)
         let (_, httpResp) = try await URLSession(configuration: .ephemeral).data(for: req)
         #expect((httpResp as? HTTPURLResponse)?.statusCode == 200)
@@ -463,11 +471,13 @@ struct MCPErgonomicsTests {
         #expect(recent[0].toolName == "list_sessions")
         #expect(recent[0].status == "ok")
         #expect(recent[0].resultCount == 2)
+        #expect(recent[0].clientName == "CodexCLI/0.9")
 
         #expect(recent[1].transport == "stdio")
         #expect(recent[1].toolName == "list_sessions")
         #expect(recent[1].status == "error")
         #expect(recent[1].resultCount == nil)
+        #expect(recent[1].clientName == "claude-code/1.2.3")
 
         #expect(recent[2].transport == "stdio")
         #expect(recent[2].toolName == "get_live_transcript")

@@ -751,8 +751,35 @@ extension MeetingCoordinator {
               meta.status != .ended else {
             return
         }
-        guard cachedVisibleSegments.count >= 5
-                || cachedVisibleSegments.reduce(0, { $0 + $1.text.count }) >= 160 else {
+
+        // 1. Explicit strong title keyword can lock immediately without waiting for LLM.
+        if let titleHit = ScenarioAutoClassifier.classifyTitleOnly(title: meta.title),
+           titleHit.scenario != .auto {
+            applyAutoDetectedScenario(titleHit.scenario, forSessionId: meta.sessionId)
+            return
+        }
+
+        let visibleChars = cachedVisibleSegments.reduce(0) { $0 + $1.effectiveText.count }
+
+        // 2. When lightweight OpenAI-compatible API is available and egress is allowed,
+        // prefer one semantic LLM check over keyword matching to avoid false 1v1 triggers.
+        if isOpenAIAPIConfigured && openAIBackend != nil && !aiEgressDisabled {
+            let readyForLLM = visibleChars >= 450 || (cachedVisibleSegments.count >= 10 && visibleChars >= 300)
+            guard readyForLLM,
+                  llmScenarioClassifyInFlightSessionId != meta.sessionId,
+                  !llmScenarioClassifiedSessionIds.contains(meta.sessionId) else {
+                return
+            }
+            scheduleLLMScenarioClassificationIfEligible(
+                meta: meta,
+                segments: cachedVisibleSegments,
+                allowFallbackToLocalRules: true
+            )
+            return
+        }
+
+        // 3. Offline / privacy-mode fallback: strict local keyword rules.
+        guard cachedVisibleSegments.count >= 5 || visibleChars >= 400 else {
             return
         }
         guard let result = ScenarioAutoClassifier.classifyLive(
@@ -762,26 +789,93 @@ extension MeetingCoordinator {
         ) else {
             return
         }
-        let detected = result.scenario
-        guard detected != .auto else { return }
+        applyAutoDetectedScenario(result.scenario, forSessionId: meta.sessionId)
+    }
 
-        var updatedMeta = meta
-        updatedMeta.scenario = detected
-        currentSession = updatedMeta
-        isSlowLaneEnabled = config.proactiveRadarEnabled && detected.defaultSlowLaneEnabled
-
+    func scheduleLLMScenarioClassificationIfEligible(
+        meta: SessionMetadata,
+        segments sourceSegments: [TranscriptSegment],
+        allowFallbackToLocalRules: Bool
+    ) {
+        guard meta.scenario == .auto,
+              isOpenAIAPIConfigured,
+              let backend = openAIBackend,
+              !aiEgressDisabled else {
+            return
+        }
         let targetSessionId = meta.sessionId
+        let titleSnapshot = meta.title
+        let modeSnapshot = meta.audioMode
+        let modelOverride = config.openAICompatFastModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? nil
+            : config.openAICompatFastModel.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let attendeeCountHint = (currentSession?.sessionId == targetSessionId)
+            ? activeSessionCalendarAttendeeCount
+            : nil
+
+        activeScenarioClassifyTask?.cancel()
+        llmScenarioClassifyInFlightSessionId = targetSessionId
+        activeScenarioClassifyTask = Task { [weak self] in
+            let llmResult = await ScenarioAutoClassifier.classifyWithLLM(
+                title: titleSnapshot,
+                segments: sourceSegments,
+                recordingMode: modeSnapshot,
+                sessionId: targetSessionId,
+                modelOverride: modelOverride,
+                calendarAttendeeCount: attendeeCountHint,
+                completer: backend
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self else { return }
+                if self.llmScenarioClassifyInFlightSessionId == targetSessionId {
+                    self.llmScenarioClassifyInFlightSessionId = nil
+                }
+                self.activeScenarioClassifyTask = nil
+                if let llmResult {
+                    self.llmScenarioClassifiedSessionIds.insert(targetSessionId)
+                    if llmResult.scenario != .auto {
+                        self.applyAutoDetectedScenario(llmResult.scenario, forSessionId: targetSessionId)
+                    }
+                    // If LLM explicitly returned `.auto`, keep general meeting without overriding.
+                } else if allowFallbackToLocalRules,
+                          let localHit = ScenarioAutoClassifier.classifyLive(
+                              title: titleSnapshot,
+                              segments: sourceSegments,
+                              recordingMode: modeSnapshot
+                          ) {
+                    self.applyAutoDetectedScenario(localHit.scenario, forSessionId: targetSessionId)
+                }
+            }
+        }
+    }
+
+    func applyAutoDetectedScenario(_ detected: ScenarioProfile, forSessionId targetSessionId: String) {
+        guard detected != .auto else { return }
+        if var meta = currentSession, meta.sessionId == targetSessionId {
+            guard meta.scenario == .auto else { return }
+            meta.scenario = detected
+            currentSession = meta
+            if meta.status != .ended {
+                isSlowLaneEnabled = config.proactiveRadarEnabled && detected.defaultSlowLaneEnabled
+            }
+        }
+
         Task { [weak self] in
             guard let self else { return }
-            _ = try? await self.store.mutateSessionMetadata(sessionId: targetSessionId) { stored in
+            let updated = try? await self.store.mutateSessionMetadata(sessionId: targetSessionId) { stored in
                 if stored.scenario == .auto {
                     stored.scenario = detected
                 }
             }
+            guard updated?.scenario == detected else { return }
             await self.refreshSessionHistory()
             await self.syncSidebarEngineState()
+            if self.currentSession?.sessionId == targetSessionId {
+                self.showToast("已自动识别会议场景：\(detected.displayName)")
+            }
         }
-        showToast("已自动识别会议场景：\(detected.displayName)")
     }
 
     // MARK: - Zero-Cost Talk Ratio & Inline Speaker Rename (v1.7)

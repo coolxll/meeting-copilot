@@ -104,7 +104,7 @@ extension MeetingCoordinator {
         settingsDraft.isSettingsWindowOpen = true
 
         disableClickThroughMode()
-        calendarAccessState = calendarService.currentAuthorizationState()
+        calendarAccessState = effectiveCalendarService.currentAuthorizationState()
         settingsDraft.refreshScreenCaptureAccess()
         refreshOpenCLIAvailability()
         await loadOrMigrateTingwuOfficialJoinURL()
@@ -1212,7 +1212,8 @@ extension MeetingCoordinator {
     // MARK: - v1.7 Launch-Time EventKit Calendar Prefill
 
     public func refreshCalendarPrefill(requestPermission: Bool) {
-        let service = calendarService
+        let service = effectiveCalendarService
+        let source = config.calendarPrefillSource
         Task { @MainActor [weak self] in
             guard let self else { return }
             let meeting = await service.fetchActiveOrUpcomingMeeting(
@@ -1226,14 +1227,70 @@ extension MeetingCoordinator {
                 self.setupCalendarBannerDismissed = false
             }
 
-            if updatedState == .denied {
+            if updatedState == .denied && source != .externalCommand {
                 self.showToast("日历访问权限被拒绝，可在「系统设置 → 隐私与安全性 → 日历」中开启", severity: .error)
             } else if let meeting {
                 self.showToast("📅 已读取日程：\(meeting.title)", severity: .success)
             } else if updatedState == .authorized {
                 self.showToast("未来 30 分钟内暂无进行中或即将开始的日程", severity: .info)
+            } else if source == .externalCommand {
+                self.showToast("请先配置外部日程命令", severity: .warning)
             } else if requestPermission {
                 self.showToast("未授予日历访问权限", severity: .warning)
+            }
+        }
+    }
+
+    public func updateCalendarPrefillConfig(
+        source: CalendarPrefillSource? = nil,
+        externalCommand: String? = nil,
+        autoApplyOnStart: Bool? = nil
+    ) {
+        if let source {
+            config.calendarPrefillSource = source
+        }
+        if let externalCommand {
+            config.externalCalendarCommand = externalCommand
+        }
+        if let autoApplyOnStart {
+            config.autoApplyCalendarTitleOnStart = autoApplyOnStart
+        }
+        calendarAccessState = effectiveCalendarService.currentAuthorizationState()
+        let nextSource = config.calendarPrefillSource
+        let nextCommand = config.externalCalendarCommand
+        let nextAutoApply = config.autoApplyCalendarTitleOnStart
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.store.updateConfig { cfg in
+                cfg.calendarPrefillSource = nextSource
+                cfg.externalCalendarCommand = nextCommand
+                cfg.autoApplyCalendarTitleOnStart = nextAutoApply
+            }
+        }
+    }
+
+    public func testExternalCalendarCommand(_ rawCommand: String) {
+        let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            calendarCommandTestMessage = "请先填写外部日程命令或脚本路径"
+            return
+        }
+        isTestingCalendarCommand = true
+        calendarCommandTestMessage = nil
+        let service = ExternalCommandCalendarPrefillService(command: trimmed)
+        Task { @MainActor [weak self] in
+            let result = await service.testCommand(withinMinutes: 30)
+            guard let self else { return }
+            self.isTestingCalendarCommand = false
+            if let err = result.errorMessage {
+                self.calendarCommandTestMessage = "失败：\(err)"
+            } else if let meeting = result.meeting {
+                self.upcomingCalendarMeeting = meeting
+                self.setupCalendarBannerDismissed = false
+                let attendeeText = meeting.attendeeNames.isEmpty ? "" : "（\(meeting.attendeeNames.count) 位参会人）"
+                self.calendarCommandTestMessage = "成功：命中「\(meeting.title)」\(attendeeText)"
+            } else {
+                self.calendarCommandTestMessage = "命令正常（共解析 \(result.parsedEventCount) 条日程，未来 30 分钟内暂无进行中/即将开始的会议）"
             }
         }
     }

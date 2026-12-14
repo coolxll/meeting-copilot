@@ -147,11 +147,11 @@ struct ScenarioAutoClassifierTests {
         #expect((interviewResult?.matchedSignals ?? 0) >= 4)
 
         let oneOnOneSegments = makeSegments([
-            "咱们来做一下本周进展和下周计划的同步，先对齐一下 Q4 OKR 优先级。",
-            "目前最大的阻塞和卡点在于跨团队依赖，需要找负责人资源协调一下。",
-            "这个里程碑的截止时间比较紧，待办事项我整理成 Action Item 发群里。",
-            "另外也聊聊你近期的绩效反馈和职业成长诉求，有什么需要我帮忙跟进的。",
-            "好的，排期和交付节点我们今天先对齐，下周周会再同步一下。"
+            "这次 1v1 咱们先同步一下你这周的本周进展和下周计划。",
+            "关于 Q4 OKR 的个人目标，你觉得目前有哪些地方需要我支持？",
+            "另外也聊聊你近期的绩效反馈，以及接下来的晋升和职业发展规划。",
+            "试用期转正评估快到了，你对团队氛围和个人成长有什么个人诉求都可以直接说。",
+            "好的，那我们下次一对一 check-in 再重点复盘你的 career growth。"
         ])
         let oneOnOneResult = ScenarioAutoClassifier.classifyLive(
             title: "新会议 2026-12-12",
@@ -211,20 +211,20 @@ struct ScenarioAutoClassifierTests {
             ) == nil
         )
 
-        // Neutral transcript falls back cleanly by recordingMode
+        // Neutral transcript stays `.auto` (general meeting) instead of forcing `.oneOnOne` or `.offline`
         #expect(
             ScenarioAutoClassifier.classifyFinal(
                 title: "新会议 2026-12-12",
                 segments: neutralSegments,
                 recordingMode: .micOnly
-            ) == .offline
+            ) == .auto
         )
         #expect(
             ScenarioAutoClassifier.classifyFinal(
                 title: "新会议 2026-12-12",
                 segments: neutralSegments,
                 recordingMode: .dual
-            ) == .oneOnOne
+            ) == .auto
         )
 
         // Strong explicit title overrides neutral fallback
@@ -256,5 +256,96 @@ struct ScenarioAutoClassifierTests {
                 recordingMode: .dual
             ) == .offline
         )
+    }
+
+    @Test("Generic workplace sync words do not misclassify general meetings as oneOnOne")
+    func genericWorkplaceWordsDoNotMisclassifyAsOneOnOne() {
+        let genericProjectSync = makeSegments([
+            "今天周会大家先同步一下各自的排期和交付时间。",
+            "这边对齐一下跨团队的阻塞和卡点，看看优先级怎么安排。",
+            "相关待办和 Action Item 责任人记得会后跟进一下。",
+            "这个里程碑的截止时间比较紧，有资源协调诉求随时说。",
+            "行，今天先这样，下周周会再继续同步一下。"
+        ])
+
+        #expect(
+            ScenarioAutoClassifier.classifyLive(
+                title: "新会议 2026-12-14",
+                segments: genericProjectSync,
+                recordingMode: .dual
+            ) == nil
+        )
+        #expect(
+            ScenarioAutoClassifier.classifyFinal(
+                title: "新会议 2026-12-14",
+                segments: genericProjectSync,
+                recordingMode: .dual
+            ) == .auto
+        )
+    }
+
+    @Test("classifyTitleOnly recognizes explicit titles and ignores generic ones")
+    func classifyTitleOnlyBehavior() {
+        #expect(ScenarioAutoClassifier.classifyTitleOnly(title: "分润制毛利率调整需求评审")?.scenario == .productReview)
+        #expect(ScenarioAutoClassifier.classifyTitleOnly(title: "订单网关架构评审")?.scenario == .techReview)
+        #expect(ScenarioAutoClassifier.classifyTitleOnly(title: "张三 1v1 沟通")?.scenario == .oneOnOne)
+        #expect(ScenarioAutoClassifier.classifyTitleOnly(title: "后端社招二面")?.scenario == .interview)
+        #expect(ScenarioAutoClassifier.classifyTitleOnly(title: "新会议 2026-12-14") == nil)
+        #expect(ScenarioAutoClassifier.classifyTitleOnly(title: "账户签收逻辑优化") == nil)
+    }
+
+    private struct StubScenarioCompleter: ScenarioClassificationCompleting {
+        let result: Result<String, Error>
+        func completeText(
+            messages: [OpenAIChatMessage],
+            lane: String,
+            modelOverride: String?,
+            sessionId: String?,
+            maxTokens: Int?,
+            temperature: Double?
+        ) async throws -> String {
+            try result.get()
+        }
+    }
+
+    @Test("classifyWithLLM parses high-confidence concrete scenarios, preserves auto on low confidence, and returns nil on error")
+    func classifyWithLLMBehavior() async {
+        let sample = makeSegments([
+            "今天我们主要讨论一下分润制毛利率调整的需求范围和前后端联动。",
+            "这个页面需要增加一个毛利校验提示，异常时弹窗拦截。",
+            "一期先上核心流程，二期再补运营后台配置。"
+        ])
+
+        let concrete = await ScenarioAutoClassifier.classifyWithLLM(
+            title: "新会议 2026-12-14",
+            segments: sample,
+            recordingMode: .micOnly,
+            sessionId: "sess-1",
+            completer: StubScenarioCompleter(
+                result: .success("```json\n{\"scenario\":\"product_review\",\"confidence\":0.88,\"reason\":\"讨论需求范围与分期方案\"}\n```")
+            )
+        )
+        #expect(concrete?.scenario == .productReview)
+        #expect((concrete?.confidence ?? 0) >= 0.85)
+
+        let lowConfidence = await ScenarioAutoClassifier.classifyWithLLM(
+            title: "新会议 2026-12-14",
+            segments: sample,
+            recordingMode: .dual,
+            sessionId: "sess-2",
+            completer: StubScenarioCompleter(
+                result: .success("{\"scenario\":\"one_on_one\",\"confidence\":0.42,\"reason\":\"信息不足\"}")
+            )
+        )
+        #expect(lowConfidence?.scenario == .auto)
+
+        let failed = await ScenarioAutoClassifier.classifyWithLLM(
+            title: "新会议 2026-12-14",
+            segments: sample,
+            recordingMode: .dual,
+            sessionId: "sess-3",
+            completer: StubScenarioCompleter(result: .failure(CancellationError()))
+        )
+        #expect(failed == nil)
     }
 }

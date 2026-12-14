@@ -100,6 +100,8 @@ extension MeetingCoordinator {
         activeSessionASRStreamingBackend = effectiveASRBackend
 
         let resolvedTitle: String
+        var usedDefaultPlaceholderTitle = false
+        var initialCalendarAttendeeCount: Int? = nil
         let trimmedDraft = (wasInNewDraft ? sessionTitleDraft : (wasPaused ? "" : draftTitle))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedPendingCalendar = pendingCalendarTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -108,12 +110,26 @@ extension MeetingCoordinator {
         } else if !trimmedDraft.isEmpty
                     && (wasInNewDraft || trimmedDraft != currentSession?.title || trimmedDraft == trimmedPendingCalendar) {
             resolvedTitle = trimmedDraft
+            if let cachedMeeting = activeUpcomingCalendarMeeting,
+               cachedMeeting.title.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedDraft {
+                initialCalendarAttendeeCount = cachedMeeting.attendeeNames.count
+            }
         } else if let trimmedPendingCalendar, !trimmedPendingCalendar.isEmpty {
             resolvedTitle = trimmedPendingCalendar
+            if let cachedMeeting = activeUpcomingCalendarMeeting {
+                initialCalendarAttendeeCount = cachedMeeting.attendeeNames.count
+            }
+        } else if config.autoApplyCalendarTitleOnStart,
+                  let cachedMeeting = activeUpcomingCalendarMeeting,
+                  !cachedMeeting.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedTitle = cachedMeeting.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            initialCalendarAttendeeCount = cachedMeeting.attendeeNames.count
         } else if effectiveScenario == .auto {
             resolvedTitle = "新会议 \(MeetingCoding.formatDateOnly(Date()))"
+            usedDefaultPlaceholderTitle = true
         } else {
             resolvedTitle = "\(effectiveScenario.displayName) \(MeetingCoding.formatDateOnly(Date()))"
+            usedDefaultPlaceholderTitle = true
         }
         pendingCalendarTitle = nil
 
@@ -152,9 +168,21 @@ extension MeetingCoordinator {
             clearPreservedNewSessionDraftFields()
             createdMeta = meta
             currentSession = meta
+            activeSessionCalendarAttendeeCount = initialCalendarAttendeeCount
             closeSpeakerRenamePopover()
             closeTranscriptSearchBar()
             sessionTitleDraft = meta.title
+            if !usedDefaultPlaceholderTitle && meta.scenario == .auto,
+               let titleHit = ScenarioAutoClassifier.classifyTitleOnly(title: meta.title),
+               titleHit.scenario != .auto {
+                applyAutoDetectedScenario(titleHit.scenario, forSessionId: meta.sessionId)
+            }
+            if usedDefaultPlaceholderTitle && config.autoApplyCalendarTitleOnStart {
+                schedulePostStartCalendarAutoNaming(
+                    sessionId: meta.sessionId,
+                    placeholderTitle: resolvedTitle
+                )
+            }
             replaceTranscriptState(segments: [], bookmarks: [])
             insightCards = []
             lastTingwuFinalEndOffsetByTrack = [:]
@@ -371,22 +399,39 @@ extension MeetingCoordinator {
         meLevel = 0
         silenceNudgeActive = false
 
+        var shouldRunPostStopLLMClassify = false
         if meta.scenario == .auto && !segments.isEmpty {
-            let resolvedScenario = ScenarioAutoClassifier.classifyFinal(
-                title: meta.title,
-                segments: segments,
-                recordingMode: meta.audioMode
-            )
-            if let updated = try? await store.mutateSessionMetadata(sessionId: meta.sessionId, { stored in
-                if stored.scenario == .auto {
-                    stored.scenario = resolvedScenario
-                }
-            }) {
-                currentSession = updated
+            let alreadyClassifiedByLLM = llmScenarioClassifiedSessionIds.contains(meta.sessionId)
+            // If LLM already judged the meeting to be general (`.auto`), only let explicit title keywords override it.
+            let resolvedScenario: ScenarioProfile
+            if alreadyClassifiedByLLM {
+                resolvedScenario = ScenarioAutoClassifier.classifyTitleOnly(title: meta.title)?.scenario ?? .auto
             } else {
-                var fallbackMeta = meta
-                fallbackMeta.scenario = resolvedScenario
-                currentSession = fallbackMeta
+                resolvedScenario = ScenarioAutoClassifier.classifyFinal(
+                    title: meta.title,
+                    segments: segments,
+                    recordingMode: meta.audioMode
+                )
+            }
+            if resolvedScenario != .auto {
+                if let updated = try? await store.mutateSessionMetadata(sessionId: meta.sessionId, { stored in
+                    if stored.scenario == .auto {
+                        stored.scenario = resolvedScenario
+                    }
+                }) {
+                    currentSession = updated
+                } else {
+                    var fallbackMeta = meta
+                    fallbackMeta.scenario = resolvedScenario
+                    currentSession = fallbackMeta
+                }
+            } else if !alreadyClassifiedByLLM {
+                let visibleChars = segments
+                    .filter(\.isVisibleInTranscript)
+                    .reduce(0) { $0 + $1.effectiveText.count }
+                if visibleChars >= 300 {
+                    shouldRunPostStopLLMClassify = true
+                }
             }
         }
 
@@ -402,6 +447,13 @@ extension MeetingCoordinator {
             await refreshExpiredAudioCandidates()
         }
         showToast("会话已结束并落盘 transcript.md")
+        if shouldRunPostStopLLMClassify, let endedMeta = currentSession, endedMeta.scenario == .auto {
+            scheduleLLMScenarioClassificationIfEligible(
+                meta: endedMeta,
+                segments: segments,
+                allowFallbackToLocalRules: false
+            )
+        }
         if triggerAutoPolishFlush && finalizeToIdle {
             flushLiveTranscriptPolishOnStop(sessionId: meta.sessionId)
         }
@@ -430,6 +482,71 @@ extension MeetingCoordinator {
         }
         await refreshSessionHistory()
         showToast("已更新会议标题", severity: .success)
+
+        // Re-evaluate scenario if still `.auto` when the user provides a meaningful title.
+        if meta.scenario == .auto {
+            if let titleHit = ScenarioAutoClassifier.classifyTitleOnly(title: trimmed),
+               titleHit.scenario != .auto {
+                applyAutoDetectedScenario(titleHit.scenario, forSessionId: meta.sessionId)
+            } else {
+                let visibleChars = cachedVisibleSegments.reduce(0) { $0 + $1.effectiveText.count }
+                if visibleChars >= 300 {
+                    llmScenarioClassifiedSessionIds.remove(meta.sessionId)
+                    scheduleLLMScenarioClassificationIfEligible(
+                        meta: meta,
+                        segments: cachedVisibleSegments,
+                        allowFallbackToLocalRules: false
+                    )
+                }
+            }
+        }
+    }
+
+    func schedulePostStartCalendarAutoNaming(sessionId: String, placeholderTitle: String) {
+        let service = effectiveCalendarService
+        guard service.currentAuthorizationState() == .authorized else { return }
+        activeCalendarAutoTitleTask?.cancel()
+        activeCalendarAutoTitleTask = Task { [weak self] in
+            let meeting = await service.fetchActiveOrUpcomingMeeting(
+                withinMinutes: 30,
+                requestPermissionIfNeeded: false
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self else { return }
+                self.activeCalendarAutoTitleTask = nil
+                guard let meeting else { return }
+                self.upcomingCalendarMeeting = meeting
+                let newTitle = meeting.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !newTitle.isEmpty else { return }
+                guard var current = self.currentSession,
+                      current.sessionId == sessionId,
+                      current.title == placeholderTitle else {
+                    return
+                }
+                current.title = newTitle
+                self.currentSession = current
+                self.sessionTitleDraft = newTitle
+                if !meeting.attendeeNames.isEmpty {
+                    self.activeSessionCalendarAttendeeCount = meeting.attendeeNames.count
+                }
+                Task { [weak self] in
+                    guard let self else { return }
+                    _ = try? await self.store.mutateSessionMetadata(sessionId: sessionId) { stored in
+                        if stored.title == placeholderTitle {
+                            stored.title = newTitle
+                        }
+                    }
+                    await self.refreshSessionHistory()
+                }
+                self.showToast("📅 已根据日程自动命名：\(newTitle)", severity: .success)
+                if current.scenario == .auto,
+                   let titleHit = ScenarioAutoClassifier.classifyTitleOnly(title: newTitle),
+                   titleHit.scenario != .auto {
+                    self.applyAutoDetectedScenario(titleHit.scenario, forSessionId: sessionId)
+                }
+            }
+        }
     }
 
     public func switchToScreenCaptureKit() async {

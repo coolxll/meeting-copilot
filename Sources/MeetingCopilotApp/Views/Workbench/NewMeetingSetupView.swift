@@ -284,6 +284,7 @@ public struct NewMeetingSetupView: View {
                     )
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 .help("选择录制使用的麦克风输入设备")
 
@@ -382,6 +383,7 @@ public struct NewMeetingSetupView: View {
                         )
                     }
                     .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     .help("仅覆盖本场会议使用的实时转写引擎，不修改全局默认设置")
                 }

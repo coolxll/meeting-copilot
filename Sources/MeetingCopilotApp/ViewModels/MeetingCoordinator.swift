@@ -516,6 +516,10 @@ public final class MeetingCoordinator {
     public var knowledgeIndexedChunkCount: Int = 0
     public var knowledgeIndexedFileCount: Int = 0
     public var upcomingCalendarMeeting: UpcomingCalendarMeeting? = nil
+    public var isTestingCalendarCommand: Bool = false
+    public var calendarCommandTestMessage: String? = nil
+    @ObservationIgnored var activeCalendarAutoTitleTask: Task<Void, Never>?
+    @ObservationIgnored var activeSessionCalendarAttendeeCount: Int? = nil
     public var calendarAccessState: CalendarAccessState = .notDetermined
     public var isSecondScreenRunning: Bool = false
     public var secondScreenPairingURL: String = ""
@@ -553,6 +557,9 @@ public final class MeetingCoordinator {
     @ObservationIgnored var livePolishQueueFirstSeenAt: Date?
     @ObservationIgnored var livePolishSessionId: String?
     @ObservationIgnored var livePolishAttemptedChunkIds: Set<String> = []
+    @ObservationIgnored var activeScenarioClassifyTask: Task<Void, Never>?
+    @ObservationIgnored var llmScenarioClassifyInFlightSessionId: String?
+    @ObservationIgnored var llmScenarioClassifiedSessionIds: Set<String> = []
     var elapsedTimer: Timer?
     var toastDismissTask: Task<Void, Never>?
     var highlightClearTask: Task<Void, Never>?
@@ -847,9 +854,10 @@ public final class MeetingCoordinator {
         await restartLocalBridgeServerIfNeeded()
 
         // Silent launch-time calendar prefill (zero permission dialog & zero background daemon).
-        calendarAccessState = calendarService.currentAuthorizationState()
+        let activeCalService = effectiveCalendarService
+        calendarAccessState = activeCalService.currentAuthorizationState()
         if calendarAccessState == .authorized {
-            upcomingCalendarMeeting = await calendarService.fetchActiveOrUpcomingMeeting(
+            upcomingCalendarMeeting = await activeCalService.fetchActiveOrUpcomingMeeting(
                 withinMinutes: 30,
                 requestPermissionIfNeeded: false
             )
@@ -921,6 +929,14 @@ public final class MeetingCoordinator {
 
 
     // MARK: - Derived Properties
+
+    var effectiveCalendarService: any CalendarPrefillProviding {
+        CompositeCalendarPrefillService(
+            source: config.calendarPrefillSource,
+            appleProvider: calendarService,
+            externalCommand: config.externalCalendarCommand
+        )
+    }
 
     public var activeUpcomingCalendarMeeting: UpcomingCalendarMeeting? {
         guard let meeting = upcomingCalendarMeeting, meeting.endDate > Date() else {

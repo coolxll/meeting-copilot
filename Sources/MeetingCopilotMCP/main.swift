@@ -33,13 +33,25 @@ while argIndex < cliArgs.count {
     }
 }
 
+func resolveParentProcessName() -> String? {
+    let ppid = Darwin.getppid()
+    guard ppid > 1 else { return nil }
+    var buffer = [CChar](repeating: 0, count: 256)
+    let len = Darwin.proc_name(ppid, &buffer, UInt32(buffer.count))
+    guard len > 0 else { return nil }
+    let bytes = buffer.prefix(Int(len)).map { UInt8(bitPattern: $0) }
+    let name = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    return name.isEmpty ? nil : name
+}
+
 let baseDir = customDataDir ?? SessionStore.defaultBaseDirectory()
 let store = SessionStore(baseDirectory: baseDir)
 let auditStore = MCPAccessAuditStore(baseDirectory: store.baseDirectory)
 let handler = MCPProtocolHandler(
     store: store,
     auditStore: auditStore,
-    transportName: "stdio"
+    transportName: "stdio",
+    defaultClientName: resolveParentProcessName()
 )
 
 while let rawLine = readLine(strippingNewline: true) {

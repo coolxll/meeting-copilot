@@ -11,19 +11,33 @@ public struct MCPAccessAuditEntry: Codable, Sendable, Equatable, Hashable {
     public let toolName: String
     public let status: String
     public let resultCount: Int?
+    public let clientName: String?
 
     public init(
         timestamp: Date = Date(),
         transport: String,
         toolName: String,
         status: String,
-        resultCount: Int? = nil
+        resultCount: Int? = nil,
+        clientName: String? = nil
     ) {
         self.timestamp = timestamp
         self.transport = Self.sanitizeIdentifier(transport, fallback: "unknown", maxLength: 16)
         self.toolName = Self.sanitizeIdentifier(toolName, fallback: "unknown", maxLength: 64)
         self.status = Self.sanitizeStatus(status)
         self.resultCount = resultCount
+        self.clientName = Self.sanitizeOptionalClientName(clientName)
+    }
+
+    private static func sanitizeOptionalClientName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .unicodeScalars
+            .filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) }
+        let str = String(String.UnicodeScalarView(cleaned)).trimmingCharacters(in: .whitespaces)
+        guard !str.isEmpty else { return nil }
+        return str.count > 48 ? String(str.prefix(48)) : str
     }
 
     private static func sanitizeIdentifier(_ raw: String, fallback: String, maxLength: Int) -> String {

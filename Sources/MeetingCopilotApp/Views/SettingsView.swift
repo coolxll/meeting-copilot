@@ -1673,31 +1673,93 @@ public struct SettingsView: View {
 
         // Section C: Launch-Time Calendar Prefill
         Section {
+            Picker("日程来源", selection: Binding(
+                get: { coordinator.config.calendarPrefillSource },
+                set: { coordinator.updateCalendarPrefillConfig(source: $0) }
+            )) {
+                ForEach(CalendarPrefillSource.allCases) { source in
+                    Text(source.displayName).tag(source)
+                }
+            }
+            .pickerStyle(.menu)
+
+            if coordinator.config.calendarPrefillSource != .appleCalendar {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        TextField(
+                            "例如：~/.config/meeting-copilot/dws-calendar.sh",
+                            text: Binding(
+                                get: { coordinator.config.externalCalendarCommand },
+                                set: { coordinator.updateCalendarPrefillConfig(externalCommand: $0) }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+
+                        Button(coordinator.isTestingCalendarCommand ? "测试中…" : "测试命令") {
+                            coordinator.testExternalCalendarCommand(coordinator.config.externalCalendarCommand)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(
+                            coordinator.isTestingCalendarCommand
+                                || coordinator.config.externalCalendarCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
+                    }
+
+                    if let testMsg = coordinator.calendarCommandTestMessage {
+                        Text(testMsg)
+                            .font(.caption)
+                            .foregroundStyle(testMsg.hasPrefix("失败") ? .red : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Text("命令需在 4 秒内输出标准 JSON（[{\"title\",\"start\",\"end\",\"attendees\"}]），App 会注入 MEETING_COPILOT_START / MEETING_COPILOT_END 环境变量。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Toggle("开录未填标题时自动采用当前日程标题", isOn: Binding(
+                get: { coordinator.config.autoApplyCalendarTitleOnStart },
+                set: { coordinator.updateCalendarPrefillConfig(autoApplyOnStart: $0) }
+            ))
+            .font(.callout)
+
             HStack(spacing: 8) {
                 calendarAccessBadge
                 Spacer()
-                switch coordinator.calendarAccessState {
-                case .denied:
-                    Button("打开系统隐私设置") {
-                        coordinator.openCalendarPrivacySystemSettings()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    Button("刷新") {
-                        coordinator.refreshCalendarPrefill(requestPermission: false)
-                    }
-                    .controlSize(.small)
-                case .notDetermined:
-                    Button("授权并刷新日程") {
-                        coordinator.refreshCalendarPrefill(requestPermission: true)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                case .authorized:
+                if coordinator.config.calendarPrefillSource == .externalCommand {
                     Button("刷新当前日程") {
                         coordinator.refreshCalendarPrefill(requestPermission: false)
                     }
                     .controlSize(.small)
+                    .disabled(coordinator.config.externalCalendarCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } else {
+                    switch coordinator.calendarAccessState {
+                    case .denied:
+                        Button("打开系统隐私设置") {
+                            coordinator.openCalendarPrivacySystemSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Button("刷新") {
+                            coordinator.refreshCalendarPrefill(requestPermission: false)
+                        }
+                        .controlSize(.small)
+                    case .notDetermined:
+                        Button("授权并刷新日程") {
+                            coordinator.refreshCalendarPrefill(requestPermission: true)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    case .authorized:
+                        Button("刷新当前日程") {
+                            coordinator.refreshCalendarPrefill(requestPermission: false)
+                        }
+                        .controlSize(.small)
+                    }
                 }
             }
 
@@ -1721,7 +1783,7 @@ public struct SettingsView: View {
                 }
             }
 
-            Text("纯可选功能，不授权不影响录音与 AI。授权后仅在打开新建会议时一次性读取当前/即将开始的日程标题与参会人，帮你免手打预填。")
+            Text("纯可选功能，不配置不影响录音与 AI。支持 macOS 系统日历或任意本地命令脚本（如钉钉 dws、飞书、Google Calendar 桥接脚本），按需读取无后台轮询。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2153,7 +2215,7 @@ public struct SettingsView: View {
 
         // Section E: Zero-Content MCP Read-Only Access Audit Log
         Section {
-            Text("仅记录访问时间、传输方式与工具名，严格不记录转写正文、检索关键词与 Token（0600 权限，最多保留 100 条）。")
+            Text("仅记录访问时间、来源客户端、传输方式与工具名，严格不记录转写正文、检索关键词与 Token（0600 权限，最多保留 100 条）。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2192,6 +2254,18 @@ public struct SettingsView: View {
                             Text("[\(entry.transport)]")
                                 .font(.caption2.monospaced().weight(.medium))
                                 .foregroundStyle(entry.transport == "stdio" ? Color.indigo : Color.blue)
+
+                            let clientLabel = entry.clientName ?? "未知来源"
+                            let clientColor: Color = entry.clientName == nil ? Color.secondary : Color.cyan
+                            Text(clientLabel)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(clientColor)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(clientColor.opacity(0.12), in: Capsule())
+                                .help(entry.clientName ?? "历史记录或未上报来源客户端")
 
                             Text(entry.toolName)
                                 .font(.caption.monospaced())
@@ -2656,7 +2730,15 @@ public struct SettingsView: View {
     }
 
     private var calendarAccessBadge: some View {
+        let isExternalOnly = coordinator.config.calendarPrefillSource == .externalCommand
         let (label, color, icon): (String, Color, String) = {
+            if isExternalOnly {
+                let configured = !coordinator.config.externalCalendarCommand
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                return configured
+                    ? ("外部日程命令：已配置", .green, "checkmark.circle.fill")
+                    : ("外部日程命令：未配置", .orange, "questionmark.circle.fill")
+            }
             switch coordinator.calendarAccessState {
             case .authorized:
                 return ("日历权限：已授权", .green, "checkmark.circle.fill")

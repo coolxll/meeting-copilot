@@ -130,6 +130,7 @@ public struct SummaryDocumentView: View {
                         )
                     }
                     .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .fixedSize()
                     .disabled(
                         coordinator.isGeneratingSummary
@@ -321,6 +322,7 @@ public struct SummaryDocumentView: View {
                         )
                     }
                     .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .fixedSize()
                     .disabled(
                         coordinator.isGeneratingSummary

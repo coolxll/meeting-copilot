@@ -1527,6 +1527,7 @@ public struct TranscriptColumnView: View {
                             .padding(.vertical, 4)
                     }
                     .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .fixedSize()
                 }
                 .background(Color.teal.opacity(0.28), in: RoundedRectangle(cornerRadius: 6, style: .continuous))

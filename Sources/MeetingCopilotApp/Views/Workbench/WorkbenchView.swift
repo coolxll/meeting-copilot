@@ -682,6 +682,7 @@ public struct WorkbenchView: View {
                 .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize()
         .help("更多工具（场景 / 录音模式 / 书签 / 隐身 / 手机第二屏）")
     }
@@ -2544,6 +2545,7 @@ public struct WorkbenchView: View {
                     )
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .disabled(coordinator.isSessionActive)
                 .padding(8)
                 .background(Color.white.opacity(0.02))
