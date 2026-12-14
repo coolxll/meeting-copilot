@@ -162,7 +162,56 @@ extension MeetingCoordinator {
 
     // MARK: - Post-Meeting Summary & Obsidian Archive (v1.3)
 
-    public func generatePostMeetingSummaryAndArchive() async {
+    public enum SummaryTargetOption: Identifiable, Hashable, Sendable {
+        case webBridge(CopilotProviderID)
+        case openAIModel(String)
+        case localCLI(TerminalAgentKind)
+
+        public var id: String {
+            switch self {
+            case .webBridge(let provider): return "web:\(provider.rawValue)"
+            case .openAIModel(let model): return "api:\(model)"
+            case .localCLI(let agent): return "cli:\(agent.rawValue)"
+            }
+        }
+
+        public var displayName: String {
+            switch self {
+            case .webBridge(let provider): return "网页会话 · \(provider.displayName)"
+            case .openAIModel(let model): return "API · \(model)"
+            case .localCLI(let agent): return "本地 CLI · \(agent.displayName)"
+            }
+        }
+    }
+
+    public var availableSummaryTargets: [SummaryTargetOption] {
+        var options: [SummaryTargetOption] = []
+        if bridgeStatus.isConnected, bridgeServer != nil {
+            for provider in bridgeStatus.loggedInProviders {
+                options.append(.webBridge(provider))
+            }
+        }
+        if isOpenAIAPIConfigured {
+            var seenModels: Set<String> = []
+            for raw in [
+                config.effectiveSummaryModel,
+                config.effectiveSlowModel,
+                config.openAICompatModel,
+                config.effectiveFastModel
+            ] {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && seenModels.insert(trimmed).inserted {
+                    options.append(.openAIModel(trimmed))
+                }
+            }
+        }
+        if activeLocalCLIBackend != nil {
+            options.append(.localCLI(config.localCLIAgent))
+        }
+        return options
+    }
+
+    public func generatePostMeetingSummaryAndArchive(targetOverride: SummaryTargetOption? = nil) async {
         guard !isGeneratingSummary else { return }
         guard let initialLoaded = buildCurrentLoadedSession() else {
             showToast("没有可总结的会议会话")
@@ -172,7 +221,7 @@ extension MeetingCoordinator {
             showToast("本场已关闭 AI 外发，无法生成远端终稿纪要（仍可本地导出纯逐字稿至 Obsidian）")
             return
         }
-        guard let (backend, provider) = resolveSummaryBackendAndProvider() else {
+        guard let (backend, provider) = resolveSummaryBackendAndProvider(targetOverride: targetOverride) else {
             showToast("请先连接并登录 Chrome 伴侣插件、配置轻量 OpenAI 兼容 API，或启用本地 CLI 引擎")
             return
         }
@@ -390,6 +439,7 @@ extension MeetingCoordinator {
                 store: store,
                 obsidianVaultPath: config.obsidianVaultPath,
                 obsidianSubdirectory: config.obsidianSubdirectory,
+                obsidianIncludeRawTranscript: config.obsidianIncludeRawTranscript,
                 cards: cardsForSummary,
                 glossary: config.domainGlossary,
                 isEgressAllowed: egressAllowedCheck,
@@ -514,6 +564,7 @@ extension MeetingCoordinator {
                         store: store,
                         obsidianVaultPath: config.obsidianVaultPath,
                         obsidianSubdirectory: config.obsidianSubdirectory,
+                        obsidianIncludeRawTranscript: config.obsidianIncludeRawTranscript,
                         cards: cardsForSummary,
                         glossary: config.domainGlossary,
                         isEgressAllowed: egressAllowedCheck,
@@ -903,11 +954,13 @@ extension MeetingCoordinator {
                 return
             }
 
-            let targetDirPath = targetDir.standardizedFileURL.path
+            let expectedArchiveDir = ObsidianExporter.weeklyArchiveDirectory(
+                for: sessionToExport.metadata.startedAt,
+                under: targetDir
+            ).standardizedFileURL.path
             let isExportedToTargetDir: (URL?) -> Bool = { url in
                 guard let url else { return false }
-                let resolved = url.standardizedFileURL.path
-                return resolved == targetDirPath || resolved.hasPrefix(targetDirPath + "/")
+                return url.deletingLastPathComponent().standardizedFileURL.path == expectedArchiveDir
             }
 
             var summaryToExport = try? await store.loadSummary(sessionId: sessionId)
@@ -965,9 +1018,9 @@ extension MeetingCoordinator {
                     }
                 }
             } else {
-                // Historical session: wait briefly if tail chunks are still pending/transcribing,
-                // then reload fresh disk state before deciding whether to run LLM calibration.
-                let waitDeadline = Date().addingTimeInterval(15.0)
+                // Historical session: wait up to 30s if tail chunks are still pending/transcribing,
+                // reload fresh disk state, and confirm with user if incomplete segments remain (same as current session).
+                let waitDeadline = Date().addingTimeInterval(30.0)
                 while Date() < waitDeadline {
                     let pendingCount = sessionToExport.segments.filter {
                         $0.status == .pending || $0.status == .transcribing
@@ -987,6 +1040,36 @@ extension MeetingCoordinator {
                    !sessionToExport.metadata.aiEgressDisabled,
                    hasExportableContent,
                    let (backend, provider) = resolveSummaryBackendAndProvider() {
+                    let missingSegments = sessionToExport.segments.filter {
+                        $0.status == .failed || $0.status == .pending || $0.status == .transcribing
+                    }
+                    if !missingSegments.isEmpty {
+                        let formattedRanges = missingSegments.prefix(6).map { seg -> String in
+                            let start = MeetingCoding.formatOffset(seg.startOffsetSec)
+                            let end = MeetingCoding.formatOffset(max(seg.startOffsetSec, seg.endOffsetSec))
+                            return "[\(start)]–[\(end)]"
+                        }
+                        var rangesSummary = formattedRanges.joined(separator: "、")
+                        if missingSegments.count > 6 {
+                            rangesSummary += " 等共 \(missingSegments.count) 段"
+                        }
+
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "存在未完成的转写片段"
+                        alert.informativeText = "仍有 \(missingSegments.count) 个音频片段未完成转写（\(rangesSummary)），现在生成终稿可能会缺失这部分内容。建议先等待或重试失败片段，或继续生成。"
+                        alert.addButton(withTitle: "继续生成终稿")
+                        alert.addButton(withTitle: "取消去重传")
+                        NSApp.activate(ignoringOtherApps: true)
+                        let response = alert.runModal()
+                        if response != .alertFirstButtonReturn {
+                            return
+                        }
+                        if let postAlertReload = try? await store.loadSession(sessionId: sessionId) {
+                            sessionToExport = postAlertReload
+                        }
+                    }
+
                     if let existingTask = activeExportSummaryTasks[sessionId] {
                         await existingTask.value
                         summaryToExport = try? await store.loadSummary(sessionId: sessionId)
@@ -1024,6 +1107,7 @@ extension MeetingCoordinator {
                                     store: storeRef,
                                     obsidianVaultPath: vaultPath,
                                     obsidianSubdirectory: sub,
+                                    obsidianIncludeRawTranscript: config.obsidianIncludeRawTranscript,
                                     cards: cardsForSummary,
                                     glossary: glossarySnapshot,
                                     isEgressAllowed: egressAllowedCheck
@@ -1066,7 +1150,8 @@ extension MeetingCoordinator {
                 session: sessionToExport,
                 summary: summaryToExport,
                 toDirectory: targetDir,
-                overwriteExisting: false
+                overwriteExisting: false,
+                includeRawTranscript: config.obsidianIncludeRawTranscript
             )
             if let preserved = lastSummaryResult, lastSummarySessionId == sessionId {
                 lastSummaryResult = PostMeetingSummaryResult(
@@ -1098,7 +1183,51 @@ extension MeetingCoordinator {
         }
     }
 
-    func resolveSummaryBackendAndProvider() -> (any CopilotBackend, CopilotProviderID)? {
+    func makeOpenAISummaryBackend(modelOverride: String? = nil) -> OpenAICompatibleCopilotBackend? {
+        guard isOpenAIAPIConfigured else { return nil }
+        let chosenModel = (modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? config.effectiveSummaryModel
+        if chosenModel == config.openAICompatModel.trimmingCharacters(in: .whitespacesAndNewlines),
+           let existing = openAIBackend {
+            return existing
+        }
+        return try? OpenAICompatibleCopilotBackend(
+            baseURLString: config.openAICompatBaseURL,
+            apiKey: committedOpenAIAPIKey,
+            model: chosenModel,
+            allowInsecureHTTP: config.allowInsecureOpenAIHTTP,
+            sessionStore: store,
+            usageLogger: { [weak self] _ in
+                await MainActor.run {
+                    guard let self else { return }
+                    Task { await self.refreshSessionUsageSummary() }
+                }
+            }
+        )
+    }
+
+    func resolveSummaryBackendAndProvider(
+        targetOverride: SummaryTargetOption? = nil
+    ) -> (any CopilotBackend, CopilotProviderID)? {
+        if let targetOverride {
+            switch targetOverride {
+            case .webBridge(let provider):
+                if bridgeStatus.isConnected, let bridge = bridgeServer {
+                    return (bridge, provider)
+                }
+                return nil
+            case .openAIModel(let model):
+                if let backend = makeOpenAISummaryBackend(modelOverride: model) {
+                    return (backend, .openaiCompatible)
+                }
+                return nil
+            case .localCLI:
+                if let cli = activeLocalCLIBackend {
+                    return (cli, .localCLI)
+                }
+                return nil
+            }
+        }
         if bridgeStatus.isConnected, let bridge = bridgeServer {
             if let primary = primaryLoggedInWebProvider {
                 return (bridge, primary)
@@ -1110,7 +1239,7 @@ extension MeetingCoordinator {
         if shouldPreferLocalCLI, let cli = activeLocalCLIBackend {
             return (cli, .localCLI)
         }
-        if let openAI = openAIBackend {
+        if let openAI = makeOpenAISummaryBackend() {
             return (openAI, .openaiCompatible)
         }
         if let cli = activeLocalCLIBackend {

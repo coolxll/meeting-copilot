@@ -1250,6 +1250,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var mcpEnabled: Bool
     public var obsidianVaultPath: String
     public var obsidianSubdirectory: String
+    public var obsidianIncludeRawTranscript: Bool
     public var audioRetentionDays: Int
     public var hideFromScreenSharing: Bool
     public var stealthNotchWhenIdle: Bool
@@ -1276,6 +1277,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var openAICompatModel: String
     public var openAICompatFastModel: String
     public var openAICompatSlowModel: String
+    public var openAICompatSummaryModel: String
     public var allowInsecureOpenAIHTTP: Bool
     public var defaultTerminalAgent: TerminalAgentKind
     public var sidebarVisibleByDefault: Bool
@@ -1342,6 +1344,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         case mcpEnabled
         case obsidianVaultPath
         case obsidianSubdirectory
+        case obsidianIncludeRawTranscript
         case audioRetentionDays
         case hideFromScreenSharing
         case stealthNotchWhenIdle
@@ -1366,6 +1369,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         case openAICompatModel
         case openAICompatFastModel
         case openAICompatSlowModel
+        case openAICompatSummaryModel
         case allowInsecureOpenAIHTTP
         case defaultTerminalAgent
         case sidebarVisibleByDefault
@@ -1411,6 +1415,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.mcpEnabled = try container.decodeIfPresent(Bool.self, forKey: .mcpEnabled) ?? defaults.mcpEnabled
         self.obsidianVaultPath = try container.decodeIfPresent(String.self, forKey: .obsidianVaultPath) ?? defaults.obsidianVaultPath
         self.obsidianSubdirectory = try container.decodeIfPresent(String.self, forKey: .obsidianSubdirectory) ?? defaults.obsidianSubdirectory
+        self.obsidianIncludeRawTranscript = try container.decodeIfPresent(Bool.self, forKey: .obsidianIncludeRawTranscript) ?? defaults.obsidianIncludeRawTranscript
         self.audioRetentionDays = try container.decodeIfPresent(Int.self, forKey: .audioRetentionDays) ?? defaults.audioRetentionDays
         self.hideFromScreenSharing = try container.decodeIfPresent(Bool.self, forKey: .hideFromScreenSharing) ?? defaults.hideFromScreenSharing
         self.stealthNotchWhenIdle = try container.decodeIfPresent(Bool.self, forKey: .stealthNotchWhenIdle) ?? defaults.stealthNotchWhenIdle
@@ -1446,6 +1451,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.openAICompatModel = try container.decodeIfPresent(String.self, forKey: .openAICompatModel) ?? defaults.openAICompatModel
         self.openAICompatFastModel = try container.decodeIfPresent(String.self, forKey: .openAICompatFastModel) ?? defaults.openAICompatFastModel
         self.openAICompatSlowModel = try container.decodeIfPresent(String.self, forKey: .openAICompatSlowModel) ?? defaults.openAICompatSlowModel
+        self.openAICompatSummaryModel = try container.decodeIfPresent(String.self, forKey: .openAICompatSummaryModel) ?? defaults.openAICompatSummaryModel
         self.allowInsecureOpenAIHTTP = try container.decodeIfPresent(Bool.self, forKey: .allowInsecureOpenAIHTTP) ?? defaults.allowInsecureOpenAIHTTP
         self.defaultTerminalAgent = try container.decodeIfPresent(TerminalAgentKind.self, forKey: .defaultTerminalAgent) ?? defaults.defaultTerminalAgent
         self.sidebarVisibleByDefault = try container.decodeIfPresent(Bool.self, forKey: .sidebarVisibleByDefault) ?? defaults.sidebarVisibleByDefault
@@ -1486,6 +1492,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         mcpEnabled: Bool = true,
         obsidianVaultPath: String = "",
         obsidianSubdirectory: String = "Meetings",
+        obsidianIncludeRawTranscript: Bool = false,
         audioRetentionDays: Int = 30,
         hideFromScreenSharing: Bool = false,
         launchToRecordURLSchemeEnabled: Bool = false,
@@ -1507,6 +1514,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         openAICompatModel: String = "",
         openAICompatFastModel: String = "",
         openAICompatSlowModel: String = "",
+        openAICompatSummaryModel: String = "",
         allowInsecureOpenAIHTTP: Bool = false,
         defaultTerminalAgent: TerminalAgentKind = .agy,
         sidebarVisibleByDefault: Bool = true,
@@ -1546,6 +1554,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.mcpEnabled = mcpEnabled
         self.obsidianVaultPath = obsidianVaultPath
         self.obsidianSubdirectory = obsidianSubdirectory
+        self.obsidianIncludeRawTranscript = obsidianIncludeRawTranscript
         self.audioRetentionDays = audioRetentionDays
         self.hideFromScreenSharing = hideFromScreenSharing
         self.launchToRecordURLSchemeEnabled = launchToRecordURLSchemeEnabled
@@ -1569,6 +1578,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.openAICompatModel = openAICompatModel
         self.openAICompatFastModel = openAICompatFastModel
         self.openAICompatSlowModel = openAICompatSlowModel
+        self.openAICompatSummaryModel = openAICompatSummaryModel
         self.allowInsecureOpenAIHTTP = allowInsecureOpenAIHTTP
         self.defaultTerminalAgent = defaultTerminalAgent
         self.sidebarVisibleByDefault = sidebarVisibleByDefault
@@ -1636,6 +1646,12 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var effectiveSlowModel: String {
         let trimmed = openAICompatSlowModel.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? openAICompatModel.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
+    }
+
+    public var effectiveSummaryModel: String {
+        let summaryTrimmed = openAICompatSummaryModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !summaryTrimmed.isEmpty { return summaryTrimmed }
+        return effectiveSlowModel
     }
 
     public func effectiveFastLaneEnabled(for scenario: ScenarioProfile) -> Bool {

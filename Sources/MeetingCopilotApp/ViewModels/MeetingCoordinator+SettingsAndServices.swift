@@ -698,6 +698,7 @@ extension MeetingCoordinator {
         candidate.openAICompatModel = candidate.openAICompatModel.trimmingCharacters(in: .whitespacesAndNewlines)
         candidate.openAICompatFastModel = candidate.openAICompatFastModel.trimmingCharacters(in: .whitespacesAndNewlines)
         candidate.openAICompatSlowModel = candidate.openAICompatSlowModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        candidate.openAICompatSummaryModel = candidate.openAICompatSummaryModel.trimmingCharacters(in: .whitespacesAndNewlines)
         candidate.localCLIModel = candidate.localCLIModel.trimmingCharacters(in: .whitespacesAndNewlines)
         candidate.localCLITimeoutSeconds = min(
             AppConfig.localCLITimeoutRange.upperBound,

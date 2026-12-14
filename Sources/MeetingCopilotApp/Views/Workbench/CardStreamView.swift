@@ -598,6 +598,31 @@ public struct CardStreamView: View {
                     .buttonStyle(.plain)
                     .disabled(coordinator.isGeneratingSummary || coordinator.aiEgressDisabled)
                     .help(coordinator.aiEgressDisabled ? "本场已关闭 AI 外发" : "汇总完整逐字稿、微书签与未被 👎 的高价值卡片生成终稿纪要")
+
+                    let summaryTargets = coordinator.availableSummaryTargets
+                    if summaryTargets.count > 1 {
+                        Menu {
+                            ForEach(summaryTargets) { target in
+                                Button(target.displayName) {
+                                    Task { await coordinator.generatePostMeetingSummaryAndArchive(targetOverride: target) }
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 6)
+                                .background(
+                                    (coordinator.aiEgressDisabled ? Color.gray.opacity(0.3) : Color.indigo.opacity(0.6)),
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                )
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .disabled(coordinator.isGeneratingSummary || coordinator.aiEgressDisabled)
+                        .help("选择本次生成终稿纪要的模型或通道")
+                    }
                 }
 
                 if coordinator.canRefineOffline {

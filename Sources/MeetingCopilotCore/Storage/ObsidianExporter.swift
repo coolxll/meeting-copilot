@@ -21,6 +21,7 @@ public struct ObsidianExporter: Sendable {
         session: LoadedSession,
         summary: String? = nil,
         transcriptFilename: String? = nil,
+        inlineRawTranscriptFallback: Bool = true,
         exportedAt: Date = Date()
     ) -> String {
         let meta = session.metadata
@@ -96,7 +97,7 @@ public struct ObsidianExporter: Sendable {
         }
 
         // Single-file fallback (when caller invokes renderMarkdown directly without a companion transcript file)
-        if transcriptFilename == nil {
+        if transcriptFilename == nil && (inlineRawTranscriptFallback || normalizedSummary.isEmpty) {
             let visibleSegments = session.segments.filter(\.isVisibleInTranscript)
             if !visibleSegments.isEmpty {
                 lines.append("")
@@ -180,7 +181,8 @@ public struct ObsidianExporter: Sendable {
         summary: String? = nil,
         toDirectory targetDirectory: URL,
         filename: String? = nil,
-        overwriteExisting: Bool = false
+        overwriteExisting: Bool = false,
+        includeRawTranscript: Bool = true
     ) throws -> URL {
         let fm = FileManager.default
         let archiveDir = Self.weeklyArchiveDirectory(for: session.metadata.startedAt, under: targetDirectory)
@@ -201,9 +203,12 @@ public struct ObsidianExporter: Sendable {
         )
         let resolvedSummaryName = targetURL.lastPathComponent
 
+        let hasSummaryBody = !Self.normalizeSummaryBody(summary ?? "").isEmpty
+        let shouldWriteCompanionTranscript = includeRawTranscript || !hasSummaryBody
+
         let visibleSegments = session.segments.filter(\.isVisibleInTranscript)
         var transcriptFilename: String?
-        if !visibleSegments.isEmpty {
+        if shouldWriteCompanionTranscript && !visibleSegments.isEmpty {
             let candidateTranscriptName = Self.companionTranscriptFilename(forSummaryFilename: resolvedSummaryName)
             let transcriptURL = try Self.resolveTargetURL(
                 baseFilename: candidateTranscriptName,
@@ -222,7 +227,8 @@ public struct ObsidianExporter: Sendable {
         let markdown = renderMarkdown(
             session: session,
             summary: summary,
-            transcriptFilename: transcriptFilename
+            transcriptFilename: transcriptFilename,
+            inlineRawTranscriptFallback: shouldWriteCompanionTranscript
         )
         try Self.atomicWrite(markdown, to: targetURL, overwriteExisting: overwriteExisting, fileManager: fm)
         return targetURL

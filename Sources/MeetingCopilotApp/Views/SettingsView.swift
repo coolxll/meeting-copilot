@@ -896,6 +896,12 @@ public struct SettingsView: View {
                     coordinator.clearOpenAIHealthCheckMessage()
                 }
 
+            TextField("会后终稿纪要模型（可选，留空沿用慢通道/主模型）", text: $settingsDraft.draftConfig.openAICompatSummaryModel, prompt: Text("留空则沿用慢通道或主模型"))
+                .textFieldStyle(.roundedBorder)
+                .onChange(of: settingsDraft.draftConfig.openAICompatSummaryModel) { _, _ in
+                    coordinator.clearOpenAIHealthCheckMessage()
+                }
+
             SecureField(
                 coordinator.settingsDraft.openAIAPIKeyLoadFailed ? "钥匙串读取失败（重新输入以覆盖）" : "API Key（安全存本机钥匙串）",
                 text: Binding(
@@ -2170,6 +2176,9 @@ public struct SettingsView: View {
 
             TextField("Vault 子目录", text: $settingsDraft.draftConfig.obsidianSubdirectory, prompt: Text("02_工作/07_会议纪要"))
                 .textFieldStyle(.roundedBorder)
+
+            Toggle("导出时附带原始转写文件（*_原始转写.md）", isOn: $settingsDraft.draftConfig.obsidianIncludeRawTranscript)
+                .font(.caption)
 
             HStack {
                 Button("导出当前会话至 Obsidian") {

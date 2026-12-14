@@ -211,6 +211,7 @@ public struct PostMeetingSummarizer: Sendable {
         store: SessionStore,
         obsidianVaultPath: String?,
         obsidianSubdirectory: String = "Meetings",
+        obsidianIncludeRawTranscript: Bool = true,
         cards: [InsightCard] = [],
         glossary: String? = nil,
         isEgressAllowed: @escaping @Sendable () async -> Bool,
@@ -298,7 +299,8 @@ public struct PostMeetingSummarizer: Sendable {
                     session: session,
                     summary: trimmed,
                     toDirectory: targetDir,
-                    overwriteExisting: false
+                    overwriteExisting: false,
+                    includeRawTranscript: obsidianIncludeRawTranscript
                 )
             } catch {
                 throw PostMeetingSummarizerError.archiveFailed(
