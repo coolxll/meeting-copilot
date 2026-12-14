@@ -7,8 +7,6 @@ public enum ASRTranscriptFilter {
     private static let standaloneSilenceHallucinations: Set<String> = [
         "i",
         "the",
-        "a",
-        "an",
         "thank you for watching",
         "thanks for watching",
         "please subscribe",

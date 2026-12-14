@@ -455,6 +455,10 @@ extension MeetingCoordinator {
         activeSummaryGeneration &+= 1
         activeSummaryTask?.cancel()
         activeSummaryTask = nil
+        for (_, task) in activeExportSummaryTasks {
+            task.cancel()
+        }
+        activeExportSummaryTasks.removeAll()
         isGeneratingSummary = false
         activeOfflineRefinementGeneration &+= 1
         activeOfflineRefinementTask?.cancel()

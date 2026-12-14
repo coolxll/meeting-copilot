@@ -549,6 +549,7 @@ public final class MeetingCoordinator {
     var activeQAGeneration: Int = 0
     var activeSummaryTask: Task<Void, Never>?
     var activeSummaryGeneration: Int = 0
+    var activeExportSummaryTasks: [String: Task<Void, Never>] = [:]
     var lastSummarySessionId: String?
     enum ActiveQABackendKind {
         case webBridge

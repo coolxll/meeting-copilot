@@ -893,7 +893,7 @@ extension MeetingCoordinator {
             targetDir = targetDir.appendingPathComponent(sub, isDirectory: true)
         }
         do {
-            let sessionToExport: LoadedSession
+            var sessionToExport: LoadedSession
             if let diskSession = try? await store.loadSession(sessionId: sessionId) {
                 sessionToExport = diskSession
             } else if currentSession?.sessionId == sessionId, let loaded = buildCurrentLoadedSession() {
@@ -902,6 +902,14 @@ extension MeetingCoordinator {
                 showToast("未找到可导出的会议记录", severity: .error)
                 return
             }
+
+            let targetDirPath = targetDir.standardizedFileURL.path
+            let isExportedToTargetDir: (URL?) -> Bool = { url in
+                guard let url else { return false }
+                let resolved = url.standardizedFileURL.path
+                return resolved == targetDirPath || resolved.hasPrefix(targetDirPath + "/")
+            }
+
             var summaryToExport = try? await store.loadSummary(sessionId: sessionId)
             var savedSummaryURL: URL?
 
@@ -913,58 +921,143 @@ extension MeetingCoordinator {
                 savedSummaryURL = try? await store.saveSummary(preserved.summaryMarkdown, sessionId: sessionId)
             }
 
-            // If no LLM-calibrated summary exists yet, automatically run PostMeetingSummarizer before exporting
-            // so clicking "导出 Obsidian" produces calibrated structured minutes rather than only raw ASR text.
-            let isEgressBlockedForSession = sessionToExport.metadata.aiEgressDisabled
-                || (currentSession?.sessionId == sessionId && aiEgressDisabled)
-            let hasExportableContent = sessionToExport.segments.contains(where: \.isVisibleInTranscript)
-                || !sessionToExport.bookmarks.isEmpty
-            var llmCalibrationFailureReason: String?
-
-            if summaryToExport == nil,
-               !isEgressBlockedForSession,
-               hasExportableContent {
-                if isGeneratingSummary && currentSession?.sessionId == sessionId {
-                    showToast("正在生成 LLM 终稿纪要，完成后将自动归档至 Obsidian", severity: .info)
-                    return
+            let isCurrent = (currentSession?.sessionId == sessionId)
+            if isCurrent {
+                // F3: If a manual summary generation is already in flight for the current session,
+                // wait for it to finish, reload the resulting summary, and still export to the
+                // caller-requested `targetDir` if it was not already archived there.
+                if isGeneratingSummary, let runningTask = activeSummaryTask {
+                    showToast("正在等待当前终稿纪要生成完成后导出至 Obsidian…", severity: .info, durationSeconds: 4.0)
+                    await runningTask.value
+                    if let reloaded = try? await store.loadSession(sessionId: sessionId) {
+                        sessionToExport = reloaded
+                    }
+                    summaryToExport = try? await store.loadSummary(sessionId: sessionId)
+                    if summaryToExport != nil,
+                       lastSummarySessionId == sessionId,
+                       isExportedToTargetDir(lastSummaryResult?.obsidianExportURL) {
+                        return
+                    }
                 }
-                if let (backend, provider) = resolveSummaryBackendAndProvider() {
-                    showToast("正在调用 LLM 校准并生成会议纪要，完成后自动导出 Obsidian…", severity: .info, durationSeconds: 5.0)
-                    let cardsForSummary = (try? await cardStore.loadCards(
-                        sessionId: sessionId,
-                        includeDownvoted: false
-                    )) ?? ((currentSession?.sessionId == sessionId) ? nonDownvotedInsightCards : [])
-                    let egressAllowedCheck: @Sendable () async -> Bool = { [weak self] in
-                        await MainActor.run {
+
+                // F2: Reuse `generatePostMeetingSummaryAndArchive()` so tail chunks are awaited,
+                // session is reloaded from disk, missing segments prompt confirmation, and the task
+                // is tracked by `activeSummaryTask` / `cancelInFlightSessionTasks()`.
+                let hasExportableContent = sessionToExport.segments.contains(where: \.isVisibleInTranscript)
+                    || !sessionToExport.bookmarks.isEmpty
+                if summaryToExport == nil,
+                   !aiEgressDisabled,
+                   !sessionToExport.metadata.aiEgressDisabled,
+                   hasExportableContent,
+                   resolveSummaryBackendAndProvider() != nil {
+                    await generatePostMeetingSummaryAndArchive()
+                    if let reloaded = try? await store.loadSession(sessionId: sessionId) {
+                        sessionToExport = reloaded
+                    }
+                    summaryToExport = try? await store.loadSummary(sessionId: sessionId)
+                    if summaryToExport == nil {
+                        // Generation was cancelled, blocked by privacy toggle, or already surfaced an error toast.
+                        return
+                    }
+                    if lastSummarySessionId == sessionId,
+                       isExportedToTargetDir(lastSummaryResult?.obsidianExportURL) {
+                        return
+                    }
+                }
+            } else {
+                // Historical session: wait briefly if tail chunks are still pending/transcribing,
+                // then reload fresh disk state before deciding whether to run LLM calibration.
+                let waitDeadline = Date().addingTimeInterval(15.0)
+                while Date() < waitDeadline {
+                    let pendingCount = sessionToExport.segments.filter {
+                        $0.status == .pending || $0.status == .transcribing
+                    }.count
+                    guard pendingCount > 0 else { break }
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    if let reloaded = try? await store.loadSession(sessionId: sessionId) {
+                        sessionToExport = reloaded
+                    } else {
+                        break
+                    }
+                }
+
+                let hasExportableContent = sessionToExport.segments.contains(where: \.isVisibleInTranscript)
+                    || !sessionToExport.bookmarks.isEmpty
+                if summaryToExport == nil,
+                   !sessionToExport.metadata.aiEgressDisabled,
+                   hasExportableContent,
+                   let (backend, provider) = resolveSummaryBackendAndProvider() {
+                    if let existingTask = activeExportSummaryTasks[sessionId] {
+                        await existingTask.value
+                        summaryToExport = try? await store.loadSummary(sessionId: sessionId)
+                    } else {
+                        showToast("正在调用 LLM 校准并生成会议纪要，完成后自动导出 Obsidian…", severity: .info, durationSeconds: 5.0)
+                        let cardsForSummary = (try? await cardStore.loadCards(
+                            sessionId: sessionId,
+                            includeDownvoted: false
+                        )) ?? []
+                        let sessionSnapshot = sessionToExport
+                        let glossarySnapshot = config.domainGlossary
+                        let storeRef = store
+                        let summarizerRef = summarizer
+                        // F1: Fail-closed privacy re-check reading latest on-disk metadata before every chunk.
+                        let egressAllowedCheck: @Sendable () async -> Bool = { [weak self] in
                             guard let self else { return false }
-                            if self.currentSession?.sessionId == sessionId && self.aiEgressDisabled {
+                            let currentBlocked = await MainActor.run {
+                                self.currentSession?.sessionId == sessionId && self.aiEgressDisabled
+                            }
+                            if currentBlocked { return false }
+                            guard let latest = try? await storeRef.loadSession(sessionId: sessionId) else {
                                 return false
                             }
-                            return !sessionToExport.metadata.aiEgressDisabled
+                            return !latest.metadata.aiEgressDisabled
                         }
-                    }
-                    do {
-                        let generated = try await summarizer.generateAndArchive(
-                            session: sessionToExport,
-                            provider: provider,
-                            backend: backend,
-                            store: store,
-                            obsidianVaultPath: vaultPath,
-                            obsidianSubdirectory: sub,
-                            cards: cardsForSummary,
-                            glossary: config.domainGlossary,
-                            isEgressAllowed: egressAllowedCheck
-                        )
-                        lastSummaryResult = generated
-                        lastSummarySessionId = sessionId
-                        if let exported = generated.obsidianExportURL {
-                            showToast("已通过 LLM 校准并导出至 Obsidian：\(exported.lastPathComponent)", severity: .success)
-                        } else {
-                            showToast("已通过 LLM 校准生成终稿纪要", severity: .success)
+
+                        var historicalResult: PostMeetingSummaryResult?
+                        var historicalError: Error?
+                        let exportTask = Task { @MainActor in
+                            do {
+                                historicalResult = try await summarizerRef.generateAndArchive(
+                                    session: sessionSnapshot,
+                                    provider: provider,
+                                    backend: backend,
+                                    store: storeRef,
+                                    obsidianVaultPath: vaultPath,
+                                    obsidianSubdirectory: sub,
+                                    cards: cardsForSummary,
+                                    glossary: glossarySnapshot,
+                                    isEgressAllowed: egressAllowedCheck
+                                )
+                            } catch {
+                                historicalError = error
+                            }
                         }
-                        return
-                    } catch {
-                        llmCalibrationFailureReason = error.localizedDescription
+                        activeExportSummaryTasks[sessionId] = exportTask
+                        await exportTask.value
+                        if activeExportSummaryTasks[sessionId] == exportTask {
+                            activeExportSummaryTasks.removeValue(forKey: sessionId)
+                        }
+
+                        if let generated = historicalResult {
+                            lastSummaryResult = generated
+                            lastSummarySessionId = sessionId
+                            if let exported = generated.obsidianExportURL {
+                                showToast("已通过 LLM 校准并导出至 Obsidian：\(exported.lastPathComponent)", severity: .success)
+                            } else {
+                                showToast("已通过 LLM 校准生成终稿纪要", severity: .success)
+                            }
+                            return
+                        }
+                        if let err = historicalError {
+                            if err is CancellationError || (err as? PostMeetingSummarizerError).map({
+                                if case .egressDisabled = $0 { return true }
+                                return false
+                            }) == true {
+                                showToast("已中止导出纪要生成（隐私外发已关闭或已取消）", severity: .info)
+                                return
+                            }
+                            showToast("LLM 校准纪要失败（\(err.localizedDescription)），将仅导出原始转写", severity: .warning, durationSeconds: 6.0)
+                        }
                     }
                 }
             }
@@ -984,9 +1077,7 @@ extension MeetingCoordinator {
                     externalUrl: preserved.externalUrl
                 )
             }
-            if let failReason = llmCalibrationFailureReason {
-                showToast("LLM 校准纪要失败（\(failReason)），已仅导出原始转写：\(outputURL.lastPathComponent)", severity: .warning, durationSeconds: 6.0)
-            } else if summaryToExport == nil {
+            if summaryToExport == nil {
                 showToast("已导出原始转写至 Obsidian（未启用 LLM 校准）：\(outputURL.lastPathComponent)", severity: .info, durationSeconds: 5.0)
             } else {
                 showToast("已导出至 Obsidian：\(outputURL.lastPathComponent)", severity: .success)

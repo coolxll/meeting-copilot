@@ -629,7 +629,7 @@ extension MeetingCoordinator {
             showSummaryToast: false
         )
         if backfilledCount > 0, tingwuStatusNotice == baseNotice {
-            tingwuStatusNotice = "\(baseNotice)，已补转 \(backfilledCount) 个切片"
+            tingwuStatusNotice = "\(baseNotice)，已加入补转队列 \(backfilledCount) 个切片"
         }
     }
 

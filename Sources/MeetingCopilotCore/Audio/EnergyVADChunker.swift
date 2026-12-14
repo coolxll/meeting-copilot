@@ -240,23 +240,28 @@ public struct EnergyVADChunker: Sendable {
             let cutIndex = findEnergyValleyCutIndex(in: activeBuffer) ?? activeBuffer.count
             let emitSlice = Array(activeBuffer[0..<cutIndex])
             let postCutTail = (cutIndex < activeBuffer.count) ? Array(activeBuffer[cutIndex...]) : []
+            let emitSpeechSamples = (cutIndex == activeBuffer.count)
+                ? speechSamplesInChunk
+                : countSpeechSamples(in: emitSlice, threshold: threshold)
+            let emitSpeechSec = Double(emitSpeechSamples) / config.sampleRate
             let emitted: VADChunkOutput?
-            if speechDurationSec >= config.minSpeechDurationSec && !emitSlice.isEmpty {
-                emitted = buildOutput(from: emitSlice, startOffsetSec: chunkStartOffsetSec, speechSamples: speechSamplesInChunk)
+            if emitSpeechSec >= config.minSpeechDurationSec && !emitSlice.isEmpty {
+                emitted = buildOutput(from: emitSlice, startOffsetSec: chunkStartOffsetSec, speechSamples: emitSpeechSamples)
             } else {
                 emitted = nil
             }
 
+            let postCutSpeechSamples = countSpeechSamples(in: postCutTail, threshold: threshold)
             let overlapStart = max(0, cutIndex - overlapLen)
             let carry = (overlapLen > 0 && cutIndex > overlapStart)
                 ? Array(activeBuffer[overlapStart..<cutIndex]) + postCutTail
                 : postCutTail
-            if isSpeechFrame || !postCutTail.isEmpty {
+            if isSpeechFrame || postCutSpeechSamples > 0 {
                 // Continue seamlessly into the next chunk starting with overlap + post-cut context.
                 activeBuffer = carry
                 chunkStartOffsetSec = max(0.0, frameEndSec - Double(carry.count) / config.sampleRate)
-                speechSamplesInChunk = postCutTail.count
-                trailingSilenceSamples = 0
+                speechSamplesInChunk = postCutSpeechSamples
+                trailingSilenceSamples = isSpeechFrame ? 0 : trailingSilenceSamples
                 inSpeech = true
                 continuesFromHardCut = (emitted != nil)
             } else {
@@ -333,6 +338,22 @@ public struct EnergyVADChunker: Sendable {
         let meanRMS = Float(rmsSum / Double(frameCount))
         guard meanRMS > 1e-6, minRMS < meanRMS * 0.6 else { return nil }
         return bestEndIndex
+    }
+
+    private func countSpeechSamples(in buffer: [Float], threshold: Float) -> Int {
+        guard !buffer.isEmpty else { return 0 }
+        let frameLen = config.frameSampleCount
+        var total = 0
+        var cursor = 0
+        while cursor < buffer.count {
+            let end = min(buffer.count, cursor + frameLen)
+            let slice = Array(buffer[cursor..<end])
+            if AudioResampler.computeRMS(slice) >= threshold {
+                total += (end - cursor)
+            }
+            cursor = end
+        }
+        return total
     }
 
     private mutating func emitAndResetAfterSilence(overlapLen: Int) -> VADChunkOutput {
