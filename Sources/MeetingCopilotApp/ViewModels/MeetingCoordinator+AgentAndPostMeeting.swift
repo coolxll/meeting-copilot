@@ -888,6 +888,7 @@ extension MeetingCoordinator {
         var targetDir = URL(fileURLWithPath: (vaultPath as NSString).expandingTildeInPath, isDirectory: true)
         let sub = (subdirectoryOverride ?? config.obsidianSubdirectory)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if !sub.isEmpty {
             targetDir = targetDir.appendingPathComponent(sub, isDirectory: true)
         }
@@ -912,6 +913,62 @@ extension MeetingCoordinator {
                 savedSummaryURL = try? await store.saveSummary(preserved.summaryMarkdown, sessionId: sessionId)
             }
 
+            // If no LLM-calibrated summary exists yet, automatically run PostMeetingSummarizer before exporting
+            // so clicking "导出 Obsidian" produces calibrated structured minutes rather than only raw ASR text.
+            let isEgressBlockedForSession = sessionToExport.metadata.aiEgressDisabled
+                || (currentSession?.sessionId == sessionId && aiEgressDisabled)
+            let hasExportableContent = sessionToExport.segments.contains(where: \.isVisibleInTranscript)
+                || !sessionToExport.bookmarks.isEmpty
+            var llmCalibrationFailureReason: String?
+
+            if summaryToExport == nil,
+               !isEgressBlockedForSession,
+               hasExportableContent {
+                if isGeneratingSummary && currentSession?.sessionId == sessionId {
+                    showToast("正在生成 LLM 终稿纪要，完成后将自动归档至 Obsidian", severity: .info)
+                    return
+                }
+                if let (backend, provider) = resolveSummaryBackendAndProvider() {
+                    showToast("正在调用 LLM 校准并生成会议纪要，完成后自动导出 Obsidian…", severity: .info, durationSeconds: 5.0)
+                    let cardsForSummary = (try? await cardStore.loadCards(
+                        sessionId: sessionId,
+                        includeDownvoted: false
+                    )) ?? ((currentSession?.sessionId == sessionId) ? nonDownvotedInsightCards : [])
+                    let egressAllowedCheck: @Sendable () async -> Bool = { [weak self] in
+                        await MainActor.run {
+                            guard let self else { return false }
+                            if self.currentSession?.sessionId == sessionId && self.aiEgressDisabled {
+                                return false
+                            }
+                            return !sessionToExport.metadata.aiEgressDisabled
+                        }
+                    }
+                    do {
+                        let generated = try await summarizer.generateAndArchive(
+                            session: sessionToExport,
+                            provider: provider,
+                            backend: backend,
+                            store: store,
+                            obsidianVaultPath: vaultPath,
+                            obsidianSubdirectory: sub,
+                            cards: cardsForSummary,
+                            glossary: config.domainGlossary,
+                            isEgressAllowed: egressAllowedCheck
+                        )
+                        lastSummaryResult = generated
+                        lastSummarySessionId = sessionId
+                        if let exported = generated.obsidianExportURL {
+                            showToast("已通过 LLM 校准并导出至 Obsidian：\(exported.lastPathComponent)", severity: .success)
+                        } else {
+                            showToast("已通过 LLM 校准生成终稿纪要", severity: .success)
+                        }
+                        return
+                    } catch {
+                        llmCalibrationFailureReason = error.localizedDescription
+                    }
+                }
+            }
+
             let outputURL = try exporter.export(
                 session: sessionToExport,
                 summary: summaryToExport,
@@ -927,7 +984,13 @@ extension MeetingCoordinator {
                     externalUrl: preserved.externalUrl
                 )
             }
-            showToast("已导出至 Obsidian：\(outputURL.lastPathComponent)", severity: .success)
+            if let failReason = llmCalibrationFailureReason {
+                showToast("LLM 校准纪要失败（\(failReason)），已仅导出原始转写：\(outputURL.lastPathComponent)", severity: .warning, durationSeconds: 6.0)
+            } else if summaryToExport == nil {
+                showToast("已导出原始转写至 Obsidian（未启用 LLM 校准）：\(outputURL.lastPathComponent)", severity: .info, durationSeconds: 5.0)
+            } else {
+                showToast("已导出至 Obsidian：\(outputURL.lastPathComponent)", severity: .success)
+            }
         } catch {
             showToast("Obsidian 导出失败：\(error.localizedDescription)", severity: .error)
         }

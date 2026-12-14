@@ -911,6 +911,7 @@ extension MeetingCoordinator {
             await configureTranscriptionQueue()
             if let tingwu = activeTingwuSession {
                 await tingwu.updateEchoGuardMode(config.echoGuardMode)
+                await tingwu.updateDomainGlossary(config.domainGlossary)
             }
             if previousConfig.preferredMicrophoneUID != config.preferredMicrophoneUID, isRecording {
                 try? await audioPipeline.switchMicrophone(preferredUID: config.preferredMicrophoneUID)

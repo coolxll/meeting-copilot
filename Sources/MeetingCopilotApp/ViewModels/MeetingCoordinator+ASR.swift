@@ -586,6 +586,18 @@ extension MeetingCoordinator {
         }
     }
 
+    static func conciseTingwuFallbackReason(_ error: Error) -> String {
+        let collapsed = error.localizedDescription
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return "未知错误" }
+        if collapsed.count <= 140 {
+            return collapsed
+        }
+        return String(collapsed.prefix(139)) + "…"
+    }
+
     func handleTingwuStreamError(
         sessionId: String,
         track: SpeakerTrack,
@@ -599,23 +611,35 @@ extension MeetingCoordinator {
         liveDraftCaptions = [:]
         let failedSession = activeTingwuSession
         activeTingwuSession = nil
-        tingwuStatusNotice = "听悟不可用，已自动回落 asr-hub"
-        showToast("云上听悟连接中断（\(error.localizedDescription)），后续切片已自动无缝回落 asr-hub")
+        let reason = Self.conciseTingwuFallbackReason(error)
+        let baseNotice = "听悟不可用，已自动回落 asr-hub（\(reason)）"
+        tingwuStatusNotice = baseNotice
+        showToast(
+            "云上听悟连接中断（\(reason)），后续切片已自动无缝回落 asr-hub",
+            severity: .warning,
+            durationSeconds: 6.0
+        )
         if let failedSession {
             await failedSession.stop(drainTimeoutSeconds: 1.0)
         }
         startASRHubLivePreviewProbe(for: sessionId)
-        await backfillUnfinishedChunksAfterTingwuFallback(
+        let backfilledCount = await backfillUnfinishedChunksAfterTingwuFallback(
             sessionId: sessionId,
-            tingwuSession: failedSession
+            tingwuSession: failedSession,
+            showSummaryToast: false
         )
+        if backfilledCount > 0, tingwuStatusNotice == baseNotice {
+            tingwuStatusNotice = "\(baseNotice)，已补转 \(backfilledCount) 个切片"
+        }
     }
 
+    @discardableResult
     func backfillUnfinishedChunksAfterTingwuFallback(
         sessionId: String,
-        tingwuSession: TingwuStreamingSession? = nil
-    ) async {
-        guard let queue = transcriptionQueue else { return }
+        tingwuSession: TingwuStreamingSession? = nil,
+        showSummaryToast: Bool = true
+    ) async -> Int {
+        guard let queue = transcriptionQueue else { return 0 }
         let targetTingwu = tingwuSession ?? activeTingwuSession
         let sessionWatermarks = await targetTingwu?.lastFinalEndOffsets() ?? [:]
         var watermarkByTrack: [SpeakerTrack: Double] = lastTingwuFinalEndOffsetByTrack
@@ -641,7 +665,7 @@ extension MeetingCoordinator {
         }
 
         let manifest = (try? await store.loadAudioChunkManifest(sessionId: sessionId)) ?? []
-        guard !manifest.isEmpty else { return }
+        guard !manifest.isEmpty else { return 0 }
 
         let sessionDir = await store.sessionDirectory(for: sessionId)
         let provider = config.asrProvider
@@ -682,9 +706,10 @@ extension MeetingCoordinator {
             }
         }
 
-        if backfilledCount > 0 {
+        if backfilledCount > 0, showSummaryToast {
             showToast("听悟已切换至 asr-hub，已自动补转尾部 \(backfilledCount) 个本地切片防丢字")
         }
+        return backfilledCount
     }
 
     func refreshCurrentSessionLocalChunksFlag() async {
@@ -732,6 +757,7 @@ extension MeetingCoordinator {
         if let existing = transcriptionQueue {
             await existing.updateTranscriber(client)
             await existing.updateEchoGuardMode(config.echoGuardMode)
+            await existing.updateDomainGlossary(config.domainGlossary)
         } else {
             let queue = TranscriptionQueue(
                 store: store,
@@ -739,6 +765,7 @@ extension MeetingCoordinator {
                 maxConcurrent: 2,
                 echoGuardMode: config.echoGuardMode
             )
+            await queue.updateDomainGlossary(config.domainGlossary)
             await queue.setSegmentUpdateHandler { [weak self] sessionId, updatedSegment in
                 guard let self else { return }
                 await MainActor.run {

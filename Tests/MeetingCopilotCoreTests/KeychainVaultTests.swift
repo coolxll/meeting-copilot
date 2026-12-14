@@ -853,4 +853,67 @@ struct KeychainVaultTests {
             #expect(backend.storedData(account: KeychainStore.openAICompatAPIKeyAccount, useDataProtection: false) == Data("sk-safe".utf8))
         }
     }
+
+    @Test("Unentitled build uses 0600 local fallback file, migrates once from login Keychain, and avoids future login Keychain reads")
+    func localFallbackFileMigratesOnceAndAvoidsLoginKeychain() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mc-local-vault-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fileURL = tmpDir.appendingPathComponent("secrets_vault.json")
+
+        let backend = InMemoryKeychainBackend(dataProtectionEntitled: false)
+        let vault = KeychainSecretsVault(
+            localFallbackFileURL: fileURL,
+            backend: backend
+        )
+
+        // Seed an existing login.keychain-db consolidated vault to simulate pre-upgrade state.
+        let seededPayload = try JSONSerialization.data(withJSONObject: [
+            KeychainStore.asrTokenAccount: "asr-from-login",
+            KeychainStore.openAICompatAPIKeyAccount: "sk-from-login"
+        ])
+        backend.seedData(seededPayload, account: KeychainSecretsVault.vaultAccount, useDataProtection: false)
+
+        // 1. First load migrates login.keychain-db -> 0600 local file and removes login.keychain-db copy.
+        let firstLoad = try vault.loadOrMigrateAll()
+        #expect(firstLoad.secrets[KeychainStore.asrTokenAccount] == "asr-from-login")
+        #expect(firstLoad.secrets[KeychainStore.openAICompatAPIKeyAccount] == "sk-from-login")
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(backend.storedData(account: KeychainSecretsVault.vaultAccount, useDataProtection: false) == nil)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+
+        // 2. Subsequent load reads ONLY the local file (zero login.keychain-db reads!).
+        backend.resetOps()
+        let secondLoad = try vault.loadOrMigrateAll()
+        #expect(secondLoad.secrets == firstLoad.secrets)
+        let loginReads = backend.ops().filter { $0.useDataProtection == false && $0.kind == .readData }
+        #expect(loginReads.isEmpty)
+
+        // 3. Updates write to the local 0600 file without writing back to login.keychain-db.
+        backend.resetOps()
+        try vault.saveAll([
+            KeychainStore.asrTokenAccount: "asr-updated",
+            KeychainStore.mcpAuthTokenAccount: "mcp-123"
+        ])
+        #expect(backend.storedData(account: KeychainSecretsVault.vaultAccount, useDataProtection: false) == nil)
+        let thirdLoad = try vault.loadOrMigrateAll()
+        #expect(thirdLoad.secrets == [
+            KeychainStore.asrTokenAccount: "asr-updated",
+            KeychainStore.mcpAuthTokenAccount: "mcp-123"
+        ])
+
+        // 4. Upgrading to an entitled build migrates the local file into Data Protection Keychain and removes the file.
+        let entitledBackend = InMemoryKeychainBackend(dataProtectionEntitled: true)
+        let entitledVault = KeychainSecretsVault(
+            localFallbackFileURL: fileURL,
+            backend: entitledBackend
+        )
+        let migratedToDP = try entitledVault.loadOrMigrateAll()
+        #expect(migratedToDP.secrets == thirdLoad.secrets)
+        #expect(entitledBackend.storedData(account: KeychainSecretsVault.vaultAccount, useDataProtection: true) != nil)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+    }
 }

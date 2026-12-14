@@ -589,7 +589,10 @@ public final class MeetingCoordinator {
         self.keychain = keychain
         self.screenCaptureService = screenCaptureService
         self.calendarService = calendarService
-        self.secretsVault = KeychainSecretsVault(service: keychain.service)
+        self.secretsVault = KeychainSecretsVault(
+            service: keychain.service,
+            localFallbackFileURL: store.baseDirectory.appendingPathComponent("secrets_vault.json")
+        )
         self.audioPipeline = AudioPipeline()
         self.mcpHandler = MCPProtocolHandler(store: store)
         self.mcpAuditStore = MCPAccessAuditStore(baseDirectory: store.baseDirectory)

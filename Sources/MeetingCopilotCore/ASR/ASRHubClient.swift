@@ -456,8 +456,7 @@ public struct ASRHubClient: ASRTranscribing, Sendable {
             if diarize {
                 if let rawSegments = decoded.segments, !rawSegments.isEmpty {
                     let mapped: [ASRDiarizedSubSegment] = rawSegments.compactMap { seg in
-                        let cleanedText = (seg.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !cleanedText.isEmpty else { return nil }
+                        guard let cleanedText = ASRTranscriptFilter.sanitize(seg.text ?? "") else { return nil }
                         let start = max(0, seg.start ?? 0)
                         let end = max(start, seg.end ?? start)
                         let effectiveSpeakerId = seg.speakerId ?? decoded.speakerId
@@ -481,8 +480,7 @@ public struct ASRHubClient: ASRTranscribing, Sendable {
                         return .diarized(mapped, provider: segProvider)
                     }
                 }
-                let cleaned = (decoded.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if cleaned.isEmpty {
+                guard let cleaned = ASRTranscriptFilter.sanitize(decoded.text ?? "") else {
                     return .skippedEmpty
                 }
                 if decoded.diarized == true,
@@ -500,8 +498,7 @@ public struct ASRHubClient: ASRTranscribing, Sendable {
                 return .text(cleaned, provider: resolvedProvider)
             }
 
-            let cleaned = (decoded.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if cleaned.isEmpty {
+            guard let cleaned = ASRTranscriptFilter.sanitize(decoded.text ?? "") else {
                 return .skippedEmpty
             }
             return .text(cleaned, provider: resolvedProvider)

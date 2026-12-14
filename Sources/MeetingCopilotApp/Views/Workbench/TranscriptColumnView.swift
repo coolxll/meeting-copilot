@@ -1796,8 +1796,10 @@ public struct TranscriptColumnView: View {
             Text(notice)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.white.opacity(0.85))
-                .lineLimit(1)
+                .lineLimit(2)
                 .truncationMode(.tail)
+                .textSelection(.enabled)
+                .help(notice)
             Spacer(minLength: 4)
             Button {
                 coordinator.tingwuStatusNotice = nil

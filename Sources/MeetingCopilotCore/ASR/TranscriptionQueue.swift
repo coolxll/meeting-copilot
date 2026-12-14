@@ -24,6 +24,7 @@ public actor TranscriptionQueue {
     private var onlineDiarizationEnabled: Bool
     private var recordingMode: RecordingMode
     private var localOnly: Bool
+    private var glossaryReplacer: ASRGlossaryReplacer = .empty
 
     private struct RecentCompletedSessionCache {
         var segments: [TranscriptSegment]
@@ -106,6 +107,10 @@ public actor TranscriptionQueue {
 
     public func updateLocalOnly(_ localOnly: Bool) {
         self.localOnly = localOnly
+    }
+
+    public func updateDomainGlossary(_ glossary: String) {
+        self.glossaryReplacer = ASRGlossaryReplacer(glossary: glossary)
     }
 
     public func clearSessionCache(sessionId: String) {
@@ -356,8 +361,17 @@ public actor TranscriptionQueue {
 
             case .text(let text, let usedProvider):
                 await suppressStaleSubSegments(baseChunkId: baseId, keepCount: 1, sessionId: job.sessionId)
+                guard let sanitizedText = ASRTranscriptFilter.sanitize(text) else {
+                    current.status = .skippedEmpty
+                    current.text = ""
+                    current.errorMessage = nil
+                    current.updatedAt = Date()
+                    let persistedFinal = (try? await store.updateSegment(current, sessionId: job.sessionId)) ?? current
+                    await notifyUpdate(sessionId: job.sessionId, segment: persistedFinal)
+                    break
+                }
                 current.status = .done
-                current.text = text
+                current.text = glossaryReplacer.apply(to: sanitizedText)
                 current.provider = usedProvider ?? job.provider
                 current.errorMessage = nil
                 current.updatedAt = Date()
@@ -372,7 +386,7 @@ public actor TranscriptionQueue {
                 }
 
             case .diarized(let rawSubs, let usedProvider):
-                let validSubs = rawSubs.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                let validSubs = rawSubs.filter { !ASRTranscriptFilter.isNoise($0.text) }
                 if validSubs.isEmpty {
                     await suppressStaleSubSegments(baseChunkId: baseId, keepCount: 1, sessionId: job.sessionId)
                     current.status = .skippedEmpty
@@ -385,7 +399,7 @@ public actor TranscriptionQueue {
                     let sub = validSubs[0]
                     await suppressStaleSubSegments(baseChunkId: baseId, keepCount: 1, sessionId: job.sessionId)
                     current.status = .done
-                    current.text = sub.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    current.text = glossaryReplacer.apply(to: sub.text.trimmingCharacters(in: .whitespacesAndNewlines))
                     current.provider = usedProvider ?? job.provider
                     current.speakerLabel = TranscriptSegment.formatDiarizedSpeakerLabel(
                         rawSpeakerId: sub.speakerId,
@@ -433,7 +447,7 @@ public actor TranscriptionQueue {
                             endOffsetSec: subEnd,
                             audioFile: current.audioFile,
                             status: .done,
-                            text: sub.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                            text: glossaryReplacer.apply(to: sub.text.trimmingCharacters(in: .whitespacesAndNewlines)),
                             provider: resolvedProvider,
                             attempts: current.attempts,
                             echoSuppressed: false,

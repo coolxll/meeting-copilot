@@ -6,6 +6,8 @@ public struct EnergyVADConfiguration: Sendable, Equatable {
     public var minSpeechDurationSec: Double
     public var minChunkBeforeSilenceSplitSec: Double
     public var silenceSplitDurationSec: Double
+    public var softMaxChunkDurationSec: Double
+    public var softSilenceSplitDurationSec: Double
     public var maxChunkDurationSec: Double
     public var overlapDurationSec: Double
     public var initialNoiseFloorRMS: Float
@@ -17,8 +19,10 @@ public struct EnergyVADConfiguration: Sendable, Equatable {
         frameDurationSec: Double = 0.02,
         minSpeechDurationSec: Double = 0.55,
         minChunkBeforeSilenceSplitSec: Double = 1.5,
-        silenceSplitDurationSec: Double = 0.65,
-        maxChunkDurationSec: Double = 15.0,
+        silenceSplitDurationSec: Double = 0.90,
+        softMaxChunkDurationSec: Double = 12.0,
+        softSilenceSplitDurationSec: Double = 0.28,
+        maxChunkDurationSec: Double = 20.0,
         overlapDurationSec: Double = 0.6,
         initialNoiseFloorRMS: Float = 0.004,
         speechThresholdMultiplier: Float = 2.3,
@@ -29,6 +33,8 @@ public struct EnergyVADConfiguration: Sendable, Equatable {
         self.minSpeechDurationSec = minSpeechDurationSec
         self.minChunkBeforeSilenceSplitSec = minChunkBeforeSilenceSplitSec
         self.silenceSplitDurationSec = silenceSplitDurationSec
+        self.softMaxChunkDurationSec = softMaxChunkDurationSec
+        self.softSilenceSplitDurationSec = softSilenceSplitDurationSec
         self.maxChunkDurationSec = maxChunkDurationSec
         self.overlapDurationSec = overlapDurationSec
         self.initialNoiseFloorRMS = initialNoiseFloorRMS
@@ -215,21 +221,41 @@ public struct EnergyVADChunker: Sendable {
         let speechDurationSec = Double(speechSamplesInChunk) / config.sampleRate
         let trailingSilenceSec = Double(trailingSilenceSamples) / config.sampleRate
 
-        // 1. Hard-cut ceiling (default 15.0s) with overlap carry-over.
+        // 1. Soft-pause seeking for long continuous speech: once past `softMaxChunkDurationSec` (default 12s),
+        // split cleanly at the first natural clause/breath pause (`softSilenceSplitDurationSec`, default 0.28s)
+        // instead of waiting to hard-cut mid-word at `maxChunkDurationSec`.
+        if config.softMaxChunkDurationSec > 0,
+           config.softMaxChunkDurationSec < config.maxChunkDurationSec,
+           config.softSilenceSplitDurationSec > 0,
+           activeDurationSec >= config.softMaxChunkDurationSec,
+           speechDurationSec >= config.minSpeechDurationSec,
+           trailingSilenceSec >= config.softSilenceSplitDurationSec {
+            let emitted = emitAndResetAfterSilence(overlapLen: overlapLen)
+            return emitted
+        }
+
+        // 2. Hard-cut ceiling (default 20.0s): prefer an energy valley in the trailing 2.0s to avoid
+        // slicing mid-syllable when a speaker talks non-stop without a clause pause.
         if activeDurationSec >= config.maxChunkDurationSec {
+            let cutIndex = findEnergyValleyCutIndex(in: activeBuffer) ?? activeBuffer.count
+            let emitSlice = Array(activeBuffer[0..<cutIndex])
+            let postCutTail = (cutIndex < activeBuffer.count) ? Array(activeBuffer[cutIndex...]) : []
             let emitted: VADChunkOutput?
-            if speechDurationSec >= config.minSpeechDurationSec {
-                emitted = buildOutput(from: activeBuffer, startOffsetSec: chunkStartOffsetSec, speechSamples: speechSamplesInChunk)
+            if speechDurationSec >= config.minSpeechDurationSec && !emitSlice.isEmpty {
+                emitted = buildOutput(from: emitSlice, startOffsetSec: chunkStartOffsetSec, speechSamples: speechSamplesInChunk)
             } else {
                 emitted = nil
             }
 
-            let carry = overlapLen > 0 ? Array(activeBuffer.suffix(overlapLen)) : []
-            if isSpeechFrame {
-                // Continue seamlessly into the next chunk starting with overlap context.
+            let overlapStart = max(0, cutIndex - overlapLen)
+            let carry = (overlapLen > 0 && cutIndex > overlapStart)
+                ? Array(activeBuffer[overlapStart..<cutIndex]) + postCutTail
+                : postCutTail
+            if isSpeechFrame || !postCutTail.isEmpty {
+                // Continue seamlessly into the next chunk starting with overlap + post-cut context.
                 activeBuffer = carry
                 chunkStartOffsetSec = max(0.0, frameEndSec - Double(carry.count) / config.sampleRate)
-                speechSamplesInChunk = 0
+                speechSamplesInChunk = postCutTail.count
                 trailingSilenceSamples = 0
                 inSpeech = true
                 continuesFromHardCut = (emitted != nil)
@@ -240,7 +266,7 @@ public struct EnergyVADChunker: Sendable {
             return emitted
         }
 
-        // 2. Silence boundary split.
+        // 3. Normal silence boundary split.
         if trailingSilenceSec >= config.silenceSplitDurationSec {
             let requiredSpeechSec = continuesFromHardCut ? min(config.minSpeechDurationSec, 0.25) : config.minSpeechDurationSec
 
@@ -255,8 +281,8 @@ public struct EnergyVADChunker: Sendable {
                 return emitted
             }
 
-            // Shorter valid utterance (>= minSpeechDurationSec) followed by clear pause (1.8x split pause).
-            if speechDurationSec >= requiredSpeechSec && trailingSilenceSec >= config.silenceSplitDurationSec * 1.8 {
+            // Shorter valid utterance (>= minSpeechDurationSec) followed by clear pause (1.4x split pause).
+            if speechDurationSec >= requiredSpeechSec && trailingSilenceSec >= config.silenceSplitDurationSec * 1.4 {
                 let emitted = emitAndResetAfterSilence(overlapLen: overlapLen)
                 return emitted
             }
@@ -271,6 +297,42 @@ public struct EnergyVADChunker: Sendable {
         }
 
         return nil
+    }
+
+    /// Searches the trailing 2.0s of `buffer` for a clear low-energy dip (word/syllable boundary)
+    /// so hard-cuts avoid slicing directly through the middle of a spoken syllable.
+    private func findEnergyValleyCutIndex(in buffer: [Float]) -> Int? {
+        let frameLen = config.frameSampleCount
+        let minPrefixSamples = max(frameLen * 4, Int((config.minSpeechDurationSec * config.sampleRate).rounded()))
+        guard buffer.count > minPrefixSamples + frameLen * 4 else { return nil }
+
+        let lookbackSamples = min(
+            Int((2.0 * config.sampleRate).rounded()),
+            buffer.count - minPrefixSamples
+        )
+        let searchStart = buffer.count - lookbackSamples
+        var bestEndIndex: Int?
+        var minRMS: Float = .greatestFiniteMagnitude
+        var rmsSum: Double = 0
+        var frameCount = 0
+
+        var cursor = searchStart
+        while cursor + frameLen <= buffer.count {
+            let slice = Array(buffer[cursor..<(cursor + frameLen)])
+            let rms = AudioResampler.computeRMS(slice)
+            rmsSum += Double(rms)
+            frameCount += 1
+            if rms < minRMS {
+                minRMS = rms
+                bestEndIndex = cursor + frameLen
+            }
+            cursor += frameLen
+        }
+
+        guard frameCount >= 4, let bestEndIndex, bestEndIndex < buffer.count else { return nil }
+        let meanRMS = Float(rmsSum / Double(frameCount))
+        guard meanRMS > 1e-6, minRMS < meanRMS * 0.6 else { return nil }
+        return bestEndIndex
     }
 
     private mutating func emitAndResetAfterSilence(overlapLen: Int) -> VADChunkOutput {

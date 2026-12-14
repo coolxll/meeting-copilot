@@ -499,17 +499,23 @@ public struct KeychainSecretsVault: Sendable {
     public let service: String
     public let account: String
     public let preferDataProtectionKeychain: Bool
+    /// Optional `0600` local file fallback used when Data Protection Keychain is unavailable
+    /// (`errSecMissingEntitlement`, e.g. local self-signed or ad-hoc dev builds) so startup never
+    /// triggers legacy `login.keychain-db` ACL password prompts across rebuilds.
+    public let localFallbackFileURL: URL?
     private let backend: any KeychainItemBackend
 
     public init(
         service: String = KeychainStore.defaultService,
         account: String = KeychainSecretsVault.vaultAccount,
         preferDataProtectionKeychain: Bool = true,
+        localFallbackFileURL: URL? = nil,
         backend: any KeychainItemBackend = SystemKeychainItemBackend()
     ) {
         self.service = service
         self.account = account
         self.preferDataProtectionKeychain = preferDataProtectionKeychain
+        self.localFallbackFileURL = localFallbackFileURL
         self.backend = backend
     }
 
@@ -757,10 +763,13 @@ public struct KeychainSecretsVault: Sendable {
         return normalized
     }
 
-    /// Deletes the consolidated vault entry from both Data Protection (when enabled) and login Keychains.
+    /// Deletes the consolidated vault entry from Data Protection Keychain, local fallback file, and login Keychain.
     public func deleteVault() throws {
         if preferDataProtectionKeychain {
             try backend.deleteItem(service: service, account: account, useDataProtection: true)
+        }
+        if let fileURL = localFallbackFileURL, FileManager.default.fileExists(atPath: fileURL.path) {
+            try FileManager.default.removeItem(at: fileURL)
         }
         try backend.deleteItem(service: service, account: account, useDataProtection: false)
     }
@@ -793,9 +802,46 @@ public struct KeychainSecretsVault: Sendable {
                 }
                 dpAvailable = true
             } catch KeychainError.unexpectedStatus(errSecMissingEntitlement) {
-                // Ad-hoc / unentitled local builds and swift test lack Data Protection Keychain
-                // entitlements (-34018); fall back to the local login Keychain below.
+                // Ad-hoc / self-signed local builds and swift test lack Data Protection Keychain
+                // entitlements (-34018); fall back to the local 0600 file (if configured) or login Keychain.
             }
+        }
+
+        if let fileURL = localFallbackFileURL,
+           let fileData = try readLocalFallbackFile(at: fileURL) {
+            // If DP Keychain is now available (upgraded to entitled build), mark for best-effort migration.
+            return (fileData, dpAvailable, dpAvailable)
+        }
+
+        if let fileURL = localFallbackFileURL {
+            // Zero-prompt metadata check before touching legacy login.keychain-db data.
+            let existsInLogin = (try? backend.itemExists(
+                service: service,
+                account: account,
+                useDataProtection: false
+            )) ?? false
+            guard existsInLogin else {
+                return (nil, false, dpAvailable)
+            }
+            guard let loginData = try backend.readData(
+                service: service,
+                account: account,
+                useDataProtection: false
+            ) else {
+                return (nil, false, dpAvailable)
+            }
+            if !dpAvailable {
+                // One-time migration out of login.keychain-db into the 0600 local vault file so
+                // future rebuilds/launches never trigger legacy Keychain ACL prompts again.
+                do {
+                    try writeLocalFallbackFile(loginData, to: fileURL)
+                    try? backend.deleteItem(service: service, account: account, useDataProtection: false)
+                } catch {
+                    // Keep login Keychain copy intact if local file write fails.
+                }
+                return (loginData, false, false)
+            }
+            return (loginData, true, true)
         }
 
         guard let loginData = try backend.readData(
@@ -818,17 +864,29 @@ public struct KeychainSecretsVault: Sendable {
                     account: account,
                     useDataProtection: true
                 )
-                // Clean up any pre-existing login Keychain copy once Data Protection write succeeds.
+                // Clean up any pre-existing login Keychain or local fallback file copy once DP write succeeds.
                 try? backend.deleteItem(
                     service: service,
                     account: account,
                     useDataProtection: false
                 )
+                if let fileURL = localFallbackFileURL, FileManager.default.fileExists(atPath: fileURL.path) {
+                    try? FileManager.default.removeItem(at: fileURL)
+                }
                 return
             } catch KeychainError.unexpectedStatus(errSecMissingEntitlement) {
-                // Ad-hoc / unentitled local builds and swift test lack Data Protection Keychain
-                // entitlements (-34018); fall back to the local login Keychain below.
+                // Ad-hoc / self-signed local builds and swift test lack Data Protection Keychain
+                // entitlements (-34018); fall back to the local 0600 file (if configured) or login Keychain.
             }
+        }
+        if let fileURL = localFallbackFileURL {
+            try writeLocalFallbackFile(data, to: fileURL)
+            try? backend.deleteItem(
+                service: service,
+                account: account,
+                useDataProtection: false
+            )
+            return
         }
         try backend.upsertData(
             data,
@@ -836,6 +894,69 @@ public struct KeychainSecretsVault: Sendable {
             account: account,
             useDataProtection: false
         )
+    }
+
+    private func readLocalFallbackFile(at fileURL: URL) throws -> Data? {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return nil
+        }
+        let data = try Data(contentsOf: fileURL)
+        return data.isEmpty ? nil : data
+    }
+
+    /// Atomically writes vault bytes with strict `0o600` permissions (`0o700` parent directory)
+    /// so the file is never world-readable even briefly.
+    private func writeLocalFallbackFile(_ data: Data, to targetURL: URL) throws {
+        let fm = FileManager.default
+        let dirURL = targetURL.deletingLastPathComponent()
+        if !fm.fileExists(atPath: dirURL.path) {
+            try fm.createDirectory(
+                at: dirURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dirURL.path)
+
+        let tmpURL = dirURL.appendingPathComponent(".\(targetURL.lastPathComponent).\(UUID().uuidString).tmp")
+        var fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else {
+            throw KeychainError.unexpectedStatus(errSecIO)
+        }
+
+        var promoted = false
+        defer {
+            if fd >= 0 {
+                Darwin.close(fd)
+            }
+            if !promoted {
+                try? fm.removeItem(at: tmpURL)
+            }
+        }
+
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        try data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var remaining = rawBuffer.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw KeychainError.unexpectedStatus(errSecIO)
+                }
+                offset += written
+                remaining -= written
+            }
+        }
+        _ = Darwin.fsync(fd)
+        Darwin.close(fd)
+        fd = -1
+
+        guard Darwin.rename(tmpURL.path, targetURL.path) == 0 else {
+            throw KeychainError.unexpectedStatus(errSecIO)
+        }
+        promoted = true
     }
 
     private struct VaultPayload {
@@ -950,8 +1071,11 @@ public struct KeychainSecretsVault: Sendable {
                 account: account,
                 useDataProtection: false
             )
+            if let fileURL = localFallbackFileURL, FileManager.default.fileExists(atPath: fileURL.path) {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
         } catch {
-            // Keep login Keychain copy intact if Data Protection migration write fails.
+            // Keep fallback copy intact if Data Protection migration write fails.
         }
     }
 

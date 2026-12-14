@@ -13,6 +13,8 @@ public actor TingwuStreamingSession {
     public static let defaultMaxQueuedPCMBatches: Int = 64
     public static let defaultMaxDroppedPCMBatches: Int = 32
     public static let defaultStallWatchdogSeconds: TimeInterval = 45.0
+    public static let defaultStallWatchdogMinSpeechRMS: Float = 0.012
+    public static let defaultStallWatchdogMinSpeechDurationSeconds: TimeInterval = 3.0
     private static let finishRetryDelaysNs: [UInt64] = [600_000_000, 1_200_000_000]
     private static let deleteRetryDelaysNs: [UInt64] = [1_500_000_000, 3_000_000_000, 5_000_000_000]
 
@@ -60,6 +62,7 @@ public actor TingwuStreamingSession {
         var droppedPCMBatches: Int
         var hasReportedError: Bool
         var firstUnansweredPCMAt: Date?
+        var unansweredSpeechDurationSec: Double
         var realtimeParagraphs: [TingwuRealtimeParagraph]
     }
 
@@ -71,6 +74,8 @@ public actor TingwuStreamingSession {
     private let maxQueuedPCMBatches: Int
     private let maxDroppedPCMBatches: Int
     private let stallWatchdogSeconds: TimeInterval
+    private let stallWatchdogMinSpeechRMS: Float
+    private let stallWatchdogMinSpeechDurationSeconds: TimeInterval
     private let droppedDurationProvider: DroppedDurationProvider?
     private let sleep: SleepHandler
 
@@ -81,6 +86,7 @@ public actor TingwuStreamingSession {
     private var recordingMode: RecordingMode = .dual
     private var backendKind: RealtimeASRBackendKind = .tingwuQianwen
     private var echoGuardMode: EchoGuardMode = .auto
+    private var glossaryReplacer: ASRGlossaryReplacer = .empty
     private var rolloverSeconds: TimeInterval = 10_200
     private var autoCleanupCloudRecords: Bool = false
     private var nextSequence: Int = 1
@@ -112,6 +118,8 @@ public actor TingwuStreamingSession {
         maxQueuedPCMBatches: Int = TingwuStreamingSession.defaultMaxQueuedPCMBatches,
         maxDroppedPCMBatches: Int = TingwuStreamingSession.defaultMaxDroppedPCMBatches,
         stallWatchdogSeconds: TimeInterval = TingwuStreamingSession.defaultStallWatchdogSeconds,
+        stallWatchdogMinSpeechRMS: Float = TingwuStreamingSession.defaultStallWatchdogMinSpeechRMS,
+        stallWatchdogMinSpeechDurationSeconds: TimeInterval = TingwuStreamingSession.defaultStallWatchdogMinSpeechDurationSeconds,
         droppedDurationProvider: DroppedDurationProvider? = nil,
         sleep: @escaping SleepHandler = { nanoseconds in
             try? await Task.sleep(nanoseconds: nanoseconds)
@@ -125,6 +133,8 @@ public actor TingwuStreamingSession {
         self.maxQueuedPCMBatches = max(1, maxQueuedPCMBatches)
         self.maxDroppedPCMBatches = max(1, maxDroppedPCMBatches)
         self.stallWatchdogSeconds = max(0, stallWatchdogSeconds)
+        self.stallWatchdogMinSpeechRMS = max(0, stallWatchdogMinSpeechRMS)
+        self.stallWatchdogMinSpeechDurationSeconds = max(0, stallWatchdogMinSpeechDurationSeconds)
         self.droppedDurationProvider = droppedDurationProvider
         self.sleep = sleep
     }
@@ -169,6 +179,10 @@ public actor TingwuStreamingSession {
 
     public func updateEchoGuardMode(_ mode: EchoGuardMode) {
         self.echoGuardMode = mode
+    }
+
+    public func updateDomainGlossary(_ glossary: String) {
+        self.glossaryReplacer = ASRGlossaryReplacer(glossary: glossary)
     }
 
     public func waitForPendingCloudCleanups() async {
@@ -396,6 +410,7 @@ public actor TingwuStreamingSession {
                 droppedPCMBatches: 0,
                 hasReportedError: false,
                 firstUnansweredPCMAt: nil,
+                unansweredSpeechDurationSec: 0.0,
                 realtimeParagraphs: []
             )
         }
@@ -478,15 +493,21 @@ public actor TingwuStreamingSession {
         case .enqueued:
             generationAnchors[genKey]?.enqueuedAudioSec = enqueuedAudioStartSec + batchDurationSec
             if stallWatchdogSeconds > 0 {
-                let now = Date()
-                if let firstAt = state.firstUnansweredPCMAt {
-                    if now.timeIntervalSince(firstAt) >= stallWatchdogSeconds {
+                let batchRMS = AudioResampler.computeRMS(samples)
+                if batchRMS >= stallWatchdogMinSpeechRMS {
+                    let now = Date()
+                    state.unansweredSpeechDurationSec += batchDurationSec
+                    if state.firstUnansweredPCMAt == nil {
+                        state.firstUnansweredPCMAt = now
+                    }
+                    let requiredSpeechSec = min(stallWatchdogMinSpeechDurationSeconds, stallWatchdogSeconds)
+                    if let firstAt = state.firstUnansweredPCMAt,
+                       now.timeIntervalSince(firstAt) >= stallWatchdogSeconds,
+                       state.unansweredSpeechDurationSec >= requiredSpeechSec {
                         tracks[track] = state
                         await handleTrackStall(track: track, generation: generation)
                         return
                     }
-                } else {
-                    state.firstUnansweredPCMAt = now
                 }
             }
             tracks[track] = state
@@ -884,6 +905,7 @@ public actor TingwuStreamingSession {
             droppedPCMBatches: 0,
             hasReportedError: false,
             firstUnansweredPCMAt: nil,
+            unansweredSpeechDurationSec: 0.0,
             realtimeParagraphs: []
         )
         completedRollovers += 1
@@ -1045,18 +1067,28 @@ public actor TingwuStreamingSession {
     private func handleEvent(track: SpeakerTrack, generation: UInt64, event: TingwuRealtimeEvent) async {
 
         switch event {
-        case .started, .sentenceBegin, .completed:
+        case .started, .completed:
             break
+
+        case .sentenceBegin:
+            guard isRunning, !isStopping else { return }
+            if var state = tracks[track], state.generation == generation,
+               state.firstUnansweredPCMAt != nil || state.unansweredSpeechDurationSec > 0 {
+                state.firstUnansweredPCMAt = nil
+                state.unansweredSpeechDurationSec = 0.0
+                tracks[track] = state
+            }
 
         case .intermediateResult(let index, let text, let timeMs, let speakerId):
             guard isRunning, !isStopping else { return }
             guard var state = tracks[track], state.generation == generation else { return }
-            if state.firstUnansweredPCMAt != nil {
+            if state.firstUnansweredPCMAt != nil || state.unansweredSpeechDurationSec > 0 {
                 state.firstUnansweredPCMAt = nil
+                state.unansweredSpeechDurationSec = 0.0
                 tracks[track] = state
             }
-            let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty else { return }
+            guard let clean = ASRTranscriptFilter.sanitize(text) else { return }
+            let corrected = glossaryReplacer.apply(to: clean)
 
             let startOffsetSec = resolveSessionOffset(
                 for: track,
@@ -1073,7 +1105,7 @@ public actor TingwuStreamingSession {
                 id: "\(track.rawValue)_\(generation)_\(index)",
                 track: track,
                 speakerLabel: speakerLabel,
-                text: clean,
+                text: corrected,
                 startOffsetSec: startOffsetSec,
                 updatedAt: Date()
             )
@@ -1083,12 +1115,14 @@ public actor TingwuStreamingSession {
 
         case .sentenceEnd(_, let text, let beginTimeMs, let endTimeMs, let speakerId, _):
             guard isRunning || isStopping else { return }
-            if var state = tracks[track], state.generation == generation, state.firstUnansweredPCMAt != nil {
+            if var state = tracks[track], state.generation == generation,
+               state.firstUnansweredPCMAt != nil || state.unansweredSpeechDurationSec > 0 {
                 state.firstUnansweredPCMAt = nil
+                state.unansweredSpeechDurationSec = 0.0
                 tracks[track] = state
             }
-            let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty else { return }
+            guard let clean = ASRTranscriptFilter.sanitize(text) else { return }
+            let corrected = glossaryReplacer.apply(to: clean)
 
             let beginStreamSec = Double(beginTimeMs) / 1000.0
             let endStreamSec = Double(endTimeMs) / 1000.0
@@ -1120,7 +1154,7 @@ public actor TingwuStreamingSession {
             )
             let realtimeParagraph = TingwuRealtimeParagraph(
                 speaker: speakerLabel ?? "发言人1",
-                content: clean,
+                content: corrected,
                 wordFirstStartMs: max(0, beginTimeMs)
             )
             if var state = tracks[track], state.generation == generation {
@@ -1143,7 +1177,7 @@ public actor TingwuStreamingSession {
                 endOffsetSec: endSec,
                 audioFile: "",
                 status: .done,
-                text: clean,
+                text: corrected,
                 provider: providerTag,
                 attempts: 1,
                 echoSuppressed: false,

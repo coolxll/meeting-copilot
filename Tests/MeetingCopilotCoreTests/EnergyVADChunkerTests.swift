@@ -179,8 +179,10 @@ struct EnergyVADChunkerTests {
         var chunker = EnergyVADChunker(track: .remote)
         #expect(chunker.config.minSpeechDurationSec == 0.55)
         #expect(chunker.config.minChunkBeforeSilenceSplitSec == 1.5)
-        #expect(chunker.config.silenceSplitDurationSec == 0.65)
-        #expect(chunker.config.maxChunkDurationSec == 15.0)
+        #expect(chunker.config.silenceSplitDurationSec == 0.90)
+        #expect(chunker.config.softMaxChunkDurationSec == 12.0)
+        #expect(chunker.config.softSilenceSplitDurationSec == 0.28)
+        #expect(chunker.config.maxChunkDurationSec == 20.0)
         #expect(chunker.config.speechThresholdMultiplier == 2.3)
         #expect(chunker.config.minSpeechRMS == 0.0055)
 
@@ -198,5 +200,48 @@ struct EnergyVADChunkerTests {
             #expect(first.speechDurationSec >= 0.7)
             #expect(first.speechDurationSec <= 0.9)
         }
+    }
+
+    @Test("Long continuous speech ignores brief mid-sentence pauses before 12s and splits on clause pause after 12s")
+    func softPauseSeekingPreventsMidSentenceCuts() {
+        var chunker = EnergyVADChunker(track: .remote)
+        // 4s speech + 0.7s thinking pause (< 0.90s -> must NOT split)
+        // + 8.5s speech (now > 12s soft ceiling) + 0.32s clause pause (>= 0.28s -> MUST split cleanly here!)
+        // + 3.0s remaining speech + 1.0s end pause
+        let samples = makeSineSpeech(seconds: 4.0)
+            + makeSilence(seconds: 0.7)
+            + makeSineSpeech(seconds: 8.5)
+            + makeSilence(seconds: 0.32)
+            + makeSineSpeech(seconds: 3.0)
+            + makeSilence(seconds: 1.0)
+
+        let chunks = chunker.append(samples: samples)
+        #expect(chunks.count == 2)
+        if chunks.count == 2 {
+            // First chunk includes both clauses before the 0.32s pause after 12s (~13.2s total).
+            #expect(chunks[0].durationSec >= 12.5 && chunks[0].durationSec <= 14.0)
+            // Second chunk carries the remaining ~3s clause cleanly.
+            #expect(chunks[1].speechDurationSec >= 2.8)
+        }
+    }
+
+    @Test("Hard-cut prefers an energy valley in the trailing 2s instead of chopping mid-syllable")
+    func hardCutPrefersTrailingEnergyValley() {
+        var chunker = EnergyVADChunker(track: .remote)
+        // 18.8s continuous speech + 0.12s low-energy dip (too short for 0.28s soft pause) + 1.2s continuous speech
+        // Total = 20.12s -> triggers 20.0s hard-cut, which should land at the 18.8s–18.92s valley!
+        let samples = makeSineSpeech(seconds: 18.8, amplitude: 0.25)
+            + makeSineSpeech(seconds: 0.12, amplitude: 0.02)
+            + makeSineSpeech(seconds: 1.2, amplitude: 0.25)
+
+        let chunks = chunker.append(samples: samples)
+        #expect(chunks.count == 1)
+        if let first = chunks.first {
+            // Cut should occur around the ~18.9s dip rather than blindly at 20.0s.
+            #expect(first.durationSec >= 18.7 && first.durationSec <= 19.1)
+        }
+        let tail = chunker.flush()
+        #expect(tail != nil)
+        #expect((tail?.durationSec ?? 0) >= 1.5)
     }
 }

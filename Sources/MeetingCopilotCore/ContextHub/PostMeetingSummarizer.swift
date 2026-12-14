@@ -286,7 +286,9 @@ public struct PostMeetingSummarizer: Sendable {
         let vaultTrimmed = obsidianVaultPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !vaultTrimmed.isEmpty {
             var targetDir = URL(fileURLWithPath: (vaultTrimmed as NSString).expandingTildeInPath, isDirectory: true)
-            let sub = obsidianSubdirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sub = obsidianSubdirectory
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             if !sub.isEmpty {
                 targetDir = targetDir.appendingPathComponent(sub, isDirectory: true)
             }

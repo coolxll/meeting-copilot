@@ -1019,6 +1019,86 @@ struct TingwuStreamingSessionTests {
         await disabledSession.stop()
     }
 
+    @Test("Stall watchdog ignores silence and brief noise bursts, and resets on SentenceBegin")
+    func streamStallWatchdogIgnoresSilenceAndResetsOnSentenceBegin() async throws {
+        let tmpBase = FileManager.default.temporaryDirectory.appendingPathComponent("mc-b21-stall-silence-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpBase) }
+
+        let store = SessionStore(baseDirectory: tmpBase)
+        let meta = try await store.createSession(
+            title: "Stall Watchdog Silence Test",
+            scenario: .techReview,
+            audioMode: .micOnly,
+            captureEngine: .processTap,
+            asrProvider: "tingwu_qianwen"
+        )
+
+        actor ErrorBox {
+            private(set) var items: [(SpeakerTrack, TingwuRealtimeError?)] = []
+            func append(_ track: SpeakerTrack, _ err: Error) {
+                items.append((track, err as? TingwuRealtimeError))
+            }
+        }
+
+        let transport = ScriptedWSTransport()
+        let ticketProvider = MockTicketProvider()
+        let errBox = ErrorBox()
+        let streaming = TingwuStreamingSession(
+            store: store,
+            ticketProvider: ticketProvider,
+            clientFactory: { TingwuRealtimeClient(transport: transport) },
+            stallWatchdogSeconds: 0.12,
+            stallWatchdogMinSpeechRMS: 0.012,
+            stallWatchdogMinSpeechDurationSeconds: 0.15
+        )
+
+        try await streaming.start(
+            sessionId: meta.sessionId,
+            recordingMode: .micOnly,
+            title: meta.title,
+            onStreamError: { track, err in
+                await errBox.append(track, err)
+            }
+        )
+        guard let ticket = await streaming.activeTicket(for: .me),
+              let conn = await transport.connection(for: ticket.meetingJoinUrl) else {
+            Issue.record("Missing connection")
+            return
+        }
+
+        let silenceBatch = [Float](repeating: 0.002, count: 1600) // RMS 0.002 < 0.012, 100ms
+        let speechBatch = [Float](repeating: 0.15, count: 1600)   // RMS 0.15 >= 0.012, 100ms
+
+        // 1. Continuous silence longer than watchdog window MUST NOT trigger stall.
+        await streaming.ingestPCM(track: .me, samples: silenceBatch, batchEndOffsetSec: 0.1)
+        try await Task.sleep(nanoseconds: 160_000_000)
+        await streaming.ingestPCM(track: .me, samples: silenceBatch, batchEndOffsetSec: 0.3)
+        #expect(await errBox.items.isEmpty)
+
+        // 2. A single brief noise/speech burst (0.10s < required 0.12s) followed by silence MUST NOT trigger stall.
+        await streaming.ingestPCM(track: .me, samples: speechBatch, batchEndOffsetSec: 0.4)
+        try await Task.sleep(nanoseconds: 160_000_000)
+        await streaming.ingestPCM(track: .me, samples: silenceBatch, batchEndOffsetSec: 0.6)
+        #expect(await errBox.items.isEmpty)
+
+        // 3. SentenceBegin resets the unanswered speech window.
+        await conn.push(#"{"header":{"name":"SentenceBegin","status":20000000},"payload":{"index":1,"time":500}}"#)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        await streaming.ingestPCM(track: .me, samples: speechBatch, batchEndOffsetSec: 0.7)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        await streaming.ingestPCM(track: .me, samples: speechBatch, batchEndOffsetSec: 0.8)
+        #expect(await errBox.items.isEmpty)
+
+        // 4. Sustained speech exceeding both wall-clock watchdog (>= 0.12s) and speech duration (>= 0.12s) triggers stall.
+        try await Task.sleep(nanoseconds: 90_000_000)
+        await streaming.ingestPCM(track: .me, samples: speechBatch, batchEndOffsetSec: 0.9)
+        let captured = await errBox.items
+        #expect(captured.count == 1)
+        #expect(captured.first?.0 == .me)
+
+        await streaming.stop()
+    }
+
     @Test("Batch 2.1: lastFinalEndOffsets accurately tracks monotonic per-track SentenceEnd watermarks and persists across stop()")
     func lastFinalEndOffsetsReportsPerTrackWatermarks() async throws {
         let tmpBase = FileManager.default.temporaryDirectory.appendingPathComponent("mc-b21-wm-\(UUID().uuidString)")

@@ -1050,8 +1050,7 @@ public struct OfflineRefinementService: Sendable {
 
             // Insert globally diarized `对方·发言人N` segments for the refined `.remote` track.
             for (idx, p) in paragraphs.enumerated() {
-                let text = p.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { continue }
+                guard let text = ASRTranscriptFilter.sanitize(p.text) else { continue }
                 let startSec = Double(p.startMs) / 1000.0
                 let endSec = max(startSec, Double(p.endMs) / 1000.0)
                 let label = TranscriptSegment.formatDiarizedSpeakerLabel(
@@ -1089,8 +1088,7 @@ public struct OfflineRefinementService: Sendable {
             }
 
             for (idx, p) in paragraphs.enumerated() {
-                let text = p.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { continue }
+                guard let text = ASRTranscriptFilter.sanitize(p.text) else { continue }
                 let startSec = Double(p.startMs) / 1000.0
                 let endSec = max(startSec, Double(p.endMs) / 1000.0)
                 let label = TranscriptSegment.formatDiarizedSpeakerLabel(
@@ -1130,8 +1128,7 @@ public struct OfflineRefinementService: Sendable {
             let trackForMode: SpeakerTrack = (recordingMode == .micOnly) ? .me : .remote
             let suffix = (recordingMode == .micOnly) ? "mic" : "mixed"
             for (idx, p) in paragraphs.enumerated() {
-                let text = p.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { continue }
+                guard let text = ASRTranscriptFilter.sanitize(p.text) else { continue }
                 let startSec = Double(p.startMs) / 1000.0
                 let endSec = max(startSec, Double(p.endMs) / 1000.0)
                 let label = TranscriptSegment.formatDiarizedSpeakerLabel(

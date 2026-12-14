@@ -213,7 +213,7 @@ extension MeetingCoordinator {
             await refreshSessionHistory()
             guard recordingState == .recording else { return }
             if let captureNotice {
-                showToast(captureNotice)
+                showToast(captureNotice, durationSeconds: 6.0)
             } else if isTingwuStreamingActive {
                 showToast("开始录制（云上听悟流式）：\(meta.title)")
             } else {
@@ -300,7 +300,7 @@ extension MeetingCoordinator {
             await syncSidebarEngineState()
             guard recordingState == .recording else { return }
             if let captureNotice {
-                showToast(captureNotice)
+                showToast(captureNotice, durationSeconds: 6.0)
             } else {
                 showToast("已恢复录制")
             }
@@ -503,7 +503,7 @@ extension MeetingCoordinator {
             }
             recordingState = .recording
             if let captureNotice {
-                showToast(captureNotice)
+                showToast(captureNotice, durationSeconds: 6.0)
             } else {
                 showToast("已切换至 ScreenCaptureKit 系统音频采集", severity: .success)
             }
@@ -626,7 +626,7 @@ extension MeetingCoordinator {
             }
             recordingState = .recording
             if let captureNotice {
-                showToast(captureNotice)
+                showToast(captureNotice, durationSeconds: 6.0)
             } else {
                 showToast("已切换为\(targetMode.displayName)模式", severity: .success)
             }
@@ -843,6 +843,7 @@ extension MeetingCoordinator {
                         return await pipeline.droppedAudioStats().droppedDurationByTrack[track] ?? 0
                     }
                 )
+                await tingwu.updateDomainGlossary(config.domainGlossary)
                 do {
                     try await tingwu.start(
                         sessionId: sessionId,
@@ -925,8 +926,9 @@ extension MeetingCoordinator {
                     isTingwuStreamingActive = false
                     activeTingwuForwarderLock.withLock { $0 = nil }
                     liveDraftCaptions = [:]
-                    tingwuStatusNotice = "听悟不可用，已自动回落 asr-hub"
-                    fallbackToast = "云上听悟启动失败（\(error.localizedDescription)），已自动无缝回落 asr-hub"
+                    let reason = Self.conciseTingwuFallbackReason(error)
+                    tingwuStatusNotice = "听悟不可用，已自动回落 asr-hub（\(reason)）"
+                    fallbackToast = "云上听悟启动失败（\(reason)），已自动无缝回落 asr-hub"
                 }
             }
         } else {

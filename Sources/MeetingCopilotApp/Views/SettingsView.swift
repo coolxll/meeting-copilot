@@ -2168,7 +2168,7 @@ public struct SettingsView: View {
                 }
             }
 
-            TextField("Vault 子目录", text: $settingsDraft.draftConfig.obsidianSubdirectory, prompt: Text("Meetings"))
+            TextField("Vault 子目录", text: $settingsDraft.draftConfig.obsidianSubdirectory, prompt: Text("02_工作/07_会议纪要"))
                 .textFieldStyle(.roundedBorder)
 
             HStack {
