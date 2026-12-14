@@ -76,6 +76,10 @@ export interface QianwenPageEvaluator {
     signal?: AbortSignal,
   ): Promise<QianwenWorkspaceApiResponse>;
   spaceApi(apiPath: string, body?: unknown, signal?: AbortSignal): Promise<QianwenSpaceApiResponse>;
+  bindMinutesToChatSession?(
+    params: { minutesId: string; noteId: string; title?: string; durationSec?: number },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; sessionId?: string; reqId?: string; httpStatus?: number; error?: string }>;
 }
 
 export interface NormalizedQianwenParagraph {
@@ -115,7 +119,11 @@ export type QianwenMainWorldCall =
   | { kind: "check_baxia" }
   | { kind: "note_api"; apiPath: string; options?: QianwenNoteApiOptions }
   | { kind: "workspace_api"; apiPath: string; options: QianwenWorkspaceApiOptions }
-  | { kind: "space_api"; apiPath: string; body?: unknown };
+  | { kind: "space_api"; apiPath: string; body?: unknown }
+  | {
+      kind: "bind_minutes_chat";
+      params: { minutesId: string; noteId: string; title?: string; durationSec?: number };
+    };
 
 export interface QianwenMainWorldRuntimeArgs {
   cancelEventName?: string;
@@ -523,6 +531,14 @@ export async function handleQianwenRpcAction(
           throwIfAborted(signal);
           return withAbort(evaluator.spaceApi(apiPath, body, signal), signal);
         },
+        ...(evaluator.bindMinutesToChatSession
+          ? {
+              bindMinutesToChatSession(params) {
+                throwIfAborted(signal);
+                return withAbort(evaluator.bindMinutesToChatSession!(params, signal), signal);
+              },
+            }
+          : {}),
       }
     : evaluator;
 
@@ -641,6 +657,18 @@ export async function handleQianwenRpcAction(
             .noteApi("/api/qianwen_note/note/update", {
               method: "POST",
               data: { minutes_id: minutesId, note_id: noteId, title },
+            })
+            .catch(() => undefined);
+        }
+
+        // Bind the finished recording to a Qianwen Chat session so it opens directly from Qianwen Space.
+        if (rpc.bindMinutesToChatSession) {
+          await rpc
+            .bindMinutesToChatSession({
+              minutesId,
+              noteId,
+              title,
+              durationSec: Math.round(audioDurationMs / 1000),
             })
             .catch(() => undefined);
         }
@@ -990,6 +1018,17 @@ export async function handleQianwenRpcAction(
             .noteApi("/api/qianwen_note/note/update", {
               method: "POST",
               data: { minutes_id: minutesId, note_id: noteId, title },
+            })
+            .catch(() => undefined);
+        }
+
+        if (rpc.bindMinutesToChatSession) {
+          await rpc
+            .bindMinutesToChatSession({
+              minutesId,
+              noteId,
+              title,
+              durationSec: 0,
             })
             .catch(() => undefined);
         }
@@ -1603,6 +1642,17 @@ export function createChromeQianwenRecordRuntime(options: {
           serverTimeOffsetRef,
         );
       },
+      bindMinutesToChatSession(params, callSignal) {
+        return executeCallInTab<{ ok: boolean; sessionId?: string; reqId?: string; httpStatus?: number; error?: string }>(
+          tabId,
+          {
+            kind: "bind_minutes_chat",
+            params,
+          },
+          callSignal,
+          serverTimeOffsetRef,
+        );
+      },
     };
   }
 
@@ -2073,6 +2123,7 @@ export async function runInQianwenMainWorld(
       const buildBaxiaHeaders = async (
         sceneName: string,
         signedObj: Record<string, string | number | boolean>,
+        bodyStr?: string,
       ): Promise<Record<string, string>> => {
         const { dvidn, snver, actkn, sacsft } = await acquireSalt(sceneName);
         const kp = readCookie("tongyi_sso_ticket_hash");
@@ -2082,7 +2133,6 @@ export async function runInQianwenMainWorld(
           .map((k) => String(signedObj[k]))
           .join("");
         const ve = "1.0.0";
-        const signMsg = dvidn + ve + kp + reqVals;
         const key = await crypto.subtle.importKey(
           "raw",
           new TextEncoder().encode(sacsft + ":" + reqt),
@@ -2090,6 +2140,12 @@ export async function runInQianwenMainWorld(
           false,
           ["sign"],
         );
+        let bodySign = "";
+        if (typeof bodyStr === "string" && bodyStr.length > 0) {
+          const bBuf = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(bodyStr));
+          bodySign = btoa(String.fromCharCode(...new Uint8Array(bBuf)));
+        }
+        const signMsg = dvidn + ve + kp + reqVals + bodySign;
         const sigBuf = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(signMsg));
         const signB64 = btoa(String.fromCharCode(...new Uint8Array(sigBuf)));
 
@@ -2104,6 +2160,7 @@ export async function runInQianwenMainWorld(
           "eo-clt-acs-ve": ve,
           "clt-acs-caer": "vrad",
           "eo-clt-acs-kp": kp,
+          ...(bodySign ? { "clt-acs-bfg": bodySign } : {}),
         };
       };
 
@@ -2288,6 +2345,96 @@ export async function runInQianwenMainWorld(
         }
       };
 
+      const bindMinutesToChatSession = async (params: {
+        minutesId: string;
+        noteId: string;
+        title?: string;
+        durationSec?: number;
+      }): Promise<{ ok: boolean; sessionId?: string; reqId?: string; httpStatus?: number; error?: string }> => {
+        if (!params.minutesId || !params.noteId) {
+          return { ok: false, error: "MISSING_IDS" };
+        }
+        const randHex32 = () =>
+          Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+        const nonce = Array(11)
+          .fill("")
+          .map(() => "0123456789abcdefghijklmnopqrstuvwxyz"[Math.floor(36 * Math.random())])
+          .join("");
+        const sessionId = randHex32();
+        const reqId = randHex32();
+        const queryObj: Record<string, string | number | boolean> = {
+          biz_id: "ai_qwen",
+          chat_client: "h5",
+          device: "pc",
+          fr: "pc",
+          pr: "qwen",
+          ut: getUt(),
+          la: (typeof navigator !== "undefined" && navigator.language) || "zh-CN",
+          tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai",
+          wv: "4.18.7",
+          tq: "SD",
+          ve: "4.18.7",
+          nonce,
+          timestamp: String(Date.now()),
+        };
+        const cleanTitle = String(params.title || "").trim() || "录音纪要";
+        const safeDuration = Math.max(0, Math.round(Number(params.durationSec) || 0));
+        const bodyStr = JSON.stringify({
+          ai_tool_scene: "ai_minutes",
+          deep_search: "0",
+          chat_mode: "quick",
+          req_id: reqId,
+          model: "tongyi-qwen37-max-model",
+          scene: "chat",
+          session_id: sessionId,
+          sub_scene: "chat",
+          temporary: false,
+          biz_data: JSON.stringify({
+            minutes_id: params.minutesId,
+            note_id: params.noteId,
+            duration: safeDuration,
+          }),
+          messages: [
+            { content: "录音纪要：" + cleanTitle, mime_type: "ref_audio/record", meta_data: {} },
+            { content: "帮我总结录音内容", mime_type: "text/plain", meta_data: {} },
+          ],
+        });
+        const secHeaders = await buildBaxiaHeaders("qwen_chat", queryObj, bodyStr);
+        const qs = new URLSearchParams();
+        for (const [k, v] of Object.entries(queryObj)) qs.set(k, String(v));
+        const resp = await fetchWithTimeout("https://chat2.qianwen.com/api/v2/chat?" + qs.toString(), {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+            "x-platform": "pc_tongyi",
+            ...secHeaders,
+          },
+          body: bodyStr,
+        });
+        if (!resp.ok) {
+          return { ok: false, httpStatus: resp.status };
+        }
+        if (resp.body) {
+          const reader = resp.body.getReader();
+          const dec = new TextDecoder();
+          let buf = "";
+          for (let i = 0; i < 8; i += 1) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            if (buf.includes("event:complete") || buf.length > 1500) break;
+          }
+          try {
+            reader.cancel();
+          } catch {
+            // ignore
+          }
+        }
+        return { ok: true, httpStatus: resp.status, sessionId, reqId };
+      };
+
       if (call.kind === "check_baxia") {
         return { ok: true, data: checkBaxia(), serverTimeOffset };
       }
@@ -2299,6 +2446,9 @@ export async function runInQianwenMainWorld(
       }
       if (call.kind === "space_api") {
         return { ok: true, data: await spaceApi(call.apiPath, call.body), serverTimeOffset };
+      }
+      if (call.kind === "bind_minutes_chat") {
+        return { ok: true, data: await bindMinutesToChatSession(call.params), serverTimeOffset };
       }
       return { ok: false, error: "UNSUPPORTED_MAIN_WORLD_CALL" };
     } catch (error) {

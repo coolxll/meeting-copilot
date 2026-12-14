@@ -17,6 +17,7 @@ export default defineConfig({
       "https://workspace-res.qianwen.com/*",
       "https://sec.qianwen.com/*",
       "https://aide.qianwen.com/*",
+      "https://chat2.qianwen.com/*",
     ],
     optional_host_permissions: [
       "https://chatgpt.com/*",
