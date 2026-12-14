@@ -175,7 +175,25 @@ struct PostMeetingSummarizerTests {
 
         // Summary saved locally & exported to Obsidian
         #expect(FileManager.default.fileExists(atPath: result.summaryFileURL.path))
-        #expect(result.obsidianExportURL != nil)
+        let firstExportURL = try #require(result.obsidianExportURL)
+
+        // Regenerating summary for the same session overwrites the Obsidian file in place (no -2.md duplicates)
+        let regenResult = try await summarizer.generateAndArchive(
+            session: loaded,
+            provider: .openaiCompatible,
+            backend: backend,
+            store: store,
+            obsidianVaultPath: vaultDir.path,
+            obsidianSubdirectory: "Meetings",
+            cards: [validCard, downvotedCard],
+            isEgressAllowed: { true }
+        )
+        let secondExportURL = try #require(regenResult.obsidianExportURL)
+        #expect(secondExportURL == firstExportURL)
+        let exportedEntries = try FileManager.default.contentsOfDirectory(
+            atPath: firstExportURL.deletingLastPathComponent().path
+        )
+        #expect(exportedEntries.filter { $0.contains("_会议纪要") }.count == 1)
     }
 
     @Test("Mid-stream .failed or abrupt truncation after partial .snapshot throws generationFailed and never writes summary.md or Obsidian")

@@ -308,7 +308,7 @@ public struct PostMeetingSummarizer: Sendable {
                     session: session,
                     summary: trimmed,
                     toDirectory: targetDir,
-                    overwriteExisting: false,
+                    overwriteExisting: true,
                     includeRawTranscript: obsidianIncludeRawTranscript
                 )
             } catch {
@@ -582,6 +582,14 @@ public struct PostMeetingSummarizer: Sendable {
             ## 方案讨论与关键权衡
             ## 风险、边界条件与待确认项
             ## 下一步行动（表格：事项 | 责任人 | 备注）
+            """
+        case .productReview:
+            return """
+            建议按以下结构自然呈现（可根据实际内容增减，保持简洁）：
+            ## 核心结论与需求范围（Scope / Non-goals）
+            ## 业务目标与关键指标
+            ## 交互/异常分支、依赖与待确认项
+            ## 验收标准与后续排期（表格：事项 | 责任人 | 时间/备注）
             """
         case .interview:
             return """

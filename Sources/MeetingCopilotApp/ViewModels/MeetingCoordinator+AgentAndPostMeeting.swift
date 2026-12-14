@@ -1178,7 +1178,7 @@ extension MeetingCoordinator {
                 session: sessionToExport,
                 summary: summaryToExport,
                 toDirectory: targetDir,
-                overwriteExisting: false,
+                overwriteExisting: true,
                 includeRawTranscript: config.obsidianIncludeRawTranscript
             )
             if let preserved = lastSummaryResult, lastSummarySessionId == sessionId {

@@ -67,6 +67,7 @@ struct SidebarInsightEngineTests {
             #expect(scenario.defaultFastLaneEnabled == true)
         }
         #expect(ScenarioProfile.techReview.defaultSlowLaneEnabled == true)
+        #expect(ScenarioProfile.productReview.defaultSlowLaneEnabled == true)
         #expect(ScenarioProfile.oneOnOne.defaultSlowLaneEnabled == true)
         #expect(ScenarioProfile.interview.defaultSlowLaneEnabled == false)
         #expect(ScenarioProfile.offline.defaultSlowLaneEnabled == false)

@@ -115,6 +115,22 @@ struct ScenarioAutoClassifierTests {
         #expect((techResult?.confidence ?? 0) > 0.5)
         #expect((techResult?.matchedSignals ?? 0) >= 4)
 
+        let productReviewSegments = makeSegments([
+            "今天我们来过一下新版会员中心的 PRD 和交互稿，先对齐一期需求范围和 MVP 边界。",
+            "这个页面的空态、异常流程和弹窗提示需要在原型里补齐验收标准。",
+            "核心指标看付费转化率和次日留存，需要同步加上关键漏斗埋点。",
+            "二期再考虑运营配置能力，本期先锁定主要功能点和提测、上线排期。",
+            "大家看下 Figma 里的交互流程还有没有遗漏的边缘用户故事。"
+        ])
+        let productResult = ScenarioAutoClassifier.classifyLive(
+            title: "新会议 2026-12-12",
+            segments: productReviewSegments,
+            recordingMode: .dual
+        )
+        #expect(productResult?.scenario == .productReview)
+        #expect((productResult?.confidence ?? 0) > 0.5)
+        #expect((productResult?.matchedSignals ?? 0) >= 4)
+
         let interviewSegments = makeSegments([
             "你好，先请你做一个简短的自我介绍，顺便聊聊简历里最有挑战的项目。",
             "我在上一家公司负责核心检索服务，下面介绍一下我在项目里负责的部分。",
@@ -225,6 +241,13 @@ struct ScenarioAutoClassifierTests {
                 segments: neutralSegments,
                 recordingMode: .micOnly
             ) == .techReview
+        )
+        #expect(
+            ScenarioAutoClassifier.classifyFinal(
+                title: "会员中心 2.0 需求评审",
+                segments: neutralSegments,
+                recordingMode: .dual
+            ) == .productReview
         )
         #expect(
             ScenarioAutoClassifier.classifyFinal(

@@ -76,6 +76,7 @@ public enum EchoGuardMode: String, Codable, Sendable, CaseIterable, Hashable {
 public enum ScenarioProfile: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
     case auto = "auto"
     case techReview = "tech_review"
+    case productReview = "product_review"
     case interview = "interview"
     case oneOnOne = "one_on_one"
     case offline = "offline"
@@ -86,6 +87,7 @@ public enum ScenarioProfile: String, Codable, Sendable, CaseIterable, Hashable, 
         switch self {
         case .auto: return "自动判断"
         case .techReview: return "技术评审"
+        case .productReview: return "需求评审"
         case .interview: return "技术面试"
         case .oneOnOne: return "1v1 / 同步"
         case .offline: return "线下分享"
@@ -96,6 +98,7 @@ public enum ScenarioProfile: String, Codable, Sendable, CaseIterable, Hashable, 
         switch self {
         case .auto: return "开录后自动识别类型，无需提前挑选"
         case .techReview: return "聚焦方案权衡、边界风险与追问"
+        case .productReview: return "聚焦业务目标、范围边界、异常流与验收标准"
         case .interview: return "聚焦原理深挖、反例与评估依据"
         case .oneOnOne: return "聚焦诉求对齐、承诺与 Action Items"
         case .offline: return "聚焦核心论点、数据与干货提炼"
@@ -105,9 +108,11 @@ public enum ScenarioProfile: String, Codable, Sendable, CaseIterable, Hashable, 
     public var roleInstruction: String {
         switch self {
         case .auto:
-            return "你是一名实时会议 AI 参谋。请根据对话内容自动适配会议语境（技术评审/技术面试/1v1同步/线下分享），提炼核心风险、关键追问点与高信噪比行动建议。"
+            return "你是一名实时会议 AI 参谋。请根据对话内容自动适配会议语境（技术评审/需求评审/技术面试/1v1同步/线下分享），提炼核心风险、关键追问点与高信噪比行动建议。"
         case .techReview:
             return "你是一名资深架构师兼技术评审参谋。请聚焦方案权衡、隐藏边界风险、性能/一致性隐患与更优解，给出可直接插话追问的简洁要点。"
+        case .productReview:
+            return "你是一名资深产品与研发协作参谋。请聚焦业务目标与核心指标、需求范围与不做清单（Scope/Non-goals）、交互与异常分支漏项、跨团队依赖及验收标准（AC），给出可直接插话澄清的简洁要点。"
         case .interview:
             return "你是一名资深技术面试参谋。请基于候选人或面试官的实时表述，快速识别原理深挖点、边界反例与结构化评估依据，避免泛泛套话。"
         case .oneOnOne:
@@ -123,10 +128,10 @@ public enum ScenarioProfile: String, Codable, Sendable, CaseIterable, Hashable, 
     }
 
     /// Scenario-aware default for Slow Lane (caution / proactive advisor cards):
-    /// Auto, Tech Review & 1v1 ON; Interview & Offline OFF unless user overrides.
+    /// Auto, Tech Review, Product Review & 1v1 ON; Interview & Offline OFF unless user overrides.
     public var defaultSlowLaneEnabled: Bool {
         switch self {
-        case .auto, .techReview, .oneOnOne:
+        case .auto, .techReview, .productReview, .oneOnOne:
             return true
         case .interview, .offline:
             return false
