@@ -1,5 +1,6 @@
 import EventKit
 import Foundation
+import os
 
 // MARK: - Zero-Daemon Launch-Time Calendar Prefill
 
@@ -407,17 +408,19 @@ public struct ExternalCommandCalendarPrefillService: CalendarPrefillProviding {
                 let waiter = DispatchSemaphore(value: 0)
                 proc.terminationHandler = { _ in waiter.signal() }
 
-                var stdoutData = Data()
-                var stderrData = Data()
+                let stdoutBox = OSAllocatedUnfairLock<Data>(initialState: Data())
+                let stderrBox = OSAllocatedUnfairLock<Data>(initialState: Data())
                 let readGroup = DispatchGroup()
                 readGroup.enter()
                 DispatchQueue.global(qos: .utility).async {
-                    stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    stdoutBox.withLock { $0 = data }
                     readGroup.leave()
                 }
                 readGroup.enter()
                 DispatchQueue.global(qos: .utility).async {
-                    stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    stderrBox.withLock { $0 = data }
                     readGroup.leave()
                 }
 
@@ -433,6 +436,8 @@ public struct ExternalCommandCalendarPrefillService: CalendarPrefillProviding {
                 }
 
                 _ = readGroup.wait(timeout: .now() + 1.0)
+                let stdoutData = stdoutBox.withLock { $0 }
+                let stderrData = stderrBox.withLock { $0 }
 
                 guard proc.terminationStatus == 0 else {
                     let errText = String(data: stderrData, encoding: .utf8)?

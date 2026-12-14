@@ -1295,6 +1295,69 @@ extension MeetingCoordinator {
         }
     }
 
+    /// One-click preset for DingTalk `dws` CLI: ensures `~/.config/meeting-copilot/dws-calendar.sh` exists,
+    /// fills the external calendar command, selects `.externalCommand` if currently on `.appleCalendar`,
+    /// and immediately runs a verification test.
+    public func applyDingTalkDWSCalendarPreset() {
+        let scriptRelative = "~/.config/meeting-copilot/dws-calendar.sh"
+        let scriptPath = NSString(string: scriptRelative).expandingTildeInPath
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: scriptPath) {
+            let dirURL = URL(fileURLWithPath: scriptPath).deletingLastPathComponent()
+            try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            let scriptBody = """
+            #!/usr/bin/env bash
+            set -euo pipefail
+
+            DWS_BIN="${DWS_BIN:-$(command -v dws || echo "$HOME/.local/bin/dws")}"
+            if [[ ! -x "$DWS_BIN" ]]; then
+              echo "dws binary not found at $DWS_BIN" >&2
+              exit 1
+            fi
+
+            ARGS=(calendar event list --format json --timeout 3)
+            [[ -n "${MEETING_COPILOT_START:-}" ]] && ARGS+=(--start "$MEETING_COPILOT_START")
+            [[ -n "${MEETING_COPILOT_END:-}" ]] && ARGS+=(--end "$MEETING_COPILOT_END")
+
+            "$DWS_BIN" "${ARGS[@]}" | python3 -c '
+            import json, sys
+            try:
+                payload = json.load(sys.stdin)
+            except Exception:
+                print("[]"); sys.exit(0)
+            res = payload.get("result") if isinstance(payload, dict) else None
+            events = (res.get("events") or res.get("items") or []) if isinstance(res, dict) else (res if isinstance(res, list) else [])
+            out = []
+            for ev in events:
+                if not isinstance(ev, dict) or ev.get("isAllDay") is True: continue
+                if str(ev.get("status") or "").lower() == "cancelled": continue
+                title = str(ev.get("summary") or ev.get("title") or "").strip()
+                if not title: continue
+                s, e = ev.get("start") or {}, ev.get("end") or {}
+                sdt = s.get("dateTime") if isinstance(s, dict) else s
+                edt = e.get("dateTime") if isinstance(e, dict) else e
+                if not sdt or not edt: continue
+                atts = [str(a.get("displayName") or a.get("name") or "").strip()
+                        for a in (ev.get("attendees") or [])
+                        if isinstance(a, dict) and a.get("self") is not True and str(a.get("responseStatus") or "").lower() != "declined"]
+                out.append({"title": title, "start": sdt, "end": edt, "attendees": [x for x in atts if x]})
+            json.dump(out, sys.stdout, ensure_ascii=False)
+            '
+            """
+            try? scriptBody.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath)
+        }
+
+        let targetSource: CalendarPrefillSource = config.calendarPrefillSource == .appleCalendar
+            ? .externalCommand
+            : config.calendarPrefillSource
+        updateCalendarPrefillConfig(
+            source: targetSource,
+            externalCommand: scriptRelative
+        )
+        testExternalCalendarCommand(scriptRelative)
+    }
+
     public func applyCalendarPrefillTitle() {
         guard let meeting = activeUpcomingCalendarMeeting else {
             showToast("当前没有可套用的日程标题", severity: .warning)

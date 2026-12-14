@@ -1707,6 +1707,18 @@ public struct SettingsView: View {
                         )
                     }
 
+                    HStack(spacing: 6) {
+                        Text("快捷预设：")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Button("钉钉（dws）") {
+                            coordinator.applyDingTalkDWSCalendarPreset()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help("一键生成并填入本机 ~/.config/meeting-copilot/dws-calendar.sh 脚本并测试")
+                    }
+
                     if let testMsg = coordinator.calendarCommandTestMessage {
                         Text(testMsg)
                             .font(.caption)
