@@ -902,6 +902,12 @@ public struct SettingsView: View {
                     coordinator.clearOpenAIHealthCheckMessage()
                 }
 
+            Picker("ChatGPT Web 纪要思考强度", selection: $settingsDraft.draftConfig.chatGPTSummaryThinkingEffort) {
+                ForEach(ChatGPTThinkingEffort.allCases) { effort in
+                    Text(effort.displayName).tag(effort)
+                }
+            }
+
             SecureField(
                 coordinator.settingsDraft.openAIAPIKeyLoadFailed ? "钥匙串读取失败（重新输入以覆盖）" : "API Key（安全存本机钥匙串）",
                 text: Binding(
@@ -1524,6 +1530,31 @@ public struct SettingsView: View {
             }
         } header: {
             sectionHeader("领域术语表与谐音纠偏", mode: .saveBuffered)
+        }
+
+        Section {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("留空使用精简自然默认模板；填写后会替代默认结构模板（仍自动附带会议信息、术语表与重点标记）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                TextEditor(text: $settingsDraft.draftConfig.customSummaryPrompt)
+                    .font(.system(.caption, design: .monospaced))
+                    .scrollContentBackground(.hidden)
+                    .padding(4)
+                    .frame(minHeight: 72, maxHeight: 130)
+                    .background(
+                        Color(nsColor: .textBackgroundColor),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.secondary.opacity(0.3), lineWidth: 1)
+                    )
+            }
+        } header: {
+            sectionHeader("会后终稿纪要自定义提示词（可选）", mode: .saveBuffered)
         }
 
         // Section B: Pre-Meeting Context & Default Mounted Files

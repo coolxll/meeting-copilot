@@ -1278,6 +1278,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var openAICompatFastModel: String
     public var openAICompatSlowModel: String
     public var openAICompatSummaryModel: String
+    public var customSummaryPrompt: String
+    public var chatGPTSummaryThinkingEffort: ChatGPTThinkingEffort
     public var allowInsecureOpenAIHTTP: Bool
     public var defaultTerminalAgent: TerminalAgentKind
     public var sidebarVisibleByDefault: Bool
@@ -1370,6 +1372,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
         case openAICompatFastModel
         case openAICompatSlowModel
         case openAICompatSummaryModel
+        case customSummaryPrompt
+        case chatGPTSummaryThinkingEffort
         case allowInsecureOpenAIHTTP
         case defaultTerminalAgent
         case sidebarVisibleByDefault
@@ -1452,6 +1456,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.openAICompatFastModel = try container.decodeIfPresent(String.self, forKey: .openAICompatFastModel) ?? defaults.openAICompatFastModel
         self.openAICompatSlowModel = try container.decodeIfPresent(String.self, forKey: .openAICompatSlowModel) ?? defaults.openAICompatSlowModel
         self.openAICompatSummaryModel = try container.decodeIfPresent(String.self, forKey: .openAICompatSummaryModel) ?? defaults.openAICompatSummaryModel
+        self.customSummaryPrompt = try container.decodeIfPresent(String.self, forKey: .customSummaryPrompt) ?? defaults.customSummaryPrompt
+        self.chatGPTSummaryThinkingEffort = try container.decodeIfPresent(ChatGPTThinkingEffort.self, forKey: .chatGPTSummaryThinkingEffort) ?? defaults.chatGPTSummaryThinkingEffort
         self.allowInsecureOpenAIHTTP = try container.decodeIfPresent(Bool.self, forKey: .allowInsecureOpenAIHTTP) ?? defaults.allowInsecureOpenAIHTTP
         self.defaultTerminalAgent = try container.decodeIfPresent(TerminalAgentKind.self, forKey: .defaultTerminalAgent) ?? defaults.defaultTerminalAgent
         self.sidebarVisibleByDefault = try container.decodeIfPresent(Bool.self, forKey: .sidebarVisibleByDefault) ?? defaults.sidebarVisibleByDefault
@@ -1515,6 +1521,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
         openAICompatFastModel: String = "",
         openAICompatSlowModel: String = "",
         openAICompatSummaryModel: String = "",
+        customSummaryPrompt: String = "",
+        chatGPTSummaryThinkingEffort: ChatGPTThinkingEffort = .high,
         allowInsecureOpenAIHTTP: Bool = false,
         defaultTerminalAgent: TerminalAgentKind = .agy,
         sidebarVisibleByDefault: Bool = true,
@@ -1579,6 +1587,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.openAICompatFastModel = openAICompatFastModel
         self.openAICompatSlowModel = openAICompatSlowModel
         self.openAICompatSummaryModel = openAICompatSummaryModel
+        self.customSummaryPrompt = customSummaryPrompt
+        self.chatGPTSummaryThinkingEffort = chatGPTSummaryThinkingEffort
         self.allowInsecureOpenAIHTTP = allowInsecureOpenAIHTTP
         self.defaultTerminalAgent = defaultTerminalAgent
         self.sidebarVisibleByDefault = sidebarVisibleByDefault
@@ -1666,6 +1676,31 @@ public struct AppConfig: Codable, Sendable, Equatable {
 
     public func effectiveProactiveRadarEnabled(for scenario: ScenarioProfile) -> Bool {
         effectiveSlowLaneEnabled(for: scenario)
+    }
+}
+
+public enum ChatGPTThinkingEffort: String, Codable, Sendable, CaseIterable, Identifiable {
+    case auto = "auto"
+    case low = "low"
+    case medium = "medium"
+    case high = "high"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "自动（不指定）"
+        case .low: return "轻度思考 (Low)"
+        case .medium: return "标准思考 (Medium)"
+        case .high: return "深度思考 (High)"
+        }
+    }
+
+    public var wireValue: String? {
+        switch self {
+        case .auto: return nil
+        case .low, .medium, .high: return rawValue
+        }
     }
 }
 

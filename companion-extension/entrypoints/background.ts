@@ -35,8 +35,8 @@ export default defineBackground(() => {
     send: (message) => {
       bridge.send(message);
     },
-    executeProvider: ({ provider, prompt, cursor, file, signal, onSnapshot }) =>
-      runProviderStream(provider, storage, prompt, signal, onSnapshot, { cursor, file }),
+    executeProvider: ({ provider, prompt, cursor, file, thinkingEffort, signal, onSnapshot }) =>
+      runProviderStream(provider, storage, prompt, signal, onSnapshot, { cursor, file, thinkingEffort }),
   });
 
   bridge = new LocalWsBridgeClient({

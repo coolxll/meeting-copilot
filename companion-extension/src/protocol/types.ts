@@ -5,6 +5,7 @@ export const BRIDGE_PROTOCOL_VERSION = 2;
 export const DEFAULT_BRIDGE_PORT = 47822;
 
 export type CopilotProviderId = "chatgpt-web" | "gemini-web" | "deepseek-web" | "kimi-web";
+export type ThinkingEffort = "low" | "medium" | "high";
 
 export const ALL_PROVIDER_IDS: readonly CopilotProviderId[] = [
   "chatgpt-web",
@@ -107,6 +108,7 @@ export interface CopilotRequestMessage {
   cursors?: Partial<Record<CopilotProviderId, ThreadCursor>>;
   attachment?: FileAttachmentPayload;
   invalidAttachment?: boolean;
+  thinkingEffort?: ThinkingEffort;
 }
 
 export interface CopilotCancelMessage {
@@ -333,6 +335,9 @@ export function parseBridgeInboundMessage(raw: string): BridgeInboundMessage | n
       const hasRawAttachment = record.attachment !== undefined && record.attachment !== null;
       const attachment = hasRawAttachment ? parseAttachment(record.attachment) : undefined;
       const invalidAttachment = hasRawAttachment && !attachment;
+      const rawEffort = typeof record.thinkingEffort === "string" ? record.thinkingEffort.trim().toLowerCase() : "";
+      const thinkingEffort: ThinkingEffort | undefined =
+        rawEffort === "low" || rawEffort === "medium" || rawEffort === "high" ? rawEffort : undefined;
       return {
         type: "copilot_request",
         requestId: record.requestId,
@@ -342,6 +347,7 @@ export function parseBridgeInboundMessage(raw: string): BridgeInboundMessage | n
         ...(Object.keys(cursors).length > 0 ? { cursors } : {}),
         ...(attachment ? { attachment } : {}),
         ...(invalidAttachment ? { invalidAttachment: true } : {}),
+        ...(thinkingEffort ? { thinkingEffort } : {}),
       };
     }
     case "qianwen_rpc_request": {

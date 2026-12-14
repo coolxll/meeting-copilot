@@ -3,6 +3,7 @@ import type {
   BridgeOutboundMessage,
   CopilotProviderId,
   CopilotRequestMessage,
+  ThinkingEffort,
   ThreadCursor,
 } from "../protocol/types";
 import type { ProviderFilePayload, ProviderStreamResult } from "../providers/types";
@@ -12,6 +13,7 @@ export interface ProviderExecutionParams {
   prompt: string;
   cursor?: ThreadCursor;
   file?: ProviderFilePayload;
+  thinkingEffort?: ThinkingEffort;
   signal: AbortSignal;
   onSnapshot: (cumulativeText: string) => void;
 }
@@ -132,6 +134,7 @@ export class CopilotRequestDispatcher {
             request.prompt,
             request.cursors?.[provider],
             file,
+            request.thinkingEffort,
             controller,
           ),
         ),
@@ -166,6 +169,7 @@ export class CopilotRequestDispatcher {
     prompt: string,
     cursor: ThreadCursor | undefined,
     file: ProviderFilePayload | undefined,
+    thinkingEffort: ThinkingEffort | undefined,
     controller: AbortController,
   ): Promise<void> {
     const signal = controller.signal;
@@ -237,6 +241,7 @@ export class CopilotRequestDispatcher {
         prompt,
         cursor,
         file,
+        ...(thinkingEffort ? { thinkingEffort } : {}),
         signal,
         onSnapshot,
       });

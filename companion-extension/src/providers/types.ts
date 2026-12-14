@@ -1,4 +1,4 @@
-import type { CopilotProviderId, ThreadCursor } from "../protocol/types";
+import type { CopilotProviderId, ThinkingEffort, ThreadCursor } from "../protocol/types";
 
 export interface ProviderFilePayload {
   name: string;
@@ -16,6 +16,7 @@ export interface ProviderStreamResult {
 export interface ProviderRunOptions {
   cursor?: ThreadCursor;
   file?: ProviderFilePayload;
+  thinkingEffort?: ThinkingEffort;
 }
 
 export interface ChatGptStoredCredential {

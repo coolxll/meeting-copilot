@@ -452,6 +452,8 @@ extension MeetingCoordinator {
                 obsidianIncludeRawTranscript: config.obsidianIncludeRawTranscript,
                 cards: cardsForSummary,
                 glossary: config.domainGlossary,
+                customPrompt: config.customSummaryPrompt,
+                thinkingEffort: config.chatGPTSummaryThinkingEffort.wireValue,
                 initialCursor: initialWebCursor,
                 onCursorUpdated: cursorUpdateHandler,
                 isEgressAllowed: egressAllowedCheck,
@@ -579,6 +581,7 @@ extension MeetingCoordinator {
                         obsidianIncludeRawTranscript: config.obsidianIncludeRawTranscript,
                         cards: cardsForSummary,
                         glossary: config.domainGlossary,
+                        customPrompt: config.customSummaryPrompt,
                         isEgressAllowed: egressAllowedCheck,
                         onProgress: { [weak self] partialText in
                             await MainActor.run {
@@ -1131,6 +1134,8 @@ extension MeetingCoordinator {
                                     obsidianIncludeRawTranscript: config.obsidianIncludeRawTranscript,
                                     cards: cardsForSummary,
                                     glossary: glossarySnapshot,
+                                    customPrompt: config.customSummaryPrompt,
+                                    thinkingEffort: config.chatGPTSummaryThinkingEffort.wireValue,
                                     initialCursor: initialWebCursor,
                                     onCursorUpdated: cursorUpdateHandler,
                                     isEgressAllowed: egressAllowedCheck

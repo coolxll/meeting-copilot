@@ -80,61 +80,57 @@ public struct PostMeetingSummarizer: Sendable {
     public static func buildSummaryPrompt(
         session: LoadedSession,
         cards: [InsightCard] = [],
-        glossary: String? = nil
+        glossary: String? = nil,
+        customPrompt: String? = nil
     ) -> String {
         let meta = session.metadata
-        let scenarioTemplate = Self.scenarioTemplate(for: meta.scenario)
+        let trimmedCustom = customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         var lines: [String] = [
-            "【会后终稿纪要生成任务】",
+            "请根据附件中的会议逐字稿，整理一份清晰、自然、易读的中文会议纪要（Markdown 格式）。",
             "- 会议主题：\(meta.title)",
-            "- 场景模式：\(meta.scenario.displayName)",
-            "- 开始时间：\(ISO8601DateFormatter().string(from: meta.startedAt))",
-            "- 附件说明：我已将本场会议的完整双轨逐字稿（含「对方」「我」与时间戳）作为 Markdown 附件上传，请严格基于附件原话生成结构化终稿纪要，禁止编造未出现的信息。",
-            "- 语音转写（ASR）容错：逐字稿为实时语音转写，可能存在同音误识或漏否定词（如 gRPC/GRC、幂等/密等、灰度/会度、异步/义务等）；请结合上下文与专有词表还原真实术语与原意，避免照搬错别字或基于误识得出错误结论。",
-            "- 严格约束：每一项核心结论、风险、承诺与 Action Item 都必须引用 `[HH:mm]` 原话时间戳证据！"
+            "- 场景：\(meta.scenario.displayName)",
+            "- 时间：\(MeetingCoding.formatDateOnly(meta.startedAt))",
+            "- 要求：忠实于会议讨论内容，不编造未提及的数字或结论；结合上下文与词表自动修正语音转写（ASR）的同音错别字；行文精炼有条理，无需在每句话后面堆砌时间戳或单独罗列原话索引。"
         ]
 
         if !meta.boundDirs.isEmpty {
-            lines.append("- 关联本地目录（首个为主目录）：\(meta.boundDirs.joined(separator: "；"))")
+            lines.append("- 关联目录：\(meta.boundDirs.joined(separator: "；"))")
         }
 
         if let normalizedGlossary = ContextPackLoader.normalizedGlossary(glossary) {
             lines.append("")
-            lines.append("【专有词表与常见 ASR 谐音纠偏】\n\(normalizedGlossary)")
+            lines.append("【专有词表与 ASR 纠偏】\n\(normalizedGlossary)")
         }
 
         if !session.bookmarks.isEmpty {
             lines.append("")
-            lines.append("【人工重点微书签（请确保在纪要中全部覆盖）】")
+            lines.append("【会中人工重点标记（请在纪要中覆盖）】")
             for bm in session.bookmarks {
                 let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: bm.offsetSec)
                 let note = bm.note.trimmingCharacters(in: .whitespacesAndNewlines)
-                lines.append("- 🔖 [\(clock)] \(note.isEmpty ? "重点标记" : note)")
+                lines.append("- [\(clock)] \(note.isEmpty ? "重点标记" : note)")
             }
         }
 
         let validCards = cards.filter { $0.feedback != .down }
         if !validCards.isEmpty {
             lines.append("")
-            lines.append("【会中侧边栏洞察与问答卡片（高价值参考，已过滤 👎）】")
+            lines.append("【会中参考要点】")
             for card in validCards {
-                let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: card.anchor.startOffsetSec)
                 let cleanBody = card.body
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .replacingOccurrences(of: "\n", with: " ")
-                let kindTag: String
-                if let priority = card.priority {
-                    kindTag = "\(card.kind.displayName)·\(priority.displayName)"
-                } else {
-                    kindTag = card.kind.displayName
-                }
-                lines.append("- [\(kindTag) | \(clock)] \(card.title)：\(cleanBody)")
+                lines.append("- \(card.title)：\(cleanBody)")
             }
         }
 
         lines.append("")
-        lines.append(scenarioTemplate)
+        if !trimmedCustom.isEmpty {
+            lines.append(trimmedCustom)
+        } else {
+            lines.append(Self.scenarioTemplate(for: meta.scenario))
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -214,6 +210,8 @@ public struct PostMeetingSummarizer: Sendable {
         obsidianIncludeRawTranscript: Bool = true,
         cards: [InsightCard] = [],
         glossary: String? = nil,
+        customPrompt: String? = nil,
+        thinkingEffort: String? = nil,
         initialCursor: CopilotThreadCursor? = nil,
         onCursorUpdated: (@Sendable (CopilotThreadCursor) async -> Void)? = nil,
         isEgressAllowed: @escaping @Sendable () async -> Bool,
@@ -241,6 +239,7 @@ public struct PostMeetingSummarizer: Sendable {
                 transcriptMD: transcriptMD,
                 cards: cards,
                 glossary: glossary,
+                customPrompt: customPrompt,
                 provider: provider,
                 backend: backend,
                 isEgressAllowed: isEgressAllowed,
@@ -254,13 +253,19 @@ public struct PostMeetingSummarizer: Sendable {
                 mimeType: "text/markdown",
                 utf8Text: transcriptMD
             )
-            let prompt = Self.buildSummaryPrompt(session: session, cards: cards, glossary: glossary)
+            let prompt = Self.buildSummaryPrompt(
+                session: session,
+                cards: cards,
+                glossary: glossary,
+                customPrompt: customPrompt
+            )
             let (text, extUrl) = try await runSinglePass(
                 sessionId: session.metadata.sessionId,
                 prompt: prompt,
                 attachment: attachment,
                 provider: provider,
                 backend: backend,
+                thinkingEffort: thinkingEffort,
                 initialCursor: initialCursor,
                 onCursorUpdated: onCursorUpdated,
                 onProgress: onProgress
@@ -340,6 +345,7 @@ public struct PostMeetingSummarizer: Sendable {
         transcriptMD: String,
         cards: [InsightCard],
         glossary: String? = nil,
+        customPrompt: String? = nil,
         provider: CopilotProviderID,
         backend: any CopilotBackend,
         isEgressAllowed: @escaping @Sendable () async -> Bool,
@@ -410,7 +416,8 @@ public struct PostMeetingSummarizer: Sendable {
             session: session,
             chunkSummaries: chunkSummaries,
             cards: cards,
-            glossary: glossary
+            glossary: glossary,
+            customPrompt: customPrompt
         )
 
         if let apiBackend = backend as? OpenAICompatibleCopilotBackend {
@@ -443,15 +450,21 @@ public struct PostMeetingSummarizer: Sendable {
         session: LoadedSession,
         chunkSummaries: [String],
         cards: [InsightCard],
-        glossary: String? = nil
+        glossary: String? = nil,
+        customPrompt: String? = nil
     ) -> String {
-        let baseHeader = Self.buildSummaryPrompt(session: session, cards: cards, glossary: glossary)
+        let baseHeader = Self.buildSummaryPrompt(
+            session: session,
+            cards: cards,
+            glossary: glossary,
+            customPrompt: customPrompt
+        )
         return """
         \(baseHeader)
 
         ---
 
-        【各分段摘要（共 \(chunkSummaries.count) 段，请去重合并为完整终稿纪要并保留 `[HH:mm]` 证据）】
+        【各分段摘要（共 \(chunkSummaries.count) 段，请去重合并为一份精炼完整的终稿纪要）】
         \(chunkSummaries.joined(separator: "\n\n"))
         """
     }
@@ -462,6 +475,7 @@ public struct PostMeetingSummarizer: Sendable {
         attachment: CopilotAttachment?,
         provider: CopilotProviderID,
         backend: any CopilotBackend,
+        thinkingEffort: String? = nil,
         initialCursor: CopilotThreadCursor? = nil,
         onCursorUpdated: (@Sendable (CopilotThreadCursor) async -> Void)? = nil,
         onProgress: (@Sendable (String) async -> Void)?
@@ -483,13 +497,25 @@ public struct PostMeetingSummarizer: Sendable {
 
         let reqId = "summary_\(UUID().uuidString.prefix(8))"
         let cursors: [CopilotProviderID: CopilotThreadCursor] = initialCursor.map { [provider: $0] } ?? [:]
-        let stream = backend.sendRequest(
-            requestId: reqId,
-            providers: [provider],
-            prompt: prompt,
-            cursors: cursors,
-            attachment: attachment
-        )
+        let stream: AsyncThrowingStream<CopilotStreamEvent, Error>
+        if let bridgeBackend = backend as? LocalCopilotBridgeServer, let thinkingEffort, !thinkingEffort.isEmpty {
+            stream = bridgeBackend.sendRequest(
+                requestId: reqId,
+                providers: [provider],
+                prompt: prompt,
+                cursors: cursors,
+                attachment: attachment,
+                thinkingEffort: thinkingEffort
+            )
+        } else {
+            stream = backend.sendRequest(
+                requestId: reqId,
+                providers: [provider],
+                prompt: prompt,
+                cursors: cursors,
+                attachment: attachment
+            )
+        }
         return try await consumeStream(stream, onCursorUpdated: onCursorUpdated, onProgress: onProgress)
     }
 
@@ -543,46 +569,41 @@ public struct PostMeetingSummarizer: Sendable {
         switch scenario {
         case .auto:
             return """
-            请按【通用会议终稿纪要】模板输出 Markdown：
-            ### 1. 核心结论（TL;DR）
-            ### 2. 关键议题与权衡
-            ### 3. 待办与责任人（表格：Owner | 事项 | 时间节点）
-            ### 4. 风险与后续跟进
-            ### 5. 原话时间戳证据索引（关键结论必须附 `[HH:mm]` 原话摘录）
+            建议按以下结构自然呈现（可根据实际内容增减，保持简洁）：
+            ## 核心结论
+            ## 关键讨论与共识
+            ## 待办事项（表格：事项 | 责任人 | 时间/备注）
+            ## 待确认与风险
             """
         case .techReview:
             return """
-            请按【技术评审终稿纪要】模板输出 Markdown：
-            ### 1. 核心架构结论（TL;DR）
-            ### 2. 方案权衡与更优解对比
-            ### 3. 关键风险、边界条件与待澄清分歧
-            ### 4. Action Items（表格：Owner | 事项 | 依赖/截止时间）
-            ### 5. 原话时间戳证据索引（关键结论必须附 `[HH:mm]` 原话摘录）
+            建议按以下结构自然呈现（可根据实际内容增减，保持简洁）：
+            ## 核心结论
+            ## 方案讨论与关键权衡
+            ## 风险、边界条件与待确认项
+            ## 下一步行动（表格：事项 | 责任人 | 备注）
             """
         case .interview:
             return """
-            请按【技术面试复盘 / 评估纪要】模板输出 Markdown（同时适用于面试官评估与候选人复盘）：
-            ### 1. 综合评估结论与核心印象（TL;DR）
-            ### 2. 核心技术问答与深挖亮点
-            ### 3. 暴露的薄弱点 / 边界盲区与待验证问题
-            ### 4. 后续建议（录用/加面维度 或 候选人复盘补强清单）
-            ### 5. 原话时间戳证据索引（关键评价必须附 `[HH:mm]` 原话摘录）
+            建议按以下结构自然呈现（保持客观简洁）：
+            ## 综合评价
+            ## 核心问答与亮点
+            ## 薄弱点与待验证问题
+            ## 后续建议
             """
         case .oneOnOne:
             return """
-            请按【1v1 / 项目同步终稿纪要】模板输出 Markdown：
-            ### 1. 核心同步结论与隐含诉求
-            ### 2. 已对齐共识与潜在风险
-            ### 3. 明确承诺与 Action Items（Owner | 事项 | 时间节点）
-            ### 4. 原话时间戳证据索引（关键承诺必须附 `[HH:mm]` 原话摘录）
+            建议按以下结构自然呈现（保持简洁）：
+            ## 核心同步结论
+            ## 共识与关注点
+            ## 后续行动（表格：事项 | 责任人 | 时间节点）
             """
         case .offline:
             return """
-            请按【线下分享 / 讨论纪要】模板输出 Markdown：
-            ### 1. 核心主题与关键论点
-            ### 2. 可复用的方法、数据与案例
-            ### 3. 启发、行动项与延伸思考
-            ### 4. 原话时间戳证据索引（关键观点必须附 `[HH:mm]` 原话摘录）
+            建议按以下结构自然呈现（保持简洁）：
+            ## 核心主题与观点
+            ## 关键方法与案例
+            ## 启发与行动项
             """
         }
     }

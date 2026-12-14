@@ -53,6 +53,7 @@ export interface ChatGptWebRequestOptions {
   websocketRequestId?: string;
   fileReference?: ChatGptWebFileReference;
   cursor?: ThreadCursor;
+  thinkingEffort?: "low" | "medium" | "high";
 }
 
 export interface ChatGptStreamLine {
@@ -70,6 +71,7 @@ export function buildChatGptWebRequest(
 ): ChatGptWebRequest {
   const conversationId = options.cursor?.conversationId?.trim() || null;
   const parentMessageId = options.cursor?.parentMessageId?.trim() || generateRequestId();
+  const systemHints = options.thinkingEffort ? ["reason"] : [];
   const metadata = options.fileReference
     ? {
         selected_all_github_repos: false,
@@ -82,9 +84,11 @@ export function buildChatGptWebRequest(
             size: options.fileReference.size,
           },
         ],
-        system_hints: [],
+        system_hints: systemHints,
       }
-    : {};
+    : systemHints.length > 0
+      ? { system_hints: systemHints }
+      : {};
 
   const body = {
     action: "next",
@@ -101,6 +105,7 @@ export function buildChatGptWebRequest(
     conversation_id: conversationId,
     timezone_offset_min: new Date().getTimezoneOffset(),
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    ...(options.thinkingEffort ? { thinking_effort: options.thinkingEffort } : {}),
     ...(options.websocketRequestId ? { websocket_request_id: options.websocketRequestId } : {}),
     force_parallel_switch: "auto",
     force_paragen: false,
@@ -389,6 +394,7 @@ export async function streamChatGptWebRpc(
       websocketRequestId,
       ...(fileReference ? { fileReference } : {}),
       ...(options.cursor ? { cursor: options.cursor } : {}),
+      ...(options.thinkingEffort ? { thinkingEffort: options.thinkingEffort } : {}),
     });
     const response = await fetch(request.url, { ...request.init, signal, headers: authHeaders });
     if (response.status === 401 || response.status === 403) {

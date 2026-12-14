@@ -482,13 +482,23 @@ struct PostMeetingSummarizerTests {
             cards: cards,
             glossary: glossary
         )
-        #expect(singlePrompt.contains("语音转写（ASR）容错"))
-        #expect(singlePrompt.contains("【专有词表与常见 ASR 谐音纠偏】"))
+        #expect(singlePrompt.contains("语音转写（ASR）"))
+        #expect(singlePrompt.contains("【专有词表与 ASR 纠偏】"))
         #expect(singlePrompt.contains("gRPC = 高性能 RPC 框架（ASR常误识为GRC）"))
         #expect(singlePrompt.contains("灰度 = 金丝雀灰度发布（ASR常误识为会度）"))
-        #expect(singlePrompt.contains("[注意·P0 阻断 | "))
-        #expect(singlePrompt.contains("[注意·P1 关注 | "))
-        #expect(singlePrompt.contains("[概念 | "))
+        #expect(singlePrompt.contains("鉴权中间件绕过越权风险"))
+        #expect(singlePrompt.contains("监控告警口径待对齐"))
+        #expect(singlePrompt.contains("幂等键"))
+
+        // Custom prompt override replaces default scenario template while keeping glossary & cards
+        let customPrompt = PostMeetingSummarizer.buildSummaryPrompt(
+            session: loaded,
+            cards: cards,
+            glossary: glossary,
+            customPrompt: "请仅用 3 条要点总结本次会议。"
+        )
+        #expect(customPrompt.contains("请仅用 3 条要点总结本次会议。"))
+        #expect(customPrompt.contains("gRPC = 高性能 RPC 框架（ASR常误识为GRC）"))
 
         // 2. Chunked API summary passes ASR tolerance + glossary into EVERY chunk prompt AND final merge prompt
         let backend = RecordingSummaryBackend()
@@ -512,10 +522,10 @@ struct PostMeetingSummarizerTests {
             #expect(chunkCall.prompt.contains("gRPC = 高性能 RPC 框架（ASR常误识为GRC）"))
         }
         let mergePrompt = calls.last?.prompt ?? ""
-        #expect(mergePrompt.contains("语音转写（ASR）容错"))
-        #expect(mergePrompt.contains("【专有词表与常见 ASR 谐音纠偏】"))
+        #expect(mergePrompt.contains("语音转写（ASR）"))
+        #expect(mergePrompt.contains("【专有词表与 ASR 纠偏】"))
         #expect(mergePrompt.contains("灰度 = 金丝雀灰度发布（ASR常误识为会度）"))
-        #expect(mergePrompt.contains("[注意·P0 阻断 | "))
-        #expect(mergePrompt.contains("[注意·P1 关注 | "))
+        #expect(mergePrompt.contains("鉴权中间件绕过越权风险"))
+        #expect(mergePrompt.contains("监控告警口径待对齐"))
     }
 }

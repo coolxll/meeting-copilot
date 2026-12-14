@@ -566,6 +566,24 @@ public actor LocalCopilotBridgeServer: CopilotBackend {
         cursors: [CopilotProviderID: CopilotThreadCursor],
         attachment: CopilotAttachment? = nil
     ) -> AsyncThrowingStream<CopilotStreamEvent, Error> {
+        sendRequest(
+            requestId: requestId,
+            providers: providers,
+            prompt: prompt,
+            cursors: cursors,
+            attachment: attachment,
+            thinkingEffort: nil
+        )
+    }
+
+    public nonisolated func sendRequest(
+        requestId: String,
+        providers: [CopilotProviderID],
+        prompt: String,
+        cursors: [CopilotProviderID: CopilotThreadCursor],
+        attachment: CopilotAttachment? = nil,
+        thinkingEffort: String?
+    ) -> AsyncThrowingStream<CopilotStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let reqId = requestId.isEmpty ? "req_\(UUID().uuidString.prefix(8))" : requestId
             Task {
@@ -575,6 +593,7 @@ public actor LocalCopilotBridgeServer: CopilotBackend {
                     prompt: prompt,
                     cursors: cursors,
                     attachment: attachment,
+                    thinkingEffort: thinkingEffort,
                     continuation: continuation
                 )
             }
@@ -724,6 +743,7 @@ public actor LocalCopilotBridgeServer: CopilotBackend {
         prompt: String,
         cursors: [CopilotProviderID: CopilotThreadCursor],
         attachment: CopilotAttachment?,
+        thinkingEffort: String? = nil,
         continuation: AsyncThrowingStream<CopilotStreamEvent, Error>.Continuation
     ) {
         if cancelledRequestIds.remove(requestId) != nil || Task.isCancelled {
@@ -748,6 +768,7 @@ public actor LocalCopilotBridgeServer: CopilotBackend {
             let prompt: String
             let cursors: [String: CopilotThreadCursor]
             let attachment: CopilotAttachment?
+            let thinkingEffort: String?
         }
 
         var stringCursors: [String: CopilotThreadCursor] = [:]
@@ -755,12 +776,14 @@ public actor LocalCopilotBridgeServer: CopilotBackend {
             stringCursors[provider.rawValue] = cursor
         }
 
+        let cleanEffort = thinkingEffort?.trimmingCharacters(in: .whitespacesAndNewlines)
         let envelope = OutgoingRequest(
             requestId: requestId,
             providers: webProviders.map(\.rawValue),
             prompt: prompt,
             cursors: stringCursors,
-            attachment: attachment
+            attachment: attachment,
+            thinkingEffort: (cleanEffort?.isEmpty == false) ? cleanEffort : nil
         )
 
         let payloadData: Data
