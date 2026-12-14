@@ -3288,12 +3288,22 @@ extension MeetingCoordinator {
             imageAttachment = nil
         }
 
+        let savedCursors: [CopilotProviderID: CopilotThreadCursor]
+        if let sid = sessionId {
+            savedCursors = await copilotSessionManager.savedCursors(
+                for: sid,
+                providers: providers,
+                role: .qa
+            )
+        } else {
+            savedCursors = [:]
+        }
         let combinedPrompt = "\(systemPrompt)\n\n\(userPrompt)"
         let stream = bridge.sendRequest(
             requestId: reqId,
             providers: providers,
             prompt: combinedPrompt,
-            cursors: [:],
+            cursors: savedCursors,
             attachment: imageAttachment
         )
 
@@ -3325,11 +3335,20 @@ extension MeetingCoordinator {
                     resp.isStreaming = true
                     card.responses[provider] = resp
                     liveQACard = card
-                case .completed(let provider, let fullText, _, let url):
+                case .completed(let provider, let fullText, let cursor, let url):
+                    if let sid = sessionId {
+                        await copilotSessionManager.saveCursor(
+                            cursor,
+                            sessionId: sid,
+                            provider: provider,
+                            role: .qa
+                        )
+                    }
                     var resp = card.responses[provider] ?? CopilotProviderResponse(provider: provider)
                     resp.text = fullText
                     resp.isStreaming = false
-                    if let url, !url.isEmpty { resp.externalUrl = url }
+                    let resolvedURL = url ?? cursor.externalUrl
+                    if let resolvedURL, !resolvedURL.isEmpty { resp.externalUrl = resolvedURL }
                     card.responses[provider] = resp
                     liveQACard = card
                 case .failed(let provider, let message):

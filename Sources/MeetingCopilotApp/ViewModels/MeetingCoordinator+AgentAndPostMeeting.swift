@@ -431,6 +431,16 @@ extension MeetingCoordinator {
 
         let result: PostMeetingSummaryResult
 
+        let initialWebCursor: CopilotThreadCursor? = provider.isWebBridgeProvider
+            ? await copilotSessionManager.savedCursors(for: targetSessionId, providers: [provider], role: .qa)[provider]
+            : nil
+        let sessionMgrForCursor = copilotSessionManager
+        let cursorUpdateHandler: (@Sendable (CopilotThreadCursor) async -> Void)? = provider.isWebBridgeProvider
+            ? { @Sendable cursor in
+                await sessionMgrForCursor.saveCursor(cursor, sessionId: targetSessionId, provider: provider, role: .qa)
+            }
+            : nil
+
         do {
             result = try await summarizer.generateAndArchive(
                 session: freshSession,
@@ -442,6 +452,8 @@ extension MeetingCoordinator {
                 obsidianIncludeRawTranscript: config.obsidianIncludeRawTranscript,
                 cards: cardsForSummary,
                 glossary: config.domainGlossary,
+                initialCursor: initialWebCursor,
+                onCursorUpdated: cursorUpdateHandler,
                 isEgressAllowed: egressAllowedCheck,
                 onProgress: { [weak self] partialText in
                     await MainActor.run {
@@ -1098,6 +1110,15 @@ extension MeetingCoordinator {
 
                         var historicalResult: PostMeetingSummaryResult?
                         var historicalError: Error?
+                        let initialWebCursor: CopilotThreadCursor? = provider.isWebBridgeProvider
+                            ? await copilotSessionManager.savedCursors(for: sessionId, providers: [provider], role: .qa)[provider]
+                            : nil
+                        let sessionMgrForCursor = copilotSessionManager
+                        let cursorUpdateHandler: (@Sendable (CopilotThreadCursor) async -> Void)? = provider.isWebBridgeProvider
+                            ? { @Sendable cursor in
+                                await sessionMgrForCursor.saveCursor(cursor, sessionId: sessionId, provider: provider, role: .qa)
+                            }
+                            : nil
                         let exportTask = Task { @MainActor in
                             do {
                                 historicalResult = try await summarizerRef.generateAndArchive(
@@ -1110,6 +1131,8 @@ extension MeetingCoordinator {
                                     obsidianIncludeRawTranscript: config.obsidianIncludeRawTranscript,
                                     cards: cardsForSummary,
                                     glossary: glossarySnapshot,
+                                    initialCursor: initialWebCursor,
+                                    onCursorUpdated: cursorUpdateHandler,
                                     isEgressAllowed: egressAllowedCheck
                                 )
                             } catch {

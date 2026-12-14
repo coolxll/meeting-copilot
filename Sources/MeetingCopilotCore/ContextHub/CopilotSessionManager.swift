@@ -382,6 +382,62 @@ public actor CopilotSessionManager {
         return Self.resolveThreadState(from: threads.threads, provider: provider, role: role)
     }
 
+    /// Loads persisted per-meeting cursors for the given providers & thread role so all Web Bridge
+    /// turns (live QA, tactical recipes, and post-meeting summary) within one meeting reuse the same
+    /// upstream ChatGPT/Gemini/DeepSeek/Kimi conversation thread.
+    public func savedCursors(
+        for sessionId: String,
+        providers: [CopilotProviderID],
+        role: CopilotThreadRole = .qa
+    ) async -> [CopilotProviderID: CopilotThreadCursor] {
+        let persisted = await loadThreads(for: sessionId)
+        var result: [CopilotProviderID: CopilotThreadCursor] = [:]
+        for provider in providers {
+            let state = Self.resolveThreadState(from: persisted.threads, provider: provider, role: role)
+            if let cursor = state.cursor {
+                result[provider] = cursor
+            }
+        }
+        return result
+    }
+
+    /// Persists an updated upstream conversation cursor for a meeting/provider without altering
+    /// incremental transcript watermarks.
+    public func saveCursor(
+        _ cursor: CopilotThreadCursor,
+        sessionId: String,
+        provider: CopilotProviderID,
+        role: CopilotThreadRole = .qa
+    ) async {
+        let hasUsableToken = (cursor.conversationId?.isEmpty == false)
+            || (cursor.parentMessageId?.isEmpty == false)
+            || (cursor.responseId?.isEmpty == false)
+            || (cursor.choiceId?.isEmpty == false)
+            || (cursor.externalUrl?.isEmpty == false)
+        guard hasUsableToken else { return }
+
+        var persisted = await loadThreads(for: sessionId)
+        let key = Self.threadKey(provider: provider, role: role)
+        var state = Self.resolveThreadState(from: persisted.threads, provider: provider, role: role)
+        state.cursor = CopilotThreadCursor(
+            provider: provider,
+            conversationId: cursor.conversationId ?? state.cursor?.conversationId,
+            parentMessageId: cursor.parentMessageId ?? state.cursor?.parentMessageId,
+            responseId: cursor.responseId ?? state.cursor?.responseId,
+            choiceId: cursor.choiceId ?? state.cursor?.choiceId,
+            externalUrl: cursor.externalUrl ?? state.cursor?.externalUrl
+        )
+        state.bootstrapped = true
+        state.updatedAt = Date()
+        persisted.threads[key] = state
+        if role == .qa {
+            persisted.threads.removeValue(forKey: provider.rawValue)
+        }
+        persisted.updatedAt = Date()
+        cache[sessionId] = persisted
+        try? await persist(persisted)
+    }
+
     public func resetThread(
         sessionId: String,
         provider: CopilotProviderID,

@@ -214,6 +214,8 @@ public struct PostMeetingSummarizer: Sendable {
         obsidianIncludeRawTranscript: Bool = true,
         cards: [InsightCard] = [],
         glossary: String? = nil,
+        initialCursor: CopilotThreadCursor? = nil,
+        onCursorUpdated: (@Sendable (CopilotThreadCursor) async -> Void)? = nil,
         isEgressAllowed: @escaping @Sendable () async -> Bool,
         onProgress: (@Sendable (String) async -> Void)? = nil
     ) async throws -> PostMeetingSummaryResult {
@@ -259,6 +261,8 @@ public struct PostMeetingSummarizer: Sendable {
                 attachment: attachment,
                 provider: provider,
                 backend: backend,
+                initialCursor: initialCursor,
+                onCursorUpdated: onCursorUpdated,
                 onProgress: onProgress
             )
             finalSummaryText = text
@@ -458,6 +462,8 @@ public struct PostMeetingSummarizer: Sendable {
         attachment: CopilotAttachment?,
         provider: CopilotProviderID,
         backend: any CopilotBackend,
+        initialCursor: CopilotThreadCursor? = nil,
+        onCursorUpdated: (@Sendable (CopilotThreadCursor) async -> Void)? = nil,
         onProgress: (@Sendable (String) async -> Void)?
     ) async throws -> (text: String, externalUrl: String?) {
         if let apiBackend = backend as? OpenAICompatibleCopilotBackend, provider == .openaiCompatible {
@@ -472,22 +478,24 @@ public struct PostMeetingSummarizer: Sendable {
                 sessionId: sessionId,
                 provider: provider
             )
-            return try await consumeStream(stream, onProgress: onProgress)
+            return try await consumeStream(stream, onCursorUpdated: onCursorUpdated, onProgress: onProgress)
         }
 
         let reqId = "summary_\(UUID().uuidString.prefix(8))"
+        let cursors: [CopilotProviderID: CopilotThreadCursor] = initialCursor.map { [provider: $0] } ?? [:]
         let stream = backend.sendRequest(
             requestId: reqId,
             providers: [provider],
             prompt: prompt,
-            cursors: [:],
+            cursors: cursors,
             attachment: attachment
         )
-        return try await consumeStream(stream, onProgress: onProgress)
+        return try await consumeStream(stream, onCursorUpdated: onCursorUpdated, onProgress: onProgress)
     }
 
     private func consumeStream(
         _ stream: AsyncThrowingStream<CopilotStreamEvent, Error>,
+        onCursorUpdated: (@Sendable (CopilotThreadCursor) async -> Void)? = nil,
         onProgress: (@Sendable (String) async -> Void)?
     ) async throws -> (text: String, externalUrl: String?) {
         var finalText = ""
@@ -509,6 +517,7 @@ public struct PostMeetingSummarizer: Sendable {
                 didComplete = true
                 finalText = fullText
                 externalUrl = url ?? cursor.externalUrl ?? externalUrl
+                if let onCursorUpdated { await onCursorUpdated(cursor) }
                 if let onProgress { await onProgress(fullText) }
             case .failed(_, let message):
                 providerError = message
