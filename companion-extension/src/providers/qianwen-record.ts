@@ -15,6 +15,7 @@ export const QIANWEN_HOME_URL = "https://www.qianwen.com/";
 export const QIANWEN_SPACE_URL = "https://www.qianwen.com/chat/my-space";
 export const QIANWEN_AUTH_COOKIE_NAME = "tongyi_sso_ticket_hash";
 export const QIANWEN_FETCH_TIMEOUT_MS = 40_000;
+export const QIANWEN_CHAT_BIND_TIMEOUT_MS = 10_000;
 export const QIANWEN_MANAGED_TAB_STORAGE_KEY = "mc_qianwen_managed_tab_id";
 export const QIANWEN_MANAGED_TAB_LAST_USED_KEY = "mc_qianwen_managed_tab_last_used_at";
 export const QIANWEN_HELPER_TAB_IDLE_MS = 5 * 60 * 1000;
@@ -25,6 +26,7 @@ export const QIANWEN_HOST_PERMISSIONS = [
   "https://workspace-res.qianwen.com/*",
   "https://sec.qianwen.com/*",
   "https://aide.qianwen.com/*",
+  "https://chat2.qianwen.com/*",
 ] as const;
 
 export interface QianwenNoteApiOptions {
@@ -511,6 +513,37 @@ async function resolveNoteIdViaListRecords(
   }
 }
 
+async function tryBindMinutesToChatSession(
+  action: "ticket_finish" | "offline_start",
+  rpc: QianwenPageEvaluator,
+  params: { minutesId: string; noteId: string; title?: string; durationSec?: number },
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!rpc.bindMinutesToChatSession) {
+    return;
+  }
+  try {
+    const bindResult = await rpc.bindMinutesToChatSession(params);
+    if (bindResult && !bindResult.ok) {
+      console.warn("[qianwen-record] bindMinutesToChatSession failed", {
+        action,
+        minutesId: params.minutesId,
+        httpStatus: bindResult.httpStatus,
+        error: bindResult.error,
+      });
+    }
+  } catch (error) {
+    if (signal?.aborted) {
+      throw error;
+    }
+    console.warn("[qianwen-record] bindMinutesToChatSession threw", {
+      action,
+      minutesId: params.minutesId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 export async function handleQianwenRpcAction(
   action: QianwenRpcAction,
   payload: Record<string, unknown>,
@@ -662,15 +695,19 @@ export async function handleQianwenRpcAction(
         }
 
         // Bind the finished recording to a Qianwen Chat session so it opens directly from Qianwen Space.
-        if (rpc.bindMinutesToChatSession) {
-          await rpc
-            .bindMinutesToChatSession({
+        const skipChatBind = payload.skipChatBind === true || payload.skip_chat_bind === true;
+        if (!skipChatBind && rpc.bindMinutesToChatSession) {
+          await tryBindMinutesToChatSession(
+            "ticket_finish",
+            rpc,
+            {
               minutesId,
               noteId,
               title,
               durationSec: Math.round(audioDurationMs / 1000),
-            })
-            .catch(() => undefined);
+            },
+            signal,
+          );
         }
 
         return { status: "finished" };
@@ -1022,15 +1059,35 @@ export async function handleQianwenRpcAction(
             .catch(() => undefined);
         }
 
-        if (rpc.bindMinutesToChatSession) {
-          await rpc
-            .bindMinutesToChatSession({
+        const skipChatBind = payload.skipChatBind === true || payload.skip_chat_bind === true;
+        if (!skipChatBind && rpc.bindMinutesToChatSession) {
+          const rawDurationMs = firstFiniteNumber(
+            payload.durationMs,
+            payload.duration_ms,
+            payload.audio_duration_ms,
+          );
+          const rawDurationSec = firstFiniteNumber(
+            payload.durationSec,
+            payload.duration,
+            payload.duration_sec,
+          );
+          const durationSec =
+            rawDurationMs !== undefined
+              ? Math.max(0, Math.round(rawDurationMs / 1000))
+              : rawDurationSec !== undefined
+                ? Math.max(0, Math.round(rawDurationSec))
+                : 0;
+          await tryBindMinutesToChatSession(
+            "offline_start",
+            rpc,
+            {
               minutesId,
               noteId,
               title,
-              durationSec: 0,
-            })
-            .catch(() => undefined);
+              durationSec,
+            },
+            signal,
+          );
         }
 
         return {
@@ -1286,7 +1343,7 @@ async function executeCallInTab<T>(
   const runtimeArgs: QianwenMainWorldRuntimeArgs = {
     cancelEventName,
     lockName: QIANWEN_BAXIA_LOCK_NAME,
-    timeoutMs: QIANWEN_FETCH_TIMEOUT_MS,
+    timeoutMs: call.kind === "bind_minutes_chat" ? QIANWEN_CHAT_BIND_TIMEOUT_MS : QIANWEN_FETCH_TIMEOUT_MS,
     serverTimeOffset: serverTimeOffsetRef?.value ?? null,
   };
   const onAbort = () => {
@@ -2003,6 +2060,7 @@ export async function runInQianwenMainWorld(
       const refreshSaltPool = async (
         parsed: BaxiaStoragePayload,
         sceneName: string,
+        fetchTimeoutMs = requestTimeoutMs,
       ): Promise<BaxiaStoragePayload> => {
         const base = parsed.scene_list?.qwen_web;
         if (!base?.["eo-clt-dvidn"] || !base?.["eo-clt-actkn"]) return parsed;
@@ -2033,6 +2091,7 @@ export async function runInQianwenMainWorld(
             credentials: "include",
             headers,
           },
+          fetchTimeoutMs,
         );
         const body = (await resp.json()) as {
           status?: number;
@@ -2078,6 +2137,7 @@ export async function runInQianwenMainWorld(
 
       const acquireSalt = async (
         sceneName: string,
+        fetchTimeoutMs = requestTimeoutMs,
       ): Promise<{ dvidn: string; snver: string; actkn: string; sacsft: string }> =>
         withSaltLock(async () => {
           if (cancelController.signal.aborted) {
@@ -2095,7 +2155,7 @@ export async function runInQianwenMainWorld(
           const missingDedicatedScene = !parsed.scene_list?.[sceneName];
           if (missingDedicatedScene || pool.length <= 20 || nearExpire) {
             try {
-              parsed = await refreshSaltPool(parsed, sceneName);
+              parsed = await refreshSaltPool(parsed, sceneName, fetchTimeoutMs);
               base = parsed.scene_list?.qwen_web;
               scene = parsed.scene_list?.[sceneName] || base;
             } catch (error) {
@@ -2124,8 +2184,9 @@ export async function runInQianwenMainWorld(
         sceneName: string,
         signedObj: Record<string, string | number | boolean>,
         bodyStr?: string,
+        fetchTimeoutMs = requestTimeoutMs,
       ): Promise<Record<string, string>> => {
-        const { dvidn, snver, actkn, sacsft } = await acquireSalt(sceneName);
+        const { dvidn, snver, actkn, sacsft } = await acquireSalt(sceneName, fetchTimeoutMs);
         const kp = readCookie("tongyi_sso_ticket_hash");
         const reqt = String(await getServerTimeMs());
         const reqKeys = Object.keys(signedObj).join(",");
@@ -2354,85 +2415,245 @@ export async function runInQianwenMainWorld(
         if (!params.minutesId || !params.noteId) {
           return { ok: false, error: "MISSING_IDS" };
         }
-        const randHex32 = () =>
-          Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
-        const nonce = Array(11)
-          .fill("")
-          .map(() => "0123456789abcdefghijklmnopqrstuvwxyz"[Math.floor(36 * Math.random())])
-          .join("");
-        const sessionId = randHex32();
-        const reqId = randHex32();
-        const queryObj: Record<string, string | number | boolean> = {
-          biz_id: "ai_qwen",
-          chat_client: "h5",
-          device: "pc",
-          fr: "pc",
-          pr: "qwen",
-          ut: getUt(),
-          la: (typeof navigator !== "undefined" && navigator.language) || "zh-CN",
-          tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai",
-          wv: "4.18.7",
-          tq: "SD",
-          ve: "4.18.7",
-          nonce,
-          timestamp: String(Date.now()),
+        if (cancelController.signal.aborted) {
+          throw cancelController.signal.reason ?? new DOMException("Aborted", "AbortError");
+        }
+
+        const bindTimeoutMs = Math.min(requestTimeoutMs, 10_000);
+        const bindController = new AbortController();
+        let timedOut = false;
+        let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+        let readerCancelPromise: Promise<unknown> | null = null;
+        let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const cancelReaderOnce = (reader: ReadableStreamDefaultReader<Uint8Array>): Promise<unknown> => {
+          if (!readerCancelPromise) {
+            readerCancelPromise = Promise.resolve()
+              .then(() => reader.cancel())
+              .catch(() => undefined);
+          }
+          return readerCancelPromise;
         };
-        const cleanTitle = String(params.title || "").trim() || "录音纪要";
-        const safeDuration = Math.max(0, Math.round(Number(params.durationSec) || 0));
-        const bodyStr = JSON.stringify({
-          ai_tool_scene: "ai_minutes",
-          deep_search: "0",
-          chat_mode: "quick",
-          req_id: reqId,
-          model: "tongyi-qwen37-max-model",
-          scene: "chat",
-          session_id: sessionId,
-          sub_scene: "chat",
-          temporary: false,
-          biz_data: JSON.stringify({
-            minutes_id: params.minutesId,
-            note_id: params.noteId,
-            duration: safeDuration,
-          }),
-          messages: [
-            { content: "录音纪要：" + cleanTitle, mime_type: "ref_audio/record", meta_data: {} },
-            { content: "帮我总结录音内容", mime_type: "text/plain", meta_data: {} },
-          ],
-        });
-        const secHeaders = await buildBaxiaHeaders("qwen_chat", queryObj, bodyStr);
-        const qs = new URLSearchParams();
-        for (const [k, v] of Object.entries(queryObj)) qs.set(k, String(v));
-        const resp = await fetchWithTimeout("https://chat2.qianwen.com/api/v2/chat?" + qs.toString(), {
-          method: "POST",
-          credentials: "include",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "text/event-stream",
-            "x-platform": "pc_tongyi",
-            ...secHeaders,
-          },
-          body: bodyStr,
-        });
-        if (!resp.ok) {
-          return { ok: false, httpStatus: resp.status };
+
+        const onBindAbort = () => {
+          if (activeReader) {
+            void cancelReaderOnce(activeReader);
+          }
+        };
+        bindController.signal.addEventListener("abort", onBindAbort, { once: true });
+
+        const onParentCancel = () => {
+          if (!bindController.signal.aborted) {
+            bindController.abort(cancelController.signal.reason ?? new DOMException("Aborted", "AbortError"));
+          }
+        };
+        if (cancelController.signal.aborted) {
+          onParentCancel();
+        } else {
+          cancelController.signal.addEventListener("abort", onParentCancel, { once: true });
         }
-        if (resp.body) {
-          const reader = resp.body.getReader();
-          const dec = new TextDecoder();
+
+        timeoutTimer = setTimeout(() => {
+          timedOut = true;
+          if (!bindController.signal.aborted) {
+            bindController.abort(new DOMException("Timeout", "TimeoutError"));
+          }
+        }, bindTimeoutMs);
+
+        try {
+          const randHex32 = () =>
+            Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+          const nonce = Array(11)
+            .fill("")
+            .map(() => "0123456789abcdefghijklmnopqrstuvwxyz"[Math.floor(36 * Math.random())])
+            .join("");
+          const sessionId = randHex32();
+          const reqId = randHex32();
+          const queryObj: Record<string, string | number | boolean> = {
+            biz_id: "ai_qwen",
+            chat_client: "h5",
+            device: "pc",
+            fr: "pc",
+            pr: "qwen",
+            ut: getUt(),
+            la: (typeof navigator !== "undefined" && navigator.language) || "zh-CN",
+            tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai",
+            wv: "4.18.7",
+            tq: "SD",
+            ve: "4.18.7",
+            nonce,
+            timestamp: String(Date.now()),
+          };
+          const trimmedTitle = String(params.title || "").trim();
+          const recordLabel = trimmedTitle ? "录音纪要：" + trimmedTitle : "录音纪要";
+          const safeDuration = Math.max(0, Math.round(Number(params.durationSec) || 0));
+          const bodyStr = JSON.stringify({
+            ai_tool_scene: "ai_minutes",
+            deep_search: "0",
+            chat_mode: "quick",
+            req_id: reqId,
+            model: "tongyi-qwen37-max-model",
+            scene: "chat",
+            session_id: sessionId,
+            sub_scene: "chat",
+            temporary: false,
+            biz_data: JSON.stringify({
+              minutes_id: params.minutesId,
+              note_id: params.noteId,
+              duration: safeDuration,
+            }),
+            messages: [
+              { content: recordLabel, mime_type: "ref_audio/record", meta_data: {} },
+              { content: "帮我总结录音内容", mime_type: "text/plain", meta_data: {} },
+            ],
+          });
+
+          const secHeaders = await buildBaxiaHeaders("qwen_chat", queryObj, bodyStr, bindTimeoutMs);
+          if (cancelController.signal.aborted) {
+            throw cancelController.signal.reason ?? new DOMException("Aborted", "AbortError");
+          }
+          if (timedOut || bindController.signal.aborted) {
+            return { ok: false, error: "CHAT_BIND_TIMEOUT" };
+          }
+
+          const qs = new URLSearchParams();
+          for (const [k, v] of Object.entries(queryObj)) qs.set(k, String(v));
+          const resp = await fetch("https://chat2.qianwen.com/api/v2/chat?" + qs.toString(), {
+            method: "POST",
+            credentials: "include",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "text/event-stream",
+              "x-platform": "pc_tongyi",
+              ...secHeaders,
+            },
+            body: bodyStr,
+            signal: bindController.signal,
+          });
+          if (!resp.ok) {
+            await resp.body?.cancel?.().catch(() => undefined);
+            return { ok: false, httpStatus: resp.status, error: "HTTP_" + resp.status };
+          }
+
+          const contentType = (resp.headers?.get?.("content-type") || "").toLowerCase();
+          const isJsonContentType = contentType.includes("application/json");
           let buf = "";
-          for (let i = 0; i < 8; i += 1) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buf += dec.decode(value, { stream: true });
-            if (buf.includes("event:complete") || buf.length > 1500) break;
+          if (resp.body) {
+            const reader = resp.body.getReader();
+            activeReader = reader;
+            const dec = new TextDecoder();
+            const readWithAbort = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+              if (bindController.signal.aborted) {
+                return Promise.reject(bindController.signal.reason ?? new DOMException("Aborted", "AbortError"));
+              }
+              return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+                const onAbort = () => {
+                  reject(bindController.signal.reason ?? new DOMException("Aborted", "AbortError"));
+                };
+                bindController.signal.addEventListener("abort", onAbort, { once: true });
+                reader.read().then(
+                  (res) => {
+                    bindController.signal.removeEventListener("abort", onAbort);
+                    resolve(res);
+                  },
+                  (err) => {
+                    bindController.signal.removeEventListener("abort", onAbort);
+                    reject(err);
+                  },
+                );
+              });
+            };
+            try {
+              for (let i = 0; i < 8; i += 1) {
+                if (bindController.signal.aborted) {
+                  break;
+                }
+                const { done, value } = await readWithAbort();
+                if (done) break;
+                if (value) {
+                  buf += dec.decode(value, { stream: true });
+                }
+                if (isJsonContentType) {
+                  if (buf.length > 65_536) break;
+                } else if (
+                  buf.includes("event:complete")
+                  || /(?:^|\r?\n)event:\s*error\r?\n/i.test(buf)
+                  || buf.length > 1500
+                ) {
+                  break;
+                }
+              }
+              buf += dec.decode();
+            } finally {
+              activeReader = null;
+              await cancelReaderOnce(reader);
+            }
+          } else {
+            buf = await resp.text().catch(() => "");
           }
-          try {
-            reader.cancel();
-          } catch {
-            // ignore
+
+          if (cancelController.signal.aborted) {
+            throw cancelController.signal.reason ?? new DOMException("Aborted", "AbortError");
           }
+          if (timedOut || bindController.signal.aborted) {
+            return { ok: false, error: "CHAT_BIND_TIMEOUT" };
+          }
+
+          const trimmed = buf.trim();
+          if (
+            isJsonContentType
+            || (trimmed.startsWith("{") && trimmed.endsWith("}"))
+          ) {
+            try {
+              const parsed = JSON.parse(trimmed) as {
+                success?: unknown;
+                status?: unknown;
+                errorCode?: unknown;
+                errorMsg?: unknown;
+                msg?: unknown;
+                message?: unknown;
+              };
+              if (
+                parsed
+                && typeof parsed === "object"
+                && (parsed.success === false
+                  || (typeof parsed.status === "number" && parsed.status !== 0)
+                  || (typeof parsed.errorCode === "string" && parsed.errorCode.trim().length > 0))
+              ) {
+                const errDetail =
+                  (typeof parsed.errorMsg === "string" && parsed.errorMsg.trim())
+                  || (typeof parsed.msg === "string" && parsed.msg.trim())
+                  || (typeof parsed.message === "string" && parsed.message.trim())
+                  || (typeof parsed.errorCode === "string" && parsed.errorCode.trim())
+                  || "CHAT_BIND_JSON_ERROR";
+                return { ok: false, httpStatus: resp.status, error: errDetail };
+              }
+            } catch {
+              // Not valid JSON (e.g. partial SSE/text); fall through to SSE checks.
+            }
+          }
+
+          if (/(?:^|\r?\n)event:\s*error(?:\r?\n|$)/i.test(buf)) {
+            return { ok: false, httpStatus: resp.status, error: "CHAT_BIND_SSE_ERROR" };
+          }
+
+          return { ok: true, httpStatus: resp.status, sessionId, reqId };
+        } catch (err) {
+          if (cancelController.signal.aborted) {
+            throw err;
+          }
+          if (timedOut || (err instanceof Error && err.name === "TimeoutError")) {
+            return { ok: false, error: "CHAT_BIND_TIMEOUT" };
+          }
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        } finally {
+          if (timeoutTimer !== null) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+          }
+          cancelController.signal.removeEventListener("abort", onParentCancel);
+          bindController.signal.removeEventListener("abort", onBindAbort);
         }
-        return { ok: true, httpStatus: resp.status, sessionId, reqId };
       };
 
       if (call.kind === "check_baxia") {

@@ -565,6 +565,7 @@ public struct BridgeQianwenRecordProvider: ResumableOfflineTranscriptionProvidin
     private let partSizeBytes: Int
     private let pollIntervalSeconds: TimeInterval
     private let rpcTimeoutSeconds: TimeInterval
+    private let skipChatBindProvider: @Sendable () -> Bool
 
     public init(
         bridge: any QianwenRPCTransport,
@@ -572,7 +573,8 @@ public struct BridgeQianwenRecordProvider: ResumableOfflineTranscriptionProvidin
         multipartThresholdBytes: Int = BridgeQianwenRecordProvider.defaultMultipartThresholdBytes,
         partSizeBytes: Int = BridgeQianwenRecordProvider.defaultPartSizeBytes,
         pollIntervalSeconds: TimeInterval = 3.0,
-        rpcTimeoutSeconds: TimeInterval = 45.0
+        rpcTimeoutSeconds: TimeInterval = 45.0,
+        skipChatBindProvider: @escaping @Sendable () -> Bool = { false }
     ) {
         self.bridge = bridge
         self.ossUploader = ossUploader
@@ -580,6 +582,7 @@ public struct BridgeQianwenRecordProvider: ResumableOfflineTranscriptionProvidin
         self.partSizeBytes = max(1, partSizeBytes)
         self.pollIntervalSeconds = max(0.01, pollIntervalSeconds)
         self.rpcTimeoutSeconds = max(1.0, rpcTimeoutSeconds)
+        self.skipChatBindProvider = skipChatBindProvider
     }
 
     public func mintTickets(count: Int, title: String) async throws -> [TingwuSessionTicket] {
@@ -639,6 +642,9 @@ public struct BridgeQianwenRecordProvider: ResumableOfflineTranscriptionProvidin
         ]
         if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             payload["title"] = .string(title)
+        }
+        if skipChatBindProvider() {
+            payload["skip_chat_bind"] = .bool(true)
         }
         _ = try await bridge.sendQianwenRPC(
             action: "ticket_finish",
@@ -721,12 +727,16 @@ public struct BridgeQianwenRecordProvider: ResumableOfflineTranscriptionProvidin
 
         try Task.checkCancellation()
         await onProgress?("正在创建千问离线精转任务…")
+        var startPayload: [String: JSONValue] = [
+            "backup_audio_url": .string(audioUrl),
+            "title": .string(title)
+        ]
+        if skipChatBindProvider() {
+            startPayload["skip_chat_bind"] = .bool(true)
+        }
         let startResult = try await bridge.sendQianwenRPC(
             action: "offline_start",
-            payload: [
-                "backup_audio_url": .string(audioUrl),
-                "title": .string(title)
-            ],
+            payload: startPayload,
             timeoutSeconds: rpcTimeoutSeconds
         )
         let startObj = startResult.objectValue ?? [:]
@@ -1792,11 +1802,16 @@ public struct CompositeQianwenRecordProvider: ResumableOfflineTranscriptionProvi
         source: TingwuTicketSourceKind,
         bridge: (any QianwenRPCTransport)? = nil,
         ossUploader: any OSSBinaryUploading = URLSessionOSSUploader(),
-        opencliProvider: any TingwuTicketProviding = OpenCLIQianwenRecordProvider()
+        opencliProvider: any TingwuTicketProviding = OpenCLIQianwenRecordProvider(),
+        skipChatBindProvider: @escaping @Sendable () -> Bool = { false }
     ) {
         self.sourceProvider = { source }
         if let bridge {
-            self.bridgeProvider = BridgeQianwenRecordProvider(bridge: bridge, ossUploader: ossUploader)
+            self.bridgeProvider = BridgeQianwenRecordProvider(
+                bridge: bridge,
+                ossUploader: ossUploader,
+                skipChatBindProvider: skipChatBindProvider
+            )
             self.isBridgeReadyCheck = { await bridge.isQianwenBridgeReady() }
             self.isBridgeConnectedCheck = { await bridge.isBridgeConnected() }
         } else {

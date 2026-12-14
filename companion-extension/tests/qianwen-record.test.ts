@@ -13,6 +13,8 @@ import {
   type QianwenRpcRequestMessage,
 } from "../src/protocol/types";
 import {
+  QIANWEN_CHAT_BIND_TIMEOUT_MS,
+  QIANWEN_HOST_PERMISSIONS,
   QIANWEN_MANAGED_TAB_STORAGE_KEY,
   assertNoteApiOk,
   assertWorkspaceApiOk,
@@ -1353,5 +1355,729 @@ describe("qianwen-record hardening: abort/cancel, missing noteId resolution, IIF
     await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
     expect(removeTab).toHaveBeenCalledWith(500);
     expect(sessionStore.has(QIANWEN_MANAGED_TAB_STORAGE_KEY)).toBe(false);
+  });
+});
+
+describe("qianwen-record chat binding & MAIN-world bindMinutesToChatSession", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function setupMainWorldBaxiaEnv(options?: { includeBaxia?: boolean; cookie?: string }) {
+    const store = new Map<string, string>();
+    store.set("uc-stat-dn", "ut_test_device");
+    if (options?.includeBaxia !== false) {
+      const salts = Array.from({ length: 25 }, (_, i) => `salt_${String(i + 1).padStart(2, "0")}`);
+      const dl = Math.floor(Date.now() / 1000) + 7200;
+      store.set(
+        "_qk_busc_info_v1qwen_web",
+        JSON.stringify({
+          scene_list: {
+            qwen_web: {
+              "eo-clt-dvidn": "dvidn_test_001",
+              "eo-clt-snver": "2",
+              "eo-clt-actkn": "actkn_web_001",
+              "eo-clt-actkn-dl": dl,
+              "eo-clt-bacsft": [...salts],
+            },
+            qwen_chat: {
+              "eo-clt-dvidn": "dvidn_test_001",
+              "eo-clt-snver": "2",
+              "eo-clt-actkn": "actkn_chat_001",
+              "eo-clt-actkn-dl": dl,
+              "eo-clt-bacsft": [...salts],
+            },
+          },
+        }),
+      );
+    }
+
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+    });
+    vi.stubGlobal("document", {
+      cookie: options?.cookie ?? "tongyi_sso_ticket_hash=sso_ticket_hash_xyz",
+    });
+    const fakeWindow = new EventTarget();
+    vi.stubGlobal("window", fakeWindow);
+    return { store, fakeWindow };
+  }
+
+  async function computeExpectedBaxiaHmac(params: {
+    sacsft: string;
+    reqt: string;
+    dvidn: string;
+    kp: string;
+    reqVals: string;
+    bodyStr: string;
+  }): Promise<{ bfg: string; sign: string }> {
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      "raw",
+      enc.encode(`${params.sacsft}:${params.reqt}`),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const bodyBuf = await crypto.subtle.sign("HMAC", key, enc.encode(params.bodyStr));
+    const bfg = btoa(String.fromCharCode(...new Uint8Array(bodyBuf)));
+    const signMsg = `${params.dvidn}1.0.0${params.kp}${params.reqVals}${bfg}`;
+    const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(signMsg));
+    const sign = btoa(String.fromCharCode(...new Uint8Array(sigBuf)));
+    return { bfg, sign };
+  }
+
+  it("includes https://chat2.qianwen.com/* in QIANWEN_HOST_PERMISSIONS and defines 10s chat bind timeout", () => {
+    expect(QIANWEN_HOST_PERMISSIONS).toContain("https://chat2.qianwen.com/*");
+    expect(QIANWEN_CHAT_BIND_TIMEOUT_MS).toBe(10_000);
+  });
+
+  it("ticket_finish invokes bindMinutesToChatSession and respects skip_chat_bind / skipChatBind", async () => {
+    const noteApi = vi.fn(async () => okNote({}));
+    const bindMinutesToChatSession = vi.fn(async () => ({
+      ok: true,
+      httpStatus: 200,
+      sessionId: "sess_1",
+      reqId: "req_1",
+    }));
+    const evaluator = createMockEvaluator({ noteApi, bindMinutesToChatSession });
+
+    const res1 = await handleQianwenRpcAction(
+      "ticket_finish",
+      {
+        minutesId: "min_fin_1",
+        noteId: "note_fin_1",
+        taskId: "task_fin_1",
+        materialId: "mat_fin_1",
+        durationMs: 185_400,
+        title: "终稿复盘",
+      },
+      evaluator,
+    );
+    expect(res1).toEqual({ status: "finished" });
+    expect(bindMinutesToChatSession).toHaveBeenCalledTimes(1);
+    expect(bindMinutesToChatSession).toHaveBeenCalledWith({
+      minutesId: "min_fin_1",
+      noteId: "note_fin_1",
+      title: "终稿复盘",
+      durationSec: 185,
+    });
+
+    bindMinutesToChatSession.mockClear();
+    const resSkipSnake = await handleQianwenRpcAction(
+      "ticket_finish",
+      {
+        minutes_id: "min_fin_2",
+        note_id: "note_fin_2",
+        task_id: "task_fin_2",
+        material_id: "mat_fin_2",
+        duration_sec: 90,
+        skip_chat_bind: true,
+      },
+      evaluator,
+    );
+    expect(resSkipSnake).toEqual({ status: "finished" });
+    expect(bindMinutesToChatSession).not.toHaveBeenCalled();
+
+    const resSkipCamel = await handleQianwenRpcAction(
+      "ticket_finish",
+      {
+        minutesId: "min_fin_3",
+        noteId: "note_fin_3",
+        taskId: "task_fin_3",
+        materialId: "mat_fin_3",
+        durationSec: 90,
+        skipChatBind: true,
+      },
+      evaluator,
+    );
+    expect(resSkipCamel).toEqual({ status: "finished" });
+    expect(bindMinutesToChatSession).not.toHaveBeenCalled();
+  });
+
+  it("offline_start invokes bindMinutesToChatSession with default/explicit duration and respects skip flags", async () => {
+    const createOfflineEvaluator = (
+      bindMinutesToChatSession: NonNullable<QianwenPageEvaluator["bindMinutesToChatSession"]>,
+    ) =>
+      createMockEvaluator({
+        noteApi: vi.fn(async (apiPath) => {
+          if (apiPath === "/api/qianwen_note/minutes/launch") {
+            return okNote({ minutes_id: "min_off_bind", note_id: "note_off_bind" });
+          }
+          if (apiPath === "/api/qianwen_note/audio/task/create") {
+            return okNote({ task_id: "task_off_bind", material_id: "mat_off_bind" });
+          }
+          return okNote({});
+        }),
+        bindMinutesToChatSession,
+      });
+
+    // Default durationSec = 0
+    const bindDefault = vi.fn(async () => ({ ok: true, httpStatus: 200 }));
+    const resDefault = await handleQianwenRpcAction(
+      "offline_start",
+      {
+        backupAudioUrl: "https://cdn.qianwen.com/audio/default.m4a",
+        title: "默认时长会议",
+      },
+      createOfflineEvaluator(bindDefault),
+    );
+    expect(resDefault).toEqual({
+      minutesId: "min_off_bind",
+      noteId: "note_off_bind",
+      taskId: "task_off_bind",
+      materialId: "mat_off_bind",
+    });
+    expect(bindDefault).toHaveBeenCalledWith({
+      minutesId: "min_off_bind",
+      noteId: "note_off_bind",
+      title: "默认时长会议",
+      durationSec: 0,
+    });
+
+    // Explicit duration_ms takes precedence over duration_sec and rounds to seconds
+    const bindMs = vi.fn(async () => ({ ok: true, httpStatus: 200 }));
+    await handleQianwenRpcAction(
+      "offline_start",
+      {
+        backup_audio_url: "https://cdn.qianwen.com/audio/ms.m4a",
+        duration_ms: 92_600,
+        duration_sec: 10,
+      },
+      createOfflineEvaluator(bindMs),
+    );
+    expect(bindMs).toHaveBeenCalledWith({
+      minutesId: "min_off_bind",
+      noteId: "note_off_bind",
+      title: "",
+      durationSec: 93,
+    });
+
+    // Explicit durationSec (rounded and clamped >= 0)
+    const bindSec = vi.fn(async () => ({ ok: true, httpStatus: 200 }));
+    await handleQianwenRpcAction(
+      "offline_start",
+      {
+        backupAudioUrl: "https://cdn.qianwen.com/audio/sec.m4a",
+        durationSec: 47.4,
+      },
+      createOfflineEvaluator(bindSec),
+    );
+    expect(bindSec).toHaveBeenCalledWith({
+      minutesId: "min_off_bind",
+      noteId: "note_off_bind",
+      title: "",
+      durationSec: 47,
+    });
+
+    // Skip flags (both snake_case and camelCase)
+    const bindSkipped = vi.fn(async () => ({ ok: true, httpStatus: 200 }));
+    await handleQianwenRpcAction(
+      "offline_start",
+      {
+        backup_audio_url: "https://cdn.qianwen.com/audio/skip1.m4a",
+        skip_chat_bind: true,
+      },
+      createOfflineEvaluator(bindSkipped),
+    );
+    await handleQianwenRpcAction(
+      "offline_start",
+      {
+        backupAudioUrl: "https://cdn.qianwen.com/audio/skip2.m4a",
+        skipChatBind: true,
+      },
+      createOfflineEvaluator(bindSkipped),
+    );
+    expect(bindSkipped).not.toHaveBeenCalled();
+  });
+
+  it("ticket_finish and offline_start warn on chat bind failure/throw without failing, but propagate abort", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const makeOfflineNoteApi = () =>
+      vi.fn(async (apiPath) => {
+        if (apiPath === "/api/qianwen_note/minutes/launch") {
+          return okNote({ minutes_id: "min_warn_1", note_id: "note_warn_1" });
+        }
+        if (apiPath === "/api/qianwen_note/audio/task/create") {
+          return okNote({ task_id: "task_warn_1", material_id: "mat_warn_1" });
+        }
+        return okNote({});
+      });
+
+    // 1. ticket_finish: { ok: false } logs console.warn and still succeeds
+    const resFinishFail = await handleQianwenRpcAction(
+      "ticket_finish",
+      {
+        minutesId: "min_w1",
+        noteId: "note_w1",
+        taskId: "task_w1",
+        materialId: "mat_w1",
+        durationSec: 30,
+      },
+      createMockEvaluator({
+        bindMinutesToChatSession: vi.fn(async () => ({
+          ok: false,
+          httpStatus: 502,
+          error: "HTTP_502",
+        })),
+      }),
+    );
+    expect(resFinishFail).toEqual({ status: "finished" });
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("bindMinutesToChatSession"),
+      expect.objectContaining({
+        action: "ticket_finish",
+        minutesId: "min_w1",
+        httpStatus: 502,
+        error: "HTTP_502",
+      }),
+    );
+
+    // 2. ticket_finish: thrown non-abort error logs console.warn and still succeeds
+    warnSpy.mockClear();
+    const resFinishThrow = await handleQianwenRpcAction(
+      "ticket_finish",
+      {
+        minutesId: "min_w2",
+        noteId: "note_w2",
+        taskId: "task_w2",
+        materialId: "mat_w2",
+      },
+      createMockEvaluator({
+        bindMinutesToChatSession: vi.fn(async () => {
+          throw new Error("socket reset");
+        }),
+      }),
+    );
+    expect(resFinishThrow).toEqual({ status: "finished" });
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("bindMinutesToChatSession"),
+      expect.objectContaining({
+        action: "ticket_finish",
+        minutesId: "min_w2",
+        error: "socket reset",
+      }),
+    );
+
+    // 3. offline_start: { ok: false } and throw both log console.warn and succeed
+    warnSpy.mockClear();
+    const resOfflineFail = await handleQianwenRpcAction(
+      "offline_start",
+      { backupAudioUrl: "https://cdn.qianwen.com/a.m4a" },
+      createMockEvaluator({
+        noteApi: makeOfflineNoteApi(),
+        bindMinutesToChatSession: vi.fn(async () => ({
+          ok: false,
+          httpStatus: 200,
+          error: "CHAT_BIND_SSE_ERROR",
+        })),
+      }),
+    );
+    expect(resOfflineFail).toEqual({
+      minutesId: "min_warn_1",
+      noteId: "note_warn_1",
+      taskId: "task_warn_1",
+      materialId: "mat_warn_1",
+    });
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("bindMinutesToChatSession"),
+      expect.objectContaining({
+        action: "offline_start",
+        minutesId: "min_warn_1",
+        httpStatus: 200,
+        error: "CHAT_BIND_SSE_ERROR",
+      }),
+    );
+
+    warnSpy.mockClear();
+    const resOfflineThrow = await handleQianwenRpcAction(
+      "offline_start",
+      { backupAudioUrl: "https://cdn.qianwen.com/b.m4a" },
+      createMockEvaluator({
+        noteApi: makeOfflineNoteApi(),
+        bindMinutesToChatSession: vi.fn(async () => {
+          throw new Error("bind crashed");
+        }),
+      }),
+    );
+    expect(resOfflineThrow.minutesId).toBe("min_warn_1");
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("bindMinutesToChatSession"),
+      expect.objectContaining({
+        action: "offline_start",
+        minutesId: "min_warn_1",
+        error: "bind crashed",
+      }),
+    );
+
+    // 4. Abort propagation in both ticket_finish and offline_start
+    for (const scenario of ["ticket_finish", "offline_start"] as const) {
+      warnSpy.mockClear();
+      const abortController = new AbortController();
+      const pending = handleQianwenRpcAction(
+        scenario,
+        scenario === "ticket_finish"
+          ? {
+              minutesId: "min_ab",
+              noteId: "note_ab",
+              taskId: "task_ab",
+              materialId: "mat_ab",
+            }
+          : { backupAudioUrl: "https://cdn.qianwen.com/abort.m4a" },
+        createMockEvaluator({
+          noteApi: scenario === "offline_start" ? makeOfflineNoteApi() : vi.fn(async () => okNote({})),
+          bindMinutesToChatSession: vi.fn(
+            (_params, signal) =>
+              new Promise<{ ok: boolean }>((_resolve, reject) => {
+                signal?.addEventListener("abort", () => {
+                  reject(new DOMException("Aborted during chat bind", "AbortError"));
+                });
+              }),
+          ),
+        }),
+        abortController.signal,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      abortController.abort(new DOMException("User cancelled", "AbortError"));
+      await expect(pending).rejects.toMatchObject({ code: "aborted" });
+      expect(warnSpy).not.toHaveBeenCalled();
+    }
+  });
+
+  it("MAIN-world bind_minutes_chat signs with Baxia HMAC-SHA256, formats body, stops on event:complete, and handles rejecting reader.cancel()", async () => {
+    setupMainWorldBaxiaEnv();
+
+    let capturedUrl = "";
+    let capturedInit: RequestInit | undefined;
+    let readCount = 0;
+    const cancelSpy = vi.fn(async () => {
+      throw new Error("stream cancel rejected");
+    });
+
+    const enc = new TextEncoder();
+    const chunks = [
+      enc.encode('data: {"status":"streaming"}\n\n'),
+      enc.encode("event:complete\ndata: {}\n\n"),
+      enc.encode("data: should_not_be_read\n\n"),
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        capturedUrl = input;
+        capturedInit = init;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "text/event-stream; charset=utf-8" }),
+          body: {
+            getReader: () => ({
+              read: async () => {
+                if (readCount >= chunks.length) {
+                  return { done: true, value: undefined };
+                }
+                const value = chunks[readCount];
+                readCount += 1;
+                return { done: false, value };
+              },
+              cancel: cancelSpy,
+            }),
+          },
+          text: async () => "",
+        } as unknown as Response;
+      }),
+    );
+
+    const outcome = await runInQianwenMainWorld(
+      {
+        kind: "bind_minutes_chat",
+        params: {
+          minutesId: "min_chat_1",
+          noteId: "note_chat_1",
+          title: "  产品评审周会  ",
+          durationSec: 125.7,
+        },
+      },
+      { timeoutMs: 5_000, serverTimeOffset: 0 },
+    );
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    const data = outcome.data as { ok: boolean; httpStatus?: number; sessionId?: string; reqId?: string };
+    expect(data.ok).toBe(true);
+    expect(data.httpStatus).toBe(200);
+    expect(data.sessionId).toMatch(/^[0-9a-f]{32}$/);
+    expect(data.reqId).toMatch(/^[0-9a-f]{32}$/);
+
+    // Verify request endpoint, body, and SSE early-stop + cancel handling
+    expect(capturedUrl.startsWith("https://chat2.qianwen.com/api/v2/chat?")).toBe(true);
+    expect(capturedInit?.method).toBe("POST");
+    expect(capturedInit?.credentials).toBe("include");
+    expect(readCount).toBe(2);
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+    const bodyStr = String(capturedInit?.body ?? "");
+    const parsedBody = JSON.parse(bodyStr) as {
+      ai_tool_scene: string;
+      biz_data: string;
+      session_id: string;
+      req_id: string;
+      messages: Array<{ content: string; mime_type: string }>;
+    };
+    expect(parsedBody.ai_tool_scene).toBe("ai_minutes");
+    expect(parsedBody.session_id).toBe(data.sessionId);
+    expect(parsedBody.req_id).toBe(data.reqId);
+    expect(JSON.parse(parsedBody.biz_data)).toEqual({
+      minutes_id: "min_chat_1",
+      note_id: "note_chat_1",
+      duration: 126,
+    });
+    expect(parsedBody.messages[0]).toEqual({
+      content: "录音纪要：产品评审周会",
+      mime_type: "ref_audio/record",
+      meta_data: {},
+    });
+    expect(parsedBody.messages[1]).toEqual({
+      content: "帮我总结录音内容",
+      mime_type: "text/plain",
+      meta_data: {},
+    });
+
+    // Cryptographically verify Baxia HMAC-SHA256 clt-acs-bfg and clt-acs-sign headers
+    const headers = capturedInit?.headers as Record<string, string>;
+    expect(headers["x-platform"]).toBe("pc_tongyi");
+    expect(headers["eo-clt-dvidn"]).toBe("dvidn_test_001");
+    expect(headers["eo-clt-actkn"]).toBe("actkn_chat_001");
+    expect(headers["eo-clt-sacsft"]).toBe("salt_25");
+    expect(headers["eo-clt-acs-kp"]).toBe("sso_ticket_hash_xyz");
+
+    const parsedUrl = new URL(capturedUrl);
+    const reqKeys = headers["clt-acs-request-params"].split(",");
+    const reqVals = reqKeys.map((key) => parsedUrl.searchParams.get(key) ?? "").join("");
+    const expected = await computeExpectedBaxiaHmac({
+      sacsft: headers["eo-clt-sacsft"],
+      reqt: headers["clt-acs-reqt"],
+      dvidn: headers["eo-clt-dvidn"],
+      kp: headers["eo-clt-acs-kp"],
+      reqVals,
+      bodyStr,
+    });
+    expect(headers["clt-acs-bfg"]).toBe(expected.bfg);
+    expect(headers["clt-acs-sign"]).toBe(expected.sign);
+  });
+
+  it("MAIN-world bind_minutes_chat uses '录音纪要' without duplicate prefix when title is empty or whitespace", async () => {
+    setupMainWorldBaxiaEnv();
+
+    const observedContents: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: Array<{ content?: string }>;
+        };
+        observedContents.push(body.messages?.[0]?.content ?? "");
+        return new Response("event:complete\n\n", {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }),
+    );
+
+    for (const title of [undefined, "", "   "]) {
+      const outcome = await runInQianwenMainWorld(
+        {
+          kind: "bind_minutes_chat",
+          params: { minutesId: "min_empty", noteId: "note_empty", title },
+        },
+        { timeoutMs: 5_000, serverTimeOffset: 0 },
+      );
+      expect(outcome).toMatchObject({ ok: true, data: { ok: true, httpStatus: 200 } });
+    }
+
+    expect(observedContents).toEqual(["录音纪要", "录音纪要", "录音纪要"]);
+  });
+
+  it("MAIN-world bind_minutes_chat detects HTTP non-2xx, HTTP 200 JSON errors, SSE event:error, and MISSING_IDS", async () => {
+    setupMainWorldBaxiaEnv();
+
+    // 1. MISSING_IDS does not call fetch
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const missingMin = await runInQianwenMainWorld(
+      { kind: "bind_minutes_chat", params: { minutesId: "", noteId: "note_1" } },
+      { serverTimeOffset: 0 },
+    );
+    const missingNote = await runInQianwenMainWorld(
+      { kind: "bind_minutes_chat", params: { minutesId: "min_1", noteId: "" } },
+      { serverTimeOffset: 0 },
+    );
+    expect(missingMin).toMatchObject({ ok: true, data: { ok: false, error: "MISSING_IDS" } });
+    expect(missingNote).toMatchObject({ ok: true, data: { ok: false, error: "MISSING_IDS" } });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // 2. HTTP non-2xx
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("bad gateway", { status: 502 })),
+    );
+    const non2xx = await runInQianwenMainWorld(
+      { kind: "bind_minutes_chat", params: { minutesId: "min_1", noteId: "note_1" } },
+      { serverTimeOffset: 0 },
+    );
+    expect(non2xx).toMatchObject({
+      ok: true,
+      data: { ok: false, httpStatus: 502, error: "HTTP_502" },
+    });
+
+    // 3. HTTP 200 JSON error ({ success: false, errorMsg })
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ success: false, errorCode: "E_LIMIT", errorMsg: "rate limit exceeded" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      ),
+    );
+    const jsonErr = await runInQianwenMainWorld(
+      { kind: "bind_minutes_chat", params: { minutesId: "min_1", noteId: "note_1" } },
+      { serverTimeOffset: 0 },
+    );
+    expect(jsonErr).toMatchObject({
+      ok: true,
+      data: { ok: false, httpStatus: 200, error: "rate limit exceeded" },
+    });
+
+    // 4. HTTP 200 JSON error with null body fallback via resp.text()
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "text/plain" }),
+        body: null,
+        text: async () => JSON.stringify({ status: 4001, msg: "invalid minutes" }),
+      })),
+    );
+    const nullBodyJsonErr = await runInQianwenMainWorld(
+      { kind: "bind_minutes_chat", params: { minutesId: "min_1", noteId: "note_1" } },
+      { serverTimeOffset: 0 },
+    );
+    expect(nullBodyJsonErr).toMatchObject({
+      ok: true,
+      data: { ok: false, httpStatus: 200, error: "invalid minutes" },
+    });
+
+    // 5. HTTP 200 SSE event:error
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response('data: {"step":1}\n\nevent:error\ndata: {"message":"failed"}\n\n', {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          }),
+      ),
+    );
+    const sseErr = await runInQianwenMainWorld(
+      { kind: "bind_minutes_chat", params: { minutesId: "min_1", noteId: "note_1" } },
+      { serverTimeOffset: 0 },
+    );
+    expect(sseErr).toMatchObject({
+      ok: true,
+      data: { ok: false, httpStatus: 200, error: "CHAT_BIND_SSE_ERROR" },
+    });
+
+    // 6. Non-abort Baxia error returns { ok: false, error } cleanly
+    setupMainWorldBaxiaEnv({ includeBaxia: false });
+    const baxiaErr = await runInQianwenMainWorld(
+      { kind: "bind_minutes_chat", params: { minutesId: "min_1", noteId: "note_1" } },
+      { serverTimeOffset: 0 },
+    );
+    expect(baxiaErr).toMatchObject({
+      ok: true,
+      data: { ok: false, error: "BAXIA_STORAGE_MISSING" },
+    });
+  });
+
+  it("MAIN-world bind_minutes_chat times out stalled SSE reader.read() within timeoutMs and cancels reader", async () => {
+    const { fakeWindow } = setupMainWorldBaxiaEnv();
+
+    // Case A: timeout triggers CHAT_BIND_TIMEOUT and cancels stalled reader
+    const cancelSpy = vi.fn(async () => undefined);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "text/event-stream" }),
+        body: {
+          getReader: () => ({
+            read: () => new Promise<ReadableStreamReadResult<Uint8Array>>(() => undefined),
+            cancel: cancelSpy,
+          }),
+        },
+        text: async () => "",
+      })),
+    );
+
+    const startedAt = Date.now();
+    const timeoutOutcome = await runInQianwenMainWorld(
+      { kind: "bind_minutes_chat", params: { minutesId: "min_stall", noteId: "note_stall" } },
+      { timeoutMs: 40, serverTimeOffset: 0 },
+    );
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(timeoutOutcome).toMatchObject({
+      ok: true,
+      data: { ok: false, error: "CHAT_BIND_TIMEOUT" },
+    });
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(elapsedMs).toBeLessThan(2_000);
+
+    // Case B: parent cancel event aborts stalled reader and returns QIANWEN_RPC_ABORTED
+    const abortCancelSpy = vi.fn(async () => undefined);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "text/event-stream" }),
+        body: {
+          getReader: () => ({
+            read: () => new Promise<ReadableStreamReadResult<Uint8Array>>(() => undefined),
+            cancel: abortCancelSpy,
+          }),
+        },
+        text: async () => "",
+      })),
+    );
+
+    const cancelEventName = "mc:qw:cancel:chat-bind-stall";
+    const pendingAbort = runInQianwenMainWorld(
+      { kind: "bind_minutes_chat", params: { minutesId: "min_abort", noteId: "note_abort" } },
+      { cancelEventName, timeoutMs: 5_000, serverTimeOffset: 0 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    fakeWindow.dispatchEvent(new Event(cancelEventName));
+
+    const abortOutcome = await pendingAbort;
+    expect(abortOutcome).toMatchObject({
+      ok: false,
+      error: "QIANWEN_RPC_ABORTED",
+      aborted: true,
+    });
+    expect(abortCancelSpy).toHaveBeenCalledTimes(1);
   });
 });

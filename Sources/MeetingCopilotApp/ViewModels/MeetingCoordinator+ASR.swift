@@ -270,6 +270,7 @@ extension MeetingCoordinator {
         let latestMeta = (try? await store.loadSession(sessionId: targetSessionId).metadata) ?? meta
         let resumeMinutesId: String? = (targetBackend == .qianwenCloud) ? latestMeta.pendingRefinementMinutesId : nil
 
+        let autoCleanupCloudRecords = config.tingwuAutoCleanupCloudRecords
         let service: OfflineRefinementService
         switch targetBackend {
         case .asrHubLocal:
@@ -289,7 +290,7 @@ extension MeetingCoordinator {
         case .qianwenCloud, .auto:
             service = OfflineRefinementService(
                 store: store,
-                ticketProvider: makeQianwenTicketProvider()
+                ticketProvider: makeQianwenTicketProvider(skipChatBind: autoCleanupCloudRecords)
             )
         }
 
@@ -473,10 +474,11 @@ extension MeetingCoordinator {
         }
     }
 
-    func makeQianwenTicketProvider() -> CompositeQianwenRecordProvider {
+    func makeQianwenTicketProvider(skipChatBind: Bool? = nil) -> CompositeQianwenRecordProvider {
         let sourceLock = tingwuTicketSourceLock
         let currentTicketSource = config.tingwuTicketSource
         sourceLock.withLock { $0 = currentTicketSource }
+        let shouldSkipChatBind = skipChatBind ?? config.tingwuAutoCleanupCloudRecords
         let transport = DynamicBridgeQianwenRPCTransport { [weak self] in
             await MainActor.run {
                 self?.bridgeServer
@@ -484,7 +486,10 @@ extension MeetingCoordinator {
         }
         return CompositeQianwenRecordProvider(
             sourceProvider: { sourceLock.withLock { $0 } },
-            bridgeProvider: BridgeQianwenRecordProvider(bridge: transport),
+            bridgeProvider: BridgeQianwenRecordProvider(
+                bridge: transport,
+                skipChatBindProvider: { shouldSkipChatBind }
+            ),
             opencliProvider: OpenCLIQianwenRecordProvider(),
             isBridgeReady: { [weak self] in
                 let bridge = await MainActor.run { self?.bridgeServer }

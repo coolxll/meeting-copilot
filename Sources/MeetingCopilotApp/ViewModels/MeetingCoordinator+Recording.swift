@@ -835,9 +835,10 @@ extension MeetingCoordinator {
             } else {
                 activeTingwuGeneration &+= 1
                 let generation = activeTingwuGeneration
+                let autoCleanupCloudRecords = config.tingwuAutoCleanupCloudRecords
                 let tingwu = TingwuStreamingSession(
                     store: store,
-                    ticketProvider: makeQianwenTicketProvider(),
+                    ticketProvider: makeQianwenTicketProvider(skipChatBind: autoCleanupCloudRecords),
                     droppedDurationProvider: { [weak pipeline = audioPipeline] track in
                         guard let pipeline else { return 0 }
                         return await pipeline.droppedAudioStats().droppedDurationByTrack[track] ?? 0
@@ -855,7 +856,7 @@ extension MeetingCoordinator {
                         startingSequence: startingSequence,
                         echoGuardMode: config.echoGuardMode,
                         rolloverSeconds: config.tingwuAutoRolloverSeconds,
-                        autoCleanupCloudRecords: config.tingwuAutoCleanupCloudRecords,
+                        autoCleanupCloudRecords: autoCleanupCloudRecords,
                         onDraftUpdate: { [weak self] caption in
                             await MainActor.run { [weak self] in
                                 guard let self,

@@ -2018,4 +2018,170 @@ struct OfflineRefinementServiceTests {
         #expect((bounded?.utf8.count ?? Int.max) <= 60_000)
         #expect(bounded?.contains("段落399_") == true)
     }
+
+    @Test("BridgeQianwenRecordProvider sends skip_chat_bind=true on ticket_finish and offline_start when skipChatBindProvider returns true")
+    func bridgeProviderSendsSkipChatBindWhenEnabled() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("mc-skip-bind-true-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let audioFile = tmpDir.appendingPathComponent("sample.m4a")
+        try Data("skip-bind-audio".utf8).write(to: audioFile)
+
+        let rpc = MockRPCTransport { action, _ in
+            switch action {
+            case "ticket_finish":
+                return .object(["status": .string("finished")])
+            case "oss_token":
+                return .object([
+                    "host": .string("https://oss.example.com"),
+                    "object": .string("uploads/sample.m4a"),
+                    "authorization": .string("OSS key:sig"),
+                    "content_type": .string("application/octet-stream"),
+                    "endpoint": .string("oss-cn-beijing.aliyuncs.com"),
+                    "bucket": .string("qw-bucket"),
+                    "oss_headers": .array([])
+                ])
+            case "oss_callback":
+                return .object(["material_cdn_url": .string("https://cdn.example.com/sample.m4a")])
+            case "offline_start":
+                return .object(["minutes_id": .string("min_skip_1"), "note_id": .string("note_skip_1")])
+            case "offline_poll":
+                return .object([
+                    "transfer_task": .object(["status": .int(0), "transfer_info": .object(["paragraphs": .array([])])]),
+                    "chapter_task": .object(["status": .int(0), "chapter_info": .array([])])
+                ])
+            default:
+                return .object([:])
+            }
+        }
+        let provider = BridgeQianwenRecordProvider(
+            bridge: rpc,
+            ossUploader: MockOSSUploader(),
+            pollIntervalSeconds: 0.01,
+            skipChatBindProvider: { true }
+        )
+        let ticket = TingwuSessionTicket(
+            minutesId: "min_fin_skip",
+            noteId: "note_fin_skip",
+            taskId: "task_fin_skip",
+            materialId: "mat_fin_skip",
+            meetingJoinUrl: ""
+        )
+
+        try await provider.finishTicket(
+            ticket,
+            durationMs: 4200,
+            title: "Auto Cleanup Finish",
+            realtimeParagraphs: [
+                TingwuRealtimeParagraph(speaker: "发言人1", content: "测试跳过绑定", wordFirstStartMs: 100)
+            ]
+        )
+        let offlineResult = try await provider.runOfflineTranscription(
+            audioFileURL: audioFile,
+            title: "Auto Cleanup Offline",
+            includeSummary: false,
+            timeoutSec: 10
+        )
+        #expect(offlineResult.minutesId == "min_skip_1")
+
+        let calls = await rpc.calls
+        let finishCall = calls.first { $0.action == "ticket_finish" }
+        #expect(finishCall != nil)
+        #expect(finishCall?.payload["skip_chat_bind"] == .bool(true))
+        #expect(finishCall?.payload["minutes_id"] == .string("min_fin_skip"))
+
+        let offlineStartCall = calls.first { $0.action == "offline_start" }
+        #expect(offlineStartCall != nil)
+        #expect(offlineStartCall?.payload["skip_chat_bind"] == .bool(true))
+        #expect(offlineStartCall?.payload["backup_audio_url"] == .string("https://cdn.example.com/sample.m4a"))
+        #expect(offlineStartCall?.payload["title"] == .string("Auto Cleanup Offline"))
+
+        // Also verify CompositeQianwenRecordProvider convenience init forwards skipChatBindProvider.
+        let compositeRPC = MockRPCTransport { action, _ in
+            action == "ticket_finish" ? .object(["status": .string("finished")]) : .object([:])
+        }
+        let composite = CompositeQianwenRecordProvider(
+            source: .companionExtension,
+            bridge: compositeRPC,
+            ossUploader: MockOSSUploader(),
+            skipChatBindProvider: { true }
+        )
+        try await composite.finishTicket(ticket, durationSec: 5, title: "Composite Skip")
+        let compositeFinishCall = await compositeRPC.calls.first { $0.action == "ticket_finish" }
+        #expect(compositeFinishCall?.payload["skip_chat_bind"] == .bool(true))
+    }
+
+    @Test("BridgeQianwenRecordProvider omits skip_chat_bind on ticket_finish and offline_start by default")
+    func bridgeProviderOmitsSkipChatBindByDefault() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("mc-skip-bind-default-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let audioFile = tmpDir.appendingPathComponent("sample.m4a")
+        try Data("default-bind-audio".utf8).write(to: audioFile)
+
+        let rpc = MockRPCTransport { action, _ in
+            switch action {
+            case "ticket_finish":
+                return .object(["status": .string("finished")])
+            case "oss_token":
+                return .object([
+                    "host": .string("https://oss.example.com"),
+                    "object": .string("uploads/sample.m4a"),
+                    "authorization": .string("OSS key:sig"),
+                    "content_type": .string("application/octet-stream"),
+                    "endpoint": .string("oss-cn-beijing.aliyuncs.com"),
+                    "bucket": .string("qw-bucket"),
+                    "oss_headers": .array([])
+                ])
+            case "oss_callback":
+                return .object(["material_cdn_url": .string("https://cdn.example.com/sample.m4a")])
+            case "offline_start":
+                return .object(["minutes_id": .string("min_def_1"), "note_id": .string("note_def_1")])
+            case "offline_poll":
+                return .object([
+                    "transfer_task": .object(["status": .int(0), "transfer_info": .object(["paragraphs": .array([])])]),
+                    "chapter_task": .object(["status": .int(0), "chapter_info": .array([])])
+                ])
+            default:
+                return .object([:])
+            }
+        }
+        let provider = BridgeQianwenRecordProvider(
+            bridge: rpc,
+            ossUploader: MockOSSUploader(),
+            pollIntervalSeconds: 0.01
+        )
+        let ticket = TingwuSessionTicket(
+            minutesId: "min_fin_def",
+            noteId: "note_fin_def",
+            taskId: "task_fin_def",
+            materialId: "mat_fin_def",
+            meetingJoinUrl: ""
+        )
+
+        try await provider.finishTicket(
+            ticket,
+            durationMs: 4200,
+            title: "Keep Cloud Finish",
+            realtimeParagraphs: []
+        )
+        let offlineResult = try await provider.runOfflineTranscription(
+            audioFileURL: audioFile,
+            title: "Keep Cloud Offline",
+            includeSummary: false,
+            timeoutSec: 10
+        )
+        #expect(offlineResult.minutesId == "min_def_1")
+
+        let calls = await rpc.calls
+        let finishCall = calls.first { $0.action == "ticket_finish" }
+        #expect(finishCall != nil)
+        #expect(finishCall?.payload["skip_chat_bind"] == nil)
+
+        let offlineStartCall = calls.first { $0.action == "offline_start" }
+        #expect(offlineStartCall != nil)
+        #expect(offlineStartCall?.payload["skip_chat_bind"] == nil)
+    }
 }
