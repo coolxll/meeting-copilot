@@ -980,7 +980,7 @@ public actor CopilotSessionManager {
         } else {
             for seg in deltaSegments {
                 let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: seg.startOffsetSec)
-                let clean = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let clean = seg.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines)
                 deltaLines.append("[\(clock)] \(seg.effectiveSpeakerDisplayName)：\(clean)")
             }
         }
@@ -991,7 +991,7 @@ public actor CopilotSessionManager {
                 deltaLines.append("【焦点选句前后约 1 分钟上下文】")
                 for seg in focusSurroundingSegments {
                     let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: seg.startOffsetSec)
-                    let clean = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let clean = seg.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines)
                     deltaLines.append("[\(clock)] \(seg.effectiveSpeakerDisplayName)（sequence \(seg.sequence)）：\(clean)")
                 }
             }

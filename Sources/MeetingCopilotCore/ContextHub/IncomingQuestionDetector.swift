@@ -105,7 +105,7 @@ public struct IncomingQuestionDetector: Sendable {
             return nil
         }
 
-        let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = segment.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= minimumTextLength else {
             return nil
         }

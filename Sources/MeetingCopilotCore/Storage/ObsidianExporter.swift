@@ -106,7 +106,7 @@ public struct ObsidianExporter: Sendable {
                 for seg in visibleSegments {
                     let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: seg.startOffsetSec)
                     let rel = MeetingCoding.formatOffset(seg.startOffsetSec)
-                    let sanitized = seg.text
+                    let sanitized = seg.effectiveText
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                         .replacingOccurrences(of: "\n", with: " ")
                     lines.append("- **[\(clock) | \(rel)] \(seg.effectiveSpeakerDisplayName)**：\(sanitized)")
@@ -149,7 +149,7 @@ public struct ObsidianExporter: Sendable {
             for seg in visibleSegments {
                 let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: seg.startOffsetSec)
                 let rel = MeetingCoding.formatOffset(seg.startOffsetSec)
-                let sanitized = seg.text
+                let sanitized = seg.effectiveText
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .replacingOccurrences(of: "\n", with: " ")
                 lines.append("- **[\(clock) | \(rel)] \(seg.effectiveSpeakerDisplayName)**：\(sanitized)")

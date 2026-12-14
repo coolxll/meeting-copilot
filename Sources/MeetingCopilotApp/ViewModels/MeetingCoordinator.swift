@@ -252,6 +252,10 @@ public final class MeetingCoordinator {
     @ObservationIgnored public var suppressNextTopTitleBlurCommit: Bool = false
     public var isAutoScrollEnabled: Bool = true
     public var isTextSelectionMode: Bool = false
+    public var showRawTranscript: Bool = false
+    public var isPolishingTranscript: Bool = false
+    public var polishProgressCompleted: Int = 0
+    public var polishProgressTotal: Int = 0
     public var renameSpeakerAnchorSegmentId: String? = nil
     public var renameSpeakerAnchorChipId: String? = nil
     public var showTranscriptSearchBar: Bool = false
@@ -543,6 +547,12 @@ public final class MeetingCoordinator {
     let tingwuTicketSourceLock = OSAllocatedUnfairLock<TingwuTicketSourceKind>(initialState: .auto)
     var activeOfflineRefinementTask: Task<Void, Never>?
     var activeOfflineRefinementGeneration: Int = 0
+    @ObservationIgnored var activeTranscriptPolishTask: Task<Void, Never>?
+    @ObservationIgnored var activeTranscriptPolishGeneration: UInt64 = 0
+    @ObservationIgnored var livePolishDebounceTask: Task<Void, Never>?
+    @ObservationIgnored var livePolishQueueFirstSeenAt: Date?
+    @ObservationIgnored var livePolishSessionId: String?
+    @ObservationIgnored var livePolishAttemptedChunkIds: Set<String> = []
     var elapsedTimer: Timer?
     var toastDismissTask: Task<Void, Never>?
     var highlightClearTask: Task<Void, Never>?
@@ -886,7 +896,7 @@ public final class MeetingCoordinator {
         if isSessionActive {
             pendingStopAfterTransition = false
             recordingState = .stopping
-            await stopSessionInternal(triggerRetentionScan: false)
+            await stopSessionInternal(triggerRetentionScan: false, triggerAutoPolishFlush: false)
         } else {
             await audioPipeline.stop()
             await stopTingwuStreaming(drainTimeoutSeconds: 3.0)

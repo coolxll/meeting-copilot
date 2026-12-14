@@ -43,6 +43,7 @@ public actor OpenAICompatibleCopilotBackend: CopilotBackend, SidebarInsightBacke
         let messages: [OpenAIChatMessage]
         let stream_options: StreamOptions?
         let max_tokens: Int?
+        let temperature: Double?
     }
 
     private struct UsagePayload: Decodable {
@@ -228,13 +229,14 @@ public actor OpenAICompatibleCopilotBackend: CopilotBackend, SidebarInsightBacke
         }
     }
 
-    /// Executes a non-streaming `/chat/completions` request for fast/slow sidebar lanes or summary chunking.
+    /// Executes a non-streaming `/chat/completions` request for fast/slow sidebar lanes, transcript polishing, or summary chunking.
     public func completeText(
         messages: [OpenAIChatMessage],
         lane: String,
         modelOverride: String? = nil,
         sessionId: String? = nil,
-        maxTokens: Int? = nil
+        maxTokens: Int? = nil,
+        temperature: Double? = nil
     ) async throws -> String {
         let effectiveModel = resolveModel(override: modelOverride)
         let promptChars = Self.totalChars(of: messages)
@@ -246,7 +248,8 @@ public actor OpenAICompatibleCopilotBackend: CopilotBackend, SidebarInsightBacke
             stream: false,
             messages: messages,
             stream_options: nil,
-            max_tokens: maxTokens
+            max_tokens: maxTokens,
+            temperature: temperature
         ))
 
         do {
@@ -551,7 +554,8 @@ public actor OpenAICompatibleCopilotBackend: CopilotBackend, SidebarInsightBacke
                 stream: true,
                 messages: messages,
                 stream_options: StreamOptions(include_usage: true),
-                max_tokens: nil
+                max_tokens: nil,
+                temperature: nil
             ))
         } catch {
             continuation.yield(.failed(provider: provider, message: error.localizedDescription))

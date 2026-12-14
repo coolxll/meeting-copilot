@@ -910,6 +910,19 @@ public struct SettingsView: View {
                 allowClear: true
             )
 
+            openAIModelRow(
+                label: "逐字稿润色模型（可选）",
+                hint: "会中增量与会后一键润色左侧逐字稿，建议选轻量快模型；留空沿用实时术语/默认模型",
+                prompt: "留空沿用实时术语或默认模型",
+                text: $settingsDraft.draftConfig.openAICompatPolishModel,
+                allowClear: true
+            )
+
+            Toggle(
+                "会中自动增量润色逐字稿（及离线精转后自动润色）",
+                isOn: $settingsDraft.draftConfig.autoPolishTranscriptEnabled
+            )
+
             Picker("ChatGPT Web 纪要思考强度", selection: $settingsDraft.draftConfig.chatGPTSummaryThinkingEffort) {
                 ForEach(ChatGPTThinkingEffort.allCases) { effort in
                     Text(effort.displayName).tag(effort)

@@ -340,7 +340,11 @@ extension MeetingCoordinator {
         await stopSessionInternal(triggerRetentionScan: true)
     }
 
-    func stopSessionInternal(triggerRetentionScan: Bool, finalizeToIdle: Bool = true) async {
+    func stopSessionInternal(
+        triggerRetentionScan: Bool,
+        finalizeToIdle: Bool = true,
+        triggerAutoPolishFlush: Bool = true
+    ) async {
         await stopSecondScreenServerForSessionBoundary()
         guard let meta = currentSession else {
             activeSessionASRStreamingBackend = nil
@@ -398,6 +402,9 @@ extension MeetingCoordinator {
             await refreshExpiredAudioCandidates()
         }
         showToast("会话已结束并落盘 transcript.md")
+        if triggerAutoPolishFlush && finalizeToIdle {
+            flushLiveTranscriptPolishOnStop(sessionId: meta.sessionId)
+        }
     }
 
     public func commitSessionTitle() async {

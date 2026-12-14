@@ -216,7 +216,7 @@ public struct SmartDeltaClipboard: Sendable {
         } else {
             for seg in segments {
                 let clock = MeetingCoding.formatClockTime(startedAt: startedAt, offsetSec: seg.startOffsetSec)
-                let clean = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let clean = seg.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines)
                 lines.append("[\(clock)] \(seg.effectiveSpeakerDisplayName)：\(clean)")
             }
         }

@@ -994,7 +994,7 @@ public actor MCPProtocolHandler {
 
         let formattedLines = filteredSegments.map { seg in
             let clock = MeetingCoding.formatClockTime(startedAt: session.metadata.startedAt, offsetSec: seg.startOffsetSec)
-            return "[\(clock)] \(seg.effectiveSpeakerDisplayName): \(seg.text)"
+            return "[\(clock)] \(seg.effectiveSpeakerDisplayName): \(seg.effectiveText)"
         }
 
         return LiveTranscriptPayload(

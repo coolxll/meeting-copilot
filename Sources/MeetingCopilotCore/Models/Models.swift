@@ -399,11 +399,28 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
     public var errorMessage: String?
     public var updatedAt: Date
     public var speakerLabel: String?
+    public var polishedText: String?
+    public var polishedAt: Date?
 
     public var id: String { chunkId }
 
     public var isVisibleInTranscript: Bool {
         status == .done && !echoSuppressed && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var isPolished: Bool {
+        polishedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    public var effectiveText: String {
+        if let polished = polishedText?.trimmingCharacters(in: .whitespacesAndNewlines), !polished.isEmpty {
+            return polished
+        }
+        return text
+    }
+
+    public func displayText(preferPolished: Bool) -> String {
+        preferPolished ? effectiveText : text
     }
 
     public var effectiveSpeakerDisplayName: String {
@@ -487,7 +504,9 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
         echoSuppressed: Bool = false,
         errorMessage: String? = nil,
         updatedAt: Date = Date(),
-        speakerLabel: String? = nil
+        speakerLabel: String? = nil,
+        polishedText: String? = nil,
+        polishedAt: Date? = nil
     ) {
         self.chunkId = chunkId
         self.sequence = sequence
@@ -503,6 +522,8 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
         self.errorMessage = errorMessage
         self.updatedAt = updatedAt
         self.speakerLabel = speakerLabel
+        self.polishedText = polishedText
+        self.polishedAt = polishedAt
     }
 }
 
@@ -944,7 +965,11 @@ public struct TranscriptSelection: Codable, Sendable, Equatable {
         sequenceStart...sequenceEnd
     }
 
-    public static func from(segments: [TranscriptSegment], selectedText: String? = nil) -> TranscriptSelection? {
+    public static func from(
+        segments: [TranscriptSegment],
+        selectedText: String? = nil,
+        preferPolished: Bool = true
+    ) -> TranscriptSelection? {
         let visible = segments.filter(\.isVisibleInTranscript).sorted { lhs, rhs in
             if lhs.sequence != rhs.sequence { return lhs.sequence < rhs.sequence }
             return lhs.startOffsetSec < rhs.startOffsetSec
@@ -954,8 +979,10 @@ public struct TranscriptSelection: Codable, Sendable, Equatable {
         if let custom = selectedText?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
             text = custom
         } else {
-            text = visible.map { "\($0.effectiveSpeakerDisplayName)：\($0.text.trimmingCharacters(in: .whitespacesAndNewlines))" }
-                .joined(separator: "\n")
+            text = visible.map {
+                "\($0.effectiveSpeakerDisplayName)：\($0.displayText(preferPolished: preferPolished).trimmingCharacters(in: .whitespacesAndNewlines))"
+            }
+            .joined(separator: "\n")
         }
         var seenSpeakers: Set<SpeakerTrack> = []
         var orderedSpeakers: [SpeakerTrack] = []
@@ -1278,6 +1305,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var openAICompatFastModel: String
     public var openAICompatSlowModel: String
     public var openAICompatSummaryModel: String
+    public var openAICompatPolishModel: String
+    public var autoPolishTranscriptEnabled: Bool
     public var customSummaryPrompt: String
     public var chatGPTSummaryThinkingEffort: ChatGPTThinkingEffort
     public var allowInsecureOpenAIHTTP: Bool
@@ -1372,6 +1401,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
         case openAICompatFastModel
         case openAICompatSlowModel
         case openAICompatSummaryModel
+        case openAICompatPolishModel
+        case autoPolishTranscriptEnabled
         case customSummaryPrompt
         case chatGPTSummaryThinkingEffort
         case allowInsecureOpenAIHTTP
@@ -1456,6 +1487,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.openAICompatFastModel = try container.decodeIfPresent(String.self, forKey: .openAICompatFastModel) ?? defaults.openAICompatFastModel
         self.openAICompatSlowModel = try container.decodeIfPresent(String.self, forKey: .openAICompatSlowModel) ?? defaults.openAICompatSlowModel
         self.openAICompatSummaryModel = try container.decodeIfPresent(String.self, forKey: .openAICompatSummaryModel) ?? defaults.openAICompatSummaryModel
+        self.openAICompatPolishModel = try container.decodeIfPresent(String.self, forKey: .openAICompatPolishModel) ?? defaults.openAICompatPolishModel
+        self.autoPolishTranscriptEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoPolishTranscriptEnabled) ?? defaults.autoPolishTranscriptEnabled
         self.customSummaryPrompt = try container.decodeIfPresent(String.self, forKey: .customSummaryPrompt) ?? defaults.customSummaryPrompt
         self.chatGPTSummaryThinkingEffort = try container.decodeIfPresent(ChatGPTThinkingEffort.self, forKey: .chatGPTSummaryThinkingEffort) ?? defaults.chatGPTSummaryThinkingEffort
         self.allowInsecureOpenAIHTTP = try container.decodeIfPresent(Bool.self, forKey: .allowInsecureOpenAIHTTP) ?? defaults.allowInsecureOpenAIHTTP
@@ -1548,7 +1581,9 @@ public struct AppConfig: Codable, Sendable, Equatable {
         hotKeyBindings: [String: HotKeyBinding]? = nil,
         tingwuAutoCleanupCloudRecords: Bool = false,
         offlineRefinementBackend: OfflineRefinementBackendKind = .auto,
-        asrHubOnlineDiarizationEnabled: Bool = true
+        asrHubOnlineDiarizationEnabled: Bool = true,
+        openAICompatPolishModel: String = "",
+        autoPolishTranscriptEnabled: Bool = true
     ) {
         self.asrBaseURL = asrBaseURL
         self.asrProvider = asrProvider
@@ -1613,6 +1648,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.tingwuAutoCleanupCloudRecords = tingwuAutoCleanupCloudRecords
         self.offlineRefinementBackend = offlineRefinementBackend
         self.asrHubOnlineDiarizationEnabled = asrHubOnlineDiarizationEnabled
+        self.openAICompatPolishModel = openAICompatPolishModel
+        self.autoPolishTranscriptEnabled = autoPolishTranscriptEnabled
     }
 
     /// Merges built-in recipes with user custom recipes, deduplicated by normalized slash command
@@ -1662,6 +1699,12 @@ public struct AppConfig: Codable, Sendable, Equatable {
         let summaryTrimmed = openAICompatSummaryModel.trimmingCharacters(in: .whitespacesAndNewlines)
         if !summaryTrimmed.isEmpty { return summaryTrimmed }
         return effectiveSlowModel
+    }
+
+    public var effectivePolishModel: String {
+        let trimmed = openAICompatPolishModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return effectiveFastModel
     }
 
     public func effectiveFastLaneEnabled(for scenario: ScenarioProfile) -> Bool {

@@ -380,6 +380,7 @@ extension MeetingCoordinator {
                 } else {
                     self.showToast("✅ 离线精转完成：识别 \(result.speakerLabels.count) 位发言人、\(result.chapters.count) 个章节")
                 }
+                self.triggerAutoPolishAfterOfflineRefinement(sessionId: targetSessionId)
 
                 let refinedMinutesId = result.minutesId.trimmingCharacters(in: .whitespacesAndNewlines)
                 if targetBackend == .qianwenCloud, self.config.tingwuAutoCleanupCloudRecords, !refinedMinutesId.isEmpty {

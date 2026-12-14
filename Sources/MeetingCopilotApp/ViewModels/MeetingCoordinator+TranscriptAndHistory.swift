@@ -45,7 +45,7 @@ extension MeetingCoordinator {
         }
         guard !selectedSegmentIds.isEmpty else { return nil }
         let matched = visibleSegments.filter { selectedSegmentIds.contains($0.chunkId) }
-        return TranscriptSelection.from(segments: matched)
+        return TranscriptSelection.from(segments: matched, preferPolished: !showRawTranscript)
     }
 
     public var hasSelection: Bool {
@@ -675,6 +675,7 @@ extension MeetingCoordinator {
                 notifyASRHubPreviewIfFinalized(segment)
                 evaluateIncomingQuestionIfNeeded(segment)
                 evaluateAutoScenarioIfNeeded(segment)
+                scheduleLiveTranscriptPolishIfNeeded(for: segment, sessionId: sessionId)
                 return
             }
 
@@ -691,6 +692,7 @@ extension MeetingCoordinator {
             notifyASRHubPreviewIfFinalized(segment)
             evaluateIncomingQuestionIfNeeded(segment)
             evaluateAutoScenarioIfNeeded(segment)
+            scheduleLiveTranscriptPolishIfNeeded(for: segment, sessionId: sessionId)
             return
         }
 
@@ -730,6 +732,7 @@ extension MeetingCoordinator {
         notifyASRHubPreviewIfFinalized(segment)
         evaluateIncomingQuestionIfNeeded(segment)
         evaluateAutoScenarioIfNeeded(segment)
+        scheduleLiveTranscriptPolishIfNeeded(for: segment, sessionId: sessionId)
     }
 
     private func notifyASRHubPreviewIfFinalized(_ segment: TranscriptSegment) {
@@ -1193,6 +1196,7 @@ extension MeetingCoordinator {
         guard !query.isEmpty else { return [] }
         return visibleSegments.compactMap { seg in
             if seg.text.localizedCaseInsensitiveContains(query)
+                || (seg.polishedText?.localizedCaseInsensitiveContains(query) == true)
                 || seg.effectiveSpeakerDisplayName.localizedCaseInsensitiveContains(query) {
                 return seg.chunkId
             }
@@ -1255,7 +1259,7 @@ extension MeetingCoordinator {
     }
 
     public func copyTranscriptSegment(_ seg: TranscriptSegment, includeMetadata: Bool) {
-        let clean = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = seg.displayText(preferPolished: !showRawTranscript).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         let payload: String
         if includeMetadata {

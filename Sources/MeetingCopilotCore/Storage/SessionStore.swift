@@ -763,6 +763,129 @@ public actor SessionStore {
         )
     }
 
+    /// Applies 1:1 LLM-polished text updates keyed by `chunkId`, atomically rewrites `transcript.jsonl`,
+    /// refreshes the in-memory session cache, and re-renders `transcript.md` using `effectiveText`.
+    @discardableResult
+    public func applyPolishedSegments(
+        _ updates: [String: String],
+        polishedAt: Date = Date(),
+        sessionId: String
+    ) throws -> [TranscriptSegment] {
+        guard Self.isValidSessionId(sessionId) else {
+            throw SessionStoreError.sessionNotFound(sessionId)
+        }
+        try warmCacheIfNeeded(sessionId: sessionId)
+        guard var cached = sessionCache[sessionId] else {
+            throw SessionStoreError.sessionNotFound(sessionId)
+        }
+        guard !updates.isEmpty else {
+            return cached.segments
+        }
+
+        var didMutate = false
+        for (chunkId, rawPolished) in updates {
+            let trimmed = rawPolished.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, var existing = cached.segmentsByChunkId[chunkId] else {
+                continue
+            }
+            if existing.polishedText != trimmed || existing.polishedAt == nil {
+                existing.polishedText = trimmed
+                existing.polishedAt = polishedAt
+                cached.segmentsByChunkId[chunkId] = existing
+                didMutate = true
+            }
+        }
+
+        guard didMutate else {
+            return cached.segments
+        }
+
+        let sortedSegments = cached.segmentsByChunkId.values.sorted(by: Self.segmentComesBefore)
+        let dir = sessionDirectory(for: sessionId)
+        cancelMarkdownFlushTask(for: sessionId)
+
+        let encoder = MeetingCoding.makeEncoder(prettyPrinted: false)
+        var jsonlData = Data()
+        for seg in sortedSegments {
+            let line = try encoder.encode(seg)
+            jsonlData.append(line)
+            jsonlData.append(0x0A)
+        }
+        try atomicWrite(data: jsonlData, to: dir.appendingPathComponent("transcript.jsonl"))
+        cached.segments = sortedSegments
+        cached.markdownDirty = true
+        cached.lastAccessAt = Date()
+        sessionCache[sessionId] = cached
+
+        try renderAndWriteTranscriptMarkdown(
+            metadata: cached.metadata,
+            segments: sortedSegments,
+            bookmarks: cached.bookmarks,
+            in: dir
+        )
+
+        cached.markdownDirty = false
+        cached.lastAccessAt = Date()
+        sessionCache[sessionId] = cached
+        return sortedSegments
+    }
+
+    /// Clears `polishedText` and `polishedAt` for all segments in the session, atomically rewrites
+    /// `transcript.jsonl`, and re-renders `transcript.md` with original ASR text.
+    @discardableResult
+    public func clearPolishedSegments(sessionId: String) throws -> [TranscriptSegment] {
+        guard Self.isValidSessionId(sessionId) else {
+            throw SessionStoreError.sessionNotFound(sessionId)
+        }
+        try warmCacheIfNeeded(sessionId: sessionId)
+        guard var cached = sessionCache[sessionId] else {
+            throw SessionStoreError.sessionNotFound(sessionId)
+        }
+
+        var didMutate = false
+        for (chunkId, var seg) in cached.segmentsByChunkId {
+            if seg.polishedText != nil || seg.polishedAt != nil {
+                seg.polishedText = nil
+                seg.polishedAt = nil
+                cached.segmentsByChunkId[chunkId] = seg
+                didMutate = true
+            }
+        }
+
+        guard didMutate else {
+            return cached.segments
+        }
+
+        let sortedSegments = cached.segmentsByChunkId.values.sorted(by: Self.segmentComesBefore)
+        let dir = sessionDirectory(for: sessionId)
+        cancelMarkdownFlushTask(for: sessionId)
+
+        let encoder = MeetingCoding.makeEncoder(prettyPrinted: false)
+        var jsonlData = Data()
+        for seg in sortedSegments {
+            let line = try encoder.encode(seg)
+            jsonlData.append(line)
+            jsonlData.append(0x0A)
+        }
+        try atomicWrite(data: jsonlData, to: dir.appendingPathComponent("transcript.jsonl"))
+        cached.segments = sortedSegments
+        cached.markdownDirty = true
+        cached.lastAccessAt = Date()
+        sessionCache[sessionId] = cached
+
+        try renderAndWriteTranscriptMarkdown(
+            metadata: cached.metadata,
+            segments: sortedSegments,
+            bookmarks: cached.bookmarks,
+            in: dir
+        )
+
+        cached.markdownDirty = false
+        cached.lastAccessAt = Date()
+        sessionCache[sessionId] = cached
+        return sortedSegments
+    }
+
     // MARK: - Append-Only Audio Chunk Timeline Manifest (chunks_manifest.jsonl)
 
     public func appendAudioChunkManifest(_ entry: AudioChunkManifestEntry, sessionId: String) throws {
@@ -1103,14 +1226,16 @@ public actor SessionStore {
         }
         for seg in session.segments where seg.isVisibleInTranscript {
             if hits.count >= maxHits { return }
-            if seg.text.lowercased().contains(loweredQuery) {
+            let matchesRaw = seg.text.lowercased().contains(loweredQuery)
+            let matchesPolished = seg.polishedText?.lowercased().contains(loweredQuery) ?? false
+            if matchesRaw || matchesPolished {
                 hits.append(TranscriptSearchHit(
                     sessionId: session.metadata.sessionId,
                     sessionTitle: session.metadata.title,
                     chunkId: seg.chunkId,
                     speaker: seg.speaker,
                     offsetSec: seg.startOffsetSec,
-                    text: seg.text,
+                    text: seg.effectiveText,
                     isBookmark: false,
                     source: .transcript,
                     sequence: seg.sequence
@@ -1244,7 +1369,7 @@ public actor SessionStore {
                 case .segment(let seg):
                     let clock = MeetingCoding.formatClockTime(startedAt: metadata.startedAt, offsetSec: seg.startOffsetSec)
                     let rel = MeetingCoding.formatOffset(seg.startOffsetSec)
-                    let cleanText = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanText = seg.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines)
                     lines.append("- **[\(clock) | \(rel)] \(seg.effectiveSpeakerDisplayName)**：\(cleanText)")
                 case .bookmark(let bm):
                     let clock = MeetingCoding.formatClockTime(startedAt: metadata.startedAt, offsetSec: bm.offsetSec)

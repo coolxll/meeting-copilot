@@ -73,6 +73,7 @@ public struct TranscriptColumnView: View {
                             sessionStartedAt: coordinator.currentSession?.startedAt ?? Date(timeIntervalSince1970: 0),
                             transcriptRevision: coordinator.transcriptRevision,
                             preFilteredVisibleSegments: true,
+                            preferPolished: !coordinator.showRawTranscript,
                             searchQuery: coordinator.showTranscriptSearchBar ? coordinator.transcriptSearchQuery : "",
                             isAutoScrollEnabled: coordinator.isAutoScrollEnabled,
                             scrollJumpRequest: coordinator.scrollJumpRequest,
@@ -351,6 +352,27 @@ public struct TranscriptColumnView: View {
                 .controlSize(.mini)
             }
 
+            if coordinator.showRawTranscript && coordinator.polishedSegmentsCount > 0 {
+                Button {
+                    coordinator.toggleShowRawTranscript()
+                } label: {
+                    Text("原文")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.18), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.orange.opacity(0.45), lineWidth: 0.7)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("当前显示 ASR 原文，点击切回 LLM 润色稿")
+            }
+
+            transcriptPolishMenu
+
             Button {
                 if coordinator.showTranscriptSearchBar {
                     coordinator.closeTranscriptSearchBar()
@@ -386,6 +408,109 @@ public struct TranscriptColumnView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
+    }
+
+    private var transcriptPolishMenu: some View {
+        let isPolishing = coordinator.isPolishingTranscript
+        let polishedCount = coordinator.polishedSegmentsCount
+        let unpolishedCount = coordinator.unpolishedSegmentsCount
+        let canPolish = coordinator.canPolishTranscript
+
+        return Menu {
+            if isPolishing {
+                Button {
+                    coordinator.stopTranscriptPolish()
+                } label: {
+                    Label(
+                        "停止润色 (\(coordinator.polishProgressCompleted)/\(coordinator.polishProgressTotal))",
+                        systemImage: "stop.circle"
+                    )
+                }
+            } else {
+                Button {
+                    coordinator.polishCurrentSessionTranscript(forceRepolish: false)
+                } label: {
+                    Label("润色未处理片段 (\(unpolishedCount))", systemImage: "sparkles")
+                }
+                .disabled(unpolishedCount == 0 || !canPolish)
+            }
+
+            Button {
+                coordinator.polishCurrentSessionTranscript(forceRepolish: true)
+            } label: {
+                Label("全部重新润色", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .disabled(isPolishing || !canPolish)
+
+            Divider()
+
+            if polishedCount > 0 {
+                Button {
+                    coordinator.toggleShowRawTranscript()
+                } label: {
+                    Label(
+                        coordinator.showRawTranscript ? "切换为查看润色稿" : "切换为查看原文",
+                        systemImage: coordinator.showRawTranscript ? "wand.and.stars" : "doc.plaintext"
+                    )
+                }
+            }
+
+            Button {
+                coordinator.toggleAutoPolishTranscript()
+            } label: {
+                if coordinator.config.autoPolishTranscriptEnabled {
+                    Label("会中自动润色", systemImage: "checkmark")
+                } else {
+                    Text("会中自动润色")
+                }
+            }
+
+            if polishedCount > 0 {
+                Divider()
+                Button(role: .destructive) {
+                    coordinator.clearCurrentSessionPolish()
+                } label: {
+                    Label("清除润色（还原原文）", systemImage: "trash")
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if isPolishing {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.65)
+                    Text("\(coordinator.polishProgressCompleted)/\(coordinator.polishProgressTotal)")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.mint)
+                } else {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(
+                            polishedCount > 0 && !coordinator.showRawTranscript
+                                ? .mint
+                                : .white.opacity(0.62)
+                        )
+                }
+            }
+            .padding(.horizontal, isPolishing ? 6 : 0)
+            .frame(minWidth: 20, minHeight: 20)
+            .background(
+                isPolishing
+                    ? Color.mint.opacity(0.16)
+                    : (polishedCount > 0 && !coordinator.showRawTranscript ? Color.mint.opacity(0.12) : Color.clear),
+                in: Capsule()
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(
+            isPolishing
+                ? "正在润色逐字稿（\(coordinator.polishProgressCompleted)/\(coordinator.polishProgressTotal)）"
+                : (polishedCount > 0
+                    ? "LLM 逐字稿润色（已润色 \(polishedCount) 段）"
+                    : "LLM 逐字稿润色")
+        )
     }
 
     private var transcriptSearchBar: some View {
@@ -923,11 +1048,19 @@ public struct TranscriptColumnView: View {
                     : (isActiveSearchMatch ? Color.yellow.opacity(0.55) : Color.clear)))
 
         return HStack(alignment: .top, spacing: 7) {
-            Text(clock)
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.45))
-                .frame(width: 34, alignment: .leading)
-                .padding(.top, 1.5)
+            HStack(spacing: 2.5) {
+                Text(clock)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.45))
+                if seg.isPolished && !coordinator.showRawTranscript {
+                    Image(systemName: "sparkle")
+                        .font(.system(size: 6.5, weight: .semibold))
+                        .foregroundStyle(.mint.opacity(0.85))
+                        .help("已 LLM 润色\n原文：\(seg.text)")
+                }
+            }
+            .frame(width: 42, alignment: .leading)
+            .padding(.top, 1.5)
 
             Button {
                 coordinator.beginSpeakerRename(
@@ -1205,7 +1338,8 @@ public struct TranscriptColumnView: View {
                 .italic()
                 .foregroundStyle(.white.opacity(0.5))
         } else {
-            Text(highlightedSegmentText(seg.text, query: activeSearchQuery, isActiveMatch: isActiveSearchMatch))
+            let displayBody = seg.displayText(preferPolished: !coordinator.showRawTranscript)
+            Text(highlightedSegmentText(displayBody, query: activeSearchQuery, isActiveMatch: isActiveSearchMatch))
                 .font(.system(size: 12))
                 .foregroundStyle(.white.opacity(0.92))
                 .frame(maxWidth: .infinity, alignment: .leading)

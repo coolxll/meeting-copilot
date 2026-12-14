@@ -293,7 +293,7 @@ public enum ScenarioAutoClassifier {
     ) -> ClassificationResult? {
         let finalized = segments.filter(\.isVisibleInTranscript)
         let combinedTranscript = finalized
-            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { $0.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
 
@@ -328,7 +328,7 @@ public enum ScenarioAutoClassifier {
     ) -> ScenarioProfile {
         let finalized = segments.filter(\.isVisibleInTranscript)
         let combinedTranscript = finalized
-            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { $0.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
 

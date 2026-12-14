@@ -86,14 +86,14 @@ public enum SidebarInsightParser {
             userLines.append("【前 30 秒铺垫（仅供参考语境，不要重复提取旧词）】")
             for seg in leadInSegments {
                 let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: seg.startOffsetSec)
-                userLines.append("[seq \(seg.sequence) | \(clock)] \(seg.effectiveSpeakerDisplayName)：\(seg.text.trimmingCharacters(in: .whitespacesAndNewlines))")
+                userLines.append("[seq \(seg.sequence) | \(clock)] \(seg.effectiveSpeakerDisplayName)：\(seg.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines))")
             }
         }
         userLines.append("")
         userLines.append("【本轮新增逐字稿】")
         for seg in newSegments {
             let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: seg.startOffsetSec)
-            userLines.append("[seq \(seg.sequence) | \(clock)] \(seg.effectiveSpeakerDisplayName)：\(seg.text.trimmingCharacters(in: .whitespacesAndNewlines))")
+            userLines.append("[seq \(seg.sequence) | \(clock)] \(seg.effectiveSpeakerDisplayName)：\(seg.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
 
         return (system: systemLines.joined(separator: "\n"), user: userLines.joined(separator: "\n"))
@@ -173,7 +173,7 @@ public enum SidebarInsightParser {
         } else {
             for seg in windowSegments {
                 let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: seg.startOffsetSec)
-                userLines.append("[seq \(seg.sequence) | \(clock)] \(seg.effectiveSpeakerDisplayName)：\(seg.text.trimmingCharacters(in: .whitespacesAndNewlines))")
+                userLines.append("[seq \(seg.sequence) | \(clock)] \(seg.effectiveSpeakerDisplayName)：\(seg.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines))")
             }
         }
 
@@ -805,13 +805,13 @@ public actor SidebarInsightEngine {
         }
 
         let newChars = newSegments.reduce(0) { acc, seg in
-            acc + seg.text.trimmingCharacters(in: .whitespacesAndNewlines).count
+            acc + seg.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines).count
         }
         guard newChars >= max(1, fastConfig.minNewCharacters) else {
             return []
         }
 
-        let hasSentenceEnd = SidebarInsightParser.endsWithSentenceBoundary(newSegments.last?.text ?? "")
+        let hasSentenceEnd = SidebarInsightParser.endsWithSentenceBoundary(newSegments.last?.effectiveText ?? "")
         if firstFastPendingAt == nil {
             firstFastPendingAt = now
         }
@@ -963,7 +963,7 @@ public actor SidebarInsightEngine {
         let newSegments = visibleAll.filter { !slowEvaluatedChunkIds.contains($0.chunkId) }
         let newBookmarks = session.bookmarks.filter { !slowEvaluatedBookmarkIds.contains($0.id) }
         let newChars = newSegments.reduce(0) { acc, seg in
-            acc + seg.text.trimmingCharacters(in: .whitespacesAndNewlines).count
+            acc + seg.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines).count
         }
 
         let hasNewBookmark = !newBookmarks.isEmpty

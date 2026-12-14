@@ -465,6 +465,7 @@ extension MeetingCoordinator {
         activeOfflineRefinementTask = nil
         isRefiningOffline = false
         offlineRefinementProgress = nil
+        cancelTranscriptPolishTasks()
         let qaBackend = activeQABackend
         activeQABackend = nil
         let oaiReqId = activeOpenAIRequestId

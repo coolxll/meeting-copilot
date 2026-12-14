@@ -64,7 +64,7 @@ public struct SelectionContextPacker: Sendable {
         var keptReversed: [TranscriptSegment] = []
         var usedChars = 0
         for seg in effectiveTimeFiltered.reversed() {
-            let segLen = seg.text.trimmingCharacters(in: .whitespacesAndNewlines).count + 20
+            let segLen = seg.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines).count + 20
             if !keptReversed.isEmpty && usedChars + segLen > charBudget {
                 break
             }
@@ -184,7 +184,7 @@ public struct SelectionContextPacker: Sendable {
         } else {
             for seg in capped.includedSegments {
                 let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: seg.startOffsetSec)
-                let clean = sanitizeUntrustedText(seg.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                let clean = sanitizeUntrustedText(seg.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines))
                 untrustedLines.append("[\(clock)] \(seg.effectiveSpeakerDisplayName)：\(clean)")
             }
         }
@@ -203,7 +203,7 @@ public struct SelectionContextPacker: Sendable {
                 untrustedLines.append("【焦点选句前后约 1 分钟背景】")
                 for seg in surrounding {
                     let clock = MeetingCoding.formatClockTime(startedAt: meta.startedAt, offsetSec: seg.startOffsetSec)
-                    let clean = sanitizeUntrustedText(seg.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let clean = sanitizeUntrustedText(seg.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines))
                     untrustedLines.append("[\(clock)] \(seg.effectiveSpeakerDisplayName) (seq \(seg.sequence))：\(clean)")
                 }
             }
@@ -493,7 +493,7 @@ public struct SelectionContextPacker: Sendable {
 
     private static func formatClockSecondsLine(startedAt: Date, segment: TranscriptSegment) -> String {
         let clock = formatClockSeconds(startedAt: startedAt, offsetSec: segment.startOffsetSec)
-        let clean = sanitizeUntrustedText(segment.text.trimmingCharacters(in: .whitespacesAndNewlines))
+        let clean = sanitizeUntrustedText(segment.effectiveText.trimmingCharacters(in: .whitespacesAndNewlines))
         return "[\(clock)] \(segment.effectiveSpeakerDisplayName)（sequence \(segment.sequence)）：\(clean)"
     }
 

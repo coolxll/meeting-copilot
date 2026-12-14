@@ -10,6 +10,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
     public let sessionStartedAt: Date
     public let transcriptRevision: Int?
     public let preFilteredVisibleSegments: Bool
+    public let preferPolished: Bool
     public let searchQuery: String
     public let hasLiveDraft: Bool
     public let isAutoScrollEnabled: Bool
@@ -25,6 +26,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         sessionStartedAt: Date,
         transcriptRevision: Int? = nil,
         preFilteredVisibleSegments: Bool = false,
+        preferPolished: Bool = true,
         searchQuery: String = "",
         hasLiveDraft: Bool = false,
         isAutoScrollEnabled: Bool,
@@ -39,6 +41,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         self.sessionStartedAt = sessionStartedAt
         self.transcriptRevision = transcriptRevision
         self.preFilteredVisibleSegments = preFilteredVisibleSegments
+        self.preferPolished = preferPolished
         self.searchQuery = searchQuery
         self.hasLiveDraft = hasLiveDraft
         self.isAutoScrollEnabled = isAutoScrollEnabled
@@ -114,6 +117,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         let fastKey = RenderStateKey(
             transcriptRevision: transcriptRevision,
             startedAtEpochSec: startedAtEpochSec,
+            preferPolished: preferPolished,
             highlightedSequenceRange: highlightedSequenceRange,
             searchQuery: searchQuery,
             hasLiveDraft: hasLiveDraft,
@@ -131,6 +135,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
             let structureMetadata = Self.makeStructureMetadata(
                 bookmarks: bookmarks,
                 startedAtEpochSec: startedAtEpochSec,
+                preferPolished: preferPolished,
                 highlightedRange: highlightedSequenceRange,
                 searchQuery: searchQuery,
                 hasLiveDraft: hasLiveDraft
@@ -210,7 +215,8 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
                 rendered: rendered,
                 spans: coordinator.spans,
                 maxBookmarkOffsetSec: structureMetadata.maxBookmarkOffsetSec,
-                highlightedRange: highlightedSequenceRange
+                highlightedRange: highlightedSequenceRange,
+                preferPolished: preferPolished
                ) {
                 let prevSelection = textView.selectedRange()
                 let savedOrigin = scrollView.contentView.bounds.origin
@@ -241,12 +247,13 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
                         startedAt: sessionStartedAt,
                         highlightedRange: highlightedSequenceRange,
                         searchQuery: searchQuery,
+                        preferPolished: preferPolished,
                         typography: typography
                     )
                     appendBuffer.append(segAttr)
                     let segRange = NSRange(location: segStart, length: segAttr.length)
                     let isHighlighted = highlightedSequenceRange?.contains(seg.sequence) == true
-                    let hash = Self.segmentRenderHash(seg, highlighted: isHighlighted)
+                    let hash = Self.segmentRenderHash(seg, highlighted: isHighlighted, preferPolished: preferPolished)
                     newSpans.append(SegmentCharSpan(range: segRange, segment: seg))
                     newRanges.append((chunkId: seg.chunkId, nsRange: segRange, textHash: hash))
                     if idx < visible.count - 1 {
@@ -267,7 +274,10 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
                     coordinator.selectedAnchor = nil
                 } else if prevSelection.length > 0 && NSMaxRange(prevSelection) <= fullLen {
                     textView.setSelectedRange(prevSelection)
-                } else if let restoredRange = coordinator.resolvedSelectionRange(in: coordinator.spans, maxLength: fullLen) {
+                } else if let restoredRange = coordinator.resolvedSelectionRange(
+                    in: coordinator.spans,
+                    text: textStorage.string as NSString
+                ) {
                     textView.setSelectedRange(restoredRange)
                 }
                 coordinator.isProgrammaticUpdate = false
@@ -278,70 +288,91 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
                 return .incrementalAppend
             }
 
-            // Path 2: Same visible segment count -> either zero visual diff (no-op) or single-segment in-place update
+            // Path 2: Same visible segment count -> zero diff or in-place incremental replace (1 or more segments)
             if visible.count == rendered.count {
-                let diffResult = Self.detectSingleSegmentChange(
+                let diffResult = Self.detectSegmentChanges(
                     visible: visible,
                     rendered: rendered,
                     spans: coordinator.spans,
-                    highlightedRange: highlightedSequenceRange
+                    highlightedRange: highlightedSequenceRange,
+                    preferPolished: preferPolished
                 )
                 switch diffResult {
                 case .noChange:
                     return .noChange
-                case .singleChange(let changedIndex, let newHash):
-                    let oldRange = rendered[changedIndex].nsRange
-                    if NSMaxRange(oldRange) <= textStorage.length {
-                        let updatedSeg = visible[changedIndex]
-                        let prevSelection = textView.selectedRange()
+                case .changedIndices(let changes):
+                    let allRangesValid = changes.allSatisfy { NSMaxRange(rendered[$0.index].nsRange) <= textStorage.length }
+                    if allRangesValid {
+                        var adjustedSelection = textView.selectedRange()
+                        var selectionOverlapped = false
                         let savedOrigin = scrollView.contentView.bounds.origin
-                        let replacementAttr = Self.formatSegmentAttributedString(
-                            updatedSeg,
-                            startedAt: sessionStartedAt,
-                            highlightedRange: highlightedSequenceRange,
-                            searchQuery: searchQuery,
-                            typography: typography
-                        )
-                        let newRange = NSRange(location: oldRange.location, length: replacementAttr.length)
-                        let delta = replacementAttr.length - oldRange.length
 
                         coordinator.isProgrammaticUpdate = true
                         textStorage.beginEditing()
-                        textStorage.replaceCharacters(in: oldRange, with: replacementAttr)
+                        // Replace in reverse index order so earlier ranges stay valid while mutating.
+                        for change in changes.reversed() {
+                            let idx = change.index
+                            let oldRange = coordinator.renderedSegmentRanges[idx].nsRange
+                            let updatedSeg = visible[idx]
+                            let replacementAttr = Self.formatSegmentAttributedString(
+                                updatedSeg,
+                                startedAt: sessionStartedAt,
+                                highlightedRange: highlightedSequenceRange,
+                                searchQuery: searchQuery,
+                                preferPolished: preferPolished,
+                                typography: typography
+                            )
+                            let newRange = NSRange(location: oldRange.location, length: replacementAttr.length)
+                            let delta = replacementAttr.length - oldRange.length
+
+                            textStorage.replaceCharacters(in: oldRange, with: replacementAttr)
+
+                            coordinator.renderedSegmentRanges[idx] = (
+                                chunkId: updatedSeg.chunkId,
+                                nsRange: newRange,
+                                textHash: change.newHash
+                            )
+                            coordinator.spans[idx] = SegmentCharSpan(range: newRange, segment: updatedSeg)
+                            if delta != 0 && (idx + 1) < coordinator.renderedSegmentRanges.count {
+                                for j in (idx + 1)..<coordinator.renderedSegmentRanges.count {
+                                    coordinator.renderedSegmentRanges[j].nsRange.location += delta
+                                    coordinator.spans[j].range.location += delta
+                                }
+                            }
+
+                            if adjustedSelection.length > 0 && !selectionOverlapped {
+                                if adjustedSelection.location >= NSMaxRange(oldRange) {
+                                    adjustedSelection.location = max(0, adjustedSelection.location + delta)
+                                } else if NSMaxRange(adjustedSelection) > oldRange.location {
+                                    selectionOverlapped = true
+                                }
+                            }
+                        }
                         textStorage.endEditing()
 
-                        coordinator.renderedSegmentRanges[changedIndex] = (
-                            chunkId: updatedSeg.chunkId,
-                            nsRange: newRange,
-                            textHash: newHash
-                        )
-                        coordinator.spans[changedIndex] = SegmentCharSpan(range: newRange, segment: updatedSeg)
-                        if delta != 0 && (changedIndex + 1) < coordinator.renderedSegmentRanges.count {
-                            for j in (changedIndex + 1)..<coordinator.renderedSegmentRanges.count {
-                                coordinator.renderedSegmentRanges[j].nsRange.location += delta
-                                coordinator.spans[j].range.location += delta
-                            }
-                        }
-
                         let fullLen = textStorage.length
+                        let hadSelection = hasActiveSelection || coordinator.selectedAnchor != nil
+                        var shouldSyncSelectionUpstream = false
                         if shouldClearSelection {
                             coordinator.selectedAnchor = nil
-                        } else if prevSelection.length > 0 && NSMaxRange(prevSelection) <= oldRange.location {
-                            textView.setSelectedRange(prevSelection)
-                        } else if prevSelection.length > 0 && prevSelection.location >= NSMaxRange(oldRange) {
-                            let shifted = NSRange(
-                                location: max(0, prevSelection.location + delta),
-                                length: prevSelection.length
-                            )
-                            if NSMaxRange(shifted) <= fullLen {
-                                textView.setSelectedRange(shifted)
-                            }
-                        } else if let restoredRange = coordinator.resolvedSelectionRange(in: coordinator.spans, maxLength: fullLen) {
+                        } else if adjustedSelection.length > 0 && !selectionOverlapped && NSMaxRange(adjustedSelection) <= fullLen {
+                            textView.setSelectedRange(adjustedSelection)
+                            coordinator.refreshSelectionAnchor(for: adjustedSelection, text: textStorage.string as NSString)
+                        } else if let restoredRange = coordinator.resolvedSelectionRange(
+                            in: coordinator.spans,
+                            text: textStorage.string as NSString
+                        ) {
                             textView.setSelectedRange(restoredRange)
-                        } else if coordinator.selectedAnchor != nil {
+                            shouldSyncSelectionUpstream = true
+                        } else if hadSelection {
+                            textView.setSelectedRange(NSRange(location: 0, length: 0))
                             coordinator.selectedAnchor = nil
+                            shouldSyncSelectionUpstream = true
                         }
                         coordinator.isProgrammaticUpdate = false
+                        if shouldSyncSelectionUpstream {
+                            coordinator.syncSelectionToUpstream(textView: textView)
+                        }
 
                         if (!isAutoScrollEnabled || hasActiveSelection) && !hasUnhandledJump {
                             Self.restoreScrollOriginIfMoved(savedOrigin, in: scrollView, textView: textView, coordinator: coordinator)
@@ -365,6 +396,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
             startedAt: sessionStartedAt,
             highlightedRange: highlightedSequenceRange,
             searchQuery: searchQuery,
+            preferPolished: preferPolished,
             typography: typography
         )
 
@@ -377,15 +409,25 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         textStorage.setAttributedString(attributed)
         textStorage.endEditing()
 
-        let fullLen = attributed.length
+        let hadSelection = hasActiveSelection || coordinator.selectedAnchor != nil
+        var shouldSyncSelectionUpstream = false
         if shouldClearSelection {
             coordinator.selectedAnchor = nil
-        } else if let restoredRange = coordinator.resolvedSelectionRange(in: spans, maxLength: fullLen) {
+        } else if let restoredRange = coordinator.resolvedSelectionRange(
+            in: spans,
+            text: attributed.string as NSString
+        ) {
             textView.setSelectedRange(restoredRange)
-        } else if coordinator.selectedAnchor != nil {
+            shouldSyncSelectionUpstream = true
+        } else if hadSelection {
+            textView.setSelectedRange(NSRange(location: 0, length: 0))
             coordinator.selectedAnchor = nil
+            shouldSyncSelectionUpstream = true
         }
         coordinator.isProgrammaticUpdate = false
+        if shouldSyncSelectionUpstream {
+            coordinator.syncSelectionToUpstream(textView: textView)
+        }
 
         if (!isAutoScrollEnabled || hasActiveSelection) && !hasUnhandledJump && previousStartedAt == structureMetadata.startedAtEpochSec {
             Self.restoreScrollOriginIfMoved(savedOrigin, in: scrollView, textView: textView, coordinator: coordinator)
@@ -424,6 +466,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
     fileprivate struct RenderStateKey: Equatable {
         let transcriptRevision: Int?
         let startedAtEpochSec: Int
+        let preferPolished: Bool
         let highlightedSequenceRange: ClosedRange<Int>?
         let searchQuery: String
         let hasLiveDraft: Bool
@@ -433,6 +476,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
 
     fileprivate struct StructureMetadata: Equatable {
         let startedAtEpochSec: Int
+        let preferPolished: Bool
         let highlightedSequenceRange: ClosedRange<Int>?
         let searchQuery: String
         let hasLiveDraft: Bool
@@ -466,9 +510,9 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         var segment: TranscriptSegment
     }
 
-    private enum SingleChangeDetection {
+    private enum SegmentChangeDetection {
         case noChange
-        case singleChange(index: Int, newHash: Int)
+        case changedIndices([(index: Int, newHash: Int)])
         case requiresFullRebuild
     }
 
@@ -494,6 +538,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
     private static func makeStructureMetadata(
         bookmarks: [Bookmark],
         startedAtEpochSec: Int,
+        preferPolished: Bool,
         highlightedRange: ClosedRange<Int>?,
         searchQuery: String,
         hasLiveDraft: Bool
@@ -515,6 +560,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         }
         return StructureMetadata(
             startedAtEpochSec: startedAtEpochSec,
+            preferPolished: preferPolished,
             highlightedSequenceRange: highlightedRange,
             searchQuery: searchQuery,
             hasLiveDraft: hasLiveDraft,
@@ -523,7 +569,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         )
     }
 
-    private static func segmentRenderHash(_ seg: TranscriptSegment, highlighted: Bool) -> Int {
+    private static func segmentRenderHash(_ seg: TranscriptSegment, highlighted: Bool, preferPolished: Bool) -> Int {
         var hasher = Hasher()
         hasher.combine(seg.chunkId)
         hasher.combine(seg.sequence)
@@ -531,7 +577,8 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         hasher.combine(seg.speakerLabel)
         hasher.combine(seg.startOffsetSec.bitPattern)
         hasher.combine(seg.status)
-        hasher.combine(seg.text)
+        hasher.combine(seg.displayText(preferPolished: preferPolished))
+        hasher.combine(preferPolished)
         hasher.combine(highlighted)
         return hasher.finalize()
     }
@@ -551,7 +598,8 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         rendered: [(chunkId: String, nsRange: NSRange, textHash: Int)],
         spans: [SegmentCharSpan],
         maxBookmarkOffsetSec: Double?,
-        highlightedRange: ClosedRange<Int>?
+        highlightedRange: ClosedRange<Int>?,
+        preferPolished: Bool
     ) -> Bool {
         guard rendered.count == spans.count, !rendered.isEmpty, visible.count > rendered.count else {
             return false
@@ -561,7 +609,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
             let seg = visible[idx]
             guard seg.chunkId == rendered[idx].chunkId else { return false }
             let isHighlighted = highlightedRange?.contains(seg.sequence) == true
-            if segmentRenderHash(seg, highlighted: isHighlighted) != rendered[idx].textHash {
+            if segmentRenderHash(seg, highlighted: isHighlighted, preferPolished: preferPolished) != rendered[idx].textHash {
                 return false
             }
         }
@@ -580,40 +628,36 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         return true
     }
 
-    private static func detectSingleSegmentChange(
+    private static func detectSegmentChanges(
         visible: [TranscriptSegment],
         rendered: [(chunkId: String, nsRange: NSRange, textHash: Int)],
         spans: [SegmentCharSpan],
-        highlightedRange: ClosedRange<Int>?
-    ) -> SingleChangeDetection {
+        highlightedRange: ClosedRange<Int>?,
+        preferPolished: Bool
+    ) -> SegmentChangeDetection {
         guard visible.count == rendered.count, rendered.count == spans.count else {
             return .requiresFullRebuild
         }
-        var changedIndex: Int?
-        var changedHash: Int = 0
+        var changes: [(index: Int, newHash: Int)] = []
         for idx in 0..<visible.count {
             let seg = visible[idx]
             guard seg.chunkId == rendered[idx].chunkId else {
                 return .requiresFullRebuild
             }
             let isHighlighted = highlightedRange?.contains(seg.sequence) == true
-            let hash = segmentRenderHash(seg, highlighted: isHighlighted)
+            let hash = segmentRenderHash(seg, highlighted: isHighlighted, preferPolished: preferPolished)
             if hash != rendered[idx].textHash {
-                if changedIndex != nil {
-                    return .requiresFullRebuild
-                }
                 let oldSeg = spans[idx].segment
                 if abs(seg.startOffsetSec - oldSeg.startOffsetSec) > 0.001 || seg.sequence != oldSeg.sequence {
                     return .requiresFullRebuild
                 }
-                changedIndex = idx
-                changedHash = hash
+                changes.append((index: idx, newHash: hash))
             }
         }
-        if let changedIndex {
-            return .singleChange(index: changedIndex, newHash: changedHash)
+        if changes.isEmpty {
+            return .noChange
         }
-        return .noChange
+        return .changedIndices(changes)
     }
 
     private static func formatSegmentAttributedString(
@@ -621,6 +665,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         startedAt: Date,
         highlightedRange: ClosedRange<Int>?,
         searchQuery: String,
+        preferPolished: Bool,
         typography: RenderTypography
     ) -> NSAttributedString {
         let clock = MeetingCoding.formatClockTime(startedAt: startedAt, offsetSec: seg.startOffsetSec)
@@ -649,7 +694,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
             bodyAttrs[.backgroundColor] = bgColor
         }
 
-        let clean = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = seg.displayText(preferPolished: preferPolished).trimmingCharacters(in: .whitespacesAndNewlines)
         let out = NSMutableAttributedString()
         out.append(NSAttributedString(string: "[\(clock)] ", attributes: timeAttrs))
         out.append(NSAttributedString(string: "\(seg.effectiveSpeakerDisplayName)：", attributes: speakerAttrs))
@@ -681,6 +726,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         startedAt: Date,
         highlightedRange: ClosedRange<Int>?,
         searchQuery: String,
+        preferPolished: Bool,
         typography: RenderTypography
     ) -> (NSAttributedString, [SegmentCharSpan], [(chunkId: String, nsRange: NSRange, textHash: Int)], Bool) {
         let result = NSMutableAttributedString()
@@ -731,12 +777,13 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
                     startedAt: startedAt,
                     highlightedRange: highlightedRange,
                     searchQuery: searchQuery,
+                    preferPolished: preferPolished,
                     typography: typography
                 )
                 result.append(segAttr)
                 let segRange = NSRange(location: startLoc, length: segAttr.length)
                 let isHighlighted = highlightedRange?.contains(seg.sequence) == true
-                let hash = segmentRenderHash(seg, highlighted: isHighlighted)
+                let hash = segmentRenderHash(seg, highlighted: isHighlighted, preferPolished: preferPolished)
                 spans.append(SegmentCharSpan(range: segRange, segment: seg))
                 renderedRanges.append((chunkId: seg.chunkId, nsRange: segRange, textHash: hash))
                 if hasMore {
@@ -768,6 +815,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
         let endChunkId: String
         let endLocalOffset: Int
         let length: Int
+        let selectedText: String
     }
 
     @MainActor
@@ -801,35 +849,143 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
             self.onUserScrolledManually = onUserScrolledManually
         }
 
-        fileprivate func resolvedSelectionRange(in newSpans: [SegmentCharSpan], maxLength: Int) -> NSRange? {
-            guard let anchor = selectedAnchor, maxLength > 0 else { return nil }
+        fileprivate func resolvedSelectionRange(in newSpans: [SegmentCharSpan], text: NSString) -> NSRange? {
+            let maxLength = text.length
+            guard let anchor = selectedAnchor, maxLength > 0, !anchor.selectedText.isEmpty else { return nil }
             guard let startSpan = newSpans.first(where: { $0.segment.chunkId == anchor.startChunkId }) else {
                 return nil
             }
-            let clampedStartOffset = max(0, min(anchor.startLocalOffset, startSpan.range.length))
-            let startLocation = min(maxLength, startSpan.range.location + clampedStartOffset)
-
-            let endLocation: Int
+            let endSpan: SegmentCharSpan
             if anchor.endChunkId == anchor.startChunkId {
-                let clampedEndOffset = max(clampedStartOffset, min(anchor.endLocalOffset, startSpan.range.length))
-                let candidateEnd = startSpan.range.location + clampedEndOffset
-                if candidateEnd > startLocation {
-                    endLocation = min(maxLength, candidateEnd)
-                } else {
-                    let maxSpanEnd = min(maxLength, NSMaxRange(startSpan.range))
-                    endLocation = min(maxSpanEnd, startLocation + max(0, anchor.length))
-                }
-            } else if let endSpan = newSpans.first(where: { $0.segment.chunkId == anchor.endChunkId }) {
-                let clampedEndOffset = max(0, min(anchor.endLocalOffset, endSpan.range.length))
-                endLocation = min(maxLength, endSpan.range.location + clampedEndOffset)
+                endSpan = startSpan
+            } else if let foundEnd = newSpans.first(where: { $0.segment.chunkId == anchor.endChunkId }) {
+                endSpan = foundEnd
             } else {
-                endLocation = min(maxLength, startLocation + max(0, anchor.length))
-            }
-
-            guard endLocation > startLocation, endLocation <= maxLength else {
                 return nil
             }
-            return NSRange(location: startLocation, length: endLocation - startLocation)
+
+            let scopeStart = startSpan.range.location
+            let scopeEnd = min(maxLength, NSMaxRange(endSpan.range))
+            guard scopeEnd > scopeStart else { return nil }
+            let searchScope = NSRange(location: scopeStart, length: scopeEnd - scopeStart)
+
+            // Fast path: if the previous local offsets still yield the exact same selected text, reuse them.
+            let clampedStartOffset = max(0, min(anchor.startLocalOffset, startSpan.range.length))
+            let candidateStart = min(maxLength, startSpan.range.location + clampedStartOffset)
+            let clampedEndOffset = max(0, min(anchor.endLocalOffset, endSpan.range.length))
+            let candidateEnd = min(maxLength, endSpan.range.location + clampedEndOffset)
+            if candidateEnd > candidateStart, candidateEnd <= maxLength {
+                let candidateRange = NSRange(location: candidateStart, length: candidateEnd - candidateStart)
+                if text.substring(with: candidateRange) == anchor.selectedText {
+                    return candidateRange
+                }
+            }
+
+            // Fallback: locate the exact previously selected substring within the same span scope,
+            // preferring the match closest to the original local start offset.
+            var bestRange: NSRange?
+            var bestDistance = Int.max
+            var cursor = searchScope.location
+            while cursor < scopeEnd {
+                let remaining = NSRange(location: cursor, length: scopeEnd - cursor)
+                let match = text.range(of: anchor.selectedText, options: [], range: remaining)
+                guard match.location != NSNotFound, match.length > 0 else { break }
+                let matchLocalStart = match.location - startSpan.range.location
+                let distance = abs(matchLocalStart - anchor.startLocalOffset)
+                if distance < bestDistance {
+                    bestDistance = distance
+                    bestRange = match
+                }
+                cursor = match.location + max(1, match.length)
+            }
+            return bestRange
+        }
+
+        fileprivate func refreshSelectionAnchor(for range: NSRange, text: NSString) {
+            guard range.length > 0, NSMaxRange(range) <= text.length else {
+                selectedAnchor = nil
+                return
+            }
+            let rawExact = text.substring(with: range)
+            let intersectingSpans = spans.filter { span in
+                NSIntersectionRange(span.range, range).length > 0
+            }
+            if let firstSpan = intersectingSpans.first, let lastSpan = intersectingSpans.last {
+                let rangeStart = range.location
+                let rangeEnd = NSMaxRange(range)
+                let startLocalOffset = max(0, min(firstSpan.range.length, rangeStart - firstSpan.range.location))
+                let endLocalOffset = max(0, min(lastSpan.range.length, rangeEnd - lastSpan.range.location))
+                selectedAnchor = SelectionAnchor(
+                    startChunkId: firstSpan.segment.chunkId,
+                    startLocalOffset: startLocalOffset,
+                    endChunkId: lastSpan.segment.chunkId,
+                    endLocalOffset: endLocalOffset,
+                    length: range.length,
+                    selectedText: rawExact
+                )
+            } else {
+                selectedAnchor = nil
+            }
+        }
+
+        fileprivate func syncSelectionToUpstream(textView: NSTextView) {
+            let range = textView.selectedRange()
+            guard range.length > 0 else {
+                selectedAnchor = nil
+                onSelectionChanged(nil)
+                return
+            }
+
+            let nsText = textView.string as NSString
+            guard NSMaxRange(range) <= nsText.length else {
+                selectedAnchor = nil
+                onSelectionChanged(nil)
+                return
+            }
+            let rawExact = nsText.substring(with: range)
+            let rawSelected = rawExact.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawSelected.isEmpty else {
+                selectedAnchor = nil
+                onSelectionChanged(nil)
+                return
+            }
+
+            let intersectingSpans = spans.filter { span in
+                NSIntersectionRange(span.range, range).length > 0
+            }
+            if let firstSpan = intersectingSpans.first, let lastSpan = intersectingSpans.last {
+                let rangeStart = range.location
+                let rangeEnd = NSMaxRange(range)
+                let startLocalOffset = max(0, min(firstSpan.range.length, rangeStart - firstSpan.range.location))
+                let endLocalOffset = max(0, min(lastSpan.range.length, rangeEnd - lastSpan.range.location))
+                selectedAnchor = SelectionAnchor(
+                    startChunkId: firstSpan.segment.chunkId,
+                    startLocalOffset: startLocalOffset,
+                    endChunkId: lastSpan.segment.chunkId,
+                    endLocalOffset: endLocalOffset,
+                    length: range.length,
+                    selectedText: rawExact
+                )
+            } else {
+                selectedAnchor = nil
+            }
+
+            let matchingSegments = intersectingSpans.map(\.segment)
+            if let selection = TranscriptSelection.from(segments: matchingSegments, selectedText: rawSelected) {
+                onSelectionChanged(selection)
+            } else if let nearest = spans.min(by: {
+                abs($0.range.location - range.location) < abs($1.range.location - range.location)
+            })?.segment {
+                let selection = TranscriptSelection(
+                    selectedText: rawSelected,
+                    sequenceStart: nearest.sequence,
+                    sequenceEnd: nearest.sequence,
+                    startOffsetSec: nearest.startOffsetSec,
+                    endOffsetSec: nearest.endOffsetSec,
+                    speakers: [nearest.speaker]
+                )
+                onSelectionChanged(selection)
+            }
         }
 
         func stopObservingScrollView() {
@@ -889,57 +1045,7 @@ public struct SelectableTranscriptTextView: NSViewRepresentable {
 
         public func textViewDidChangeSelection(_ notification: Notification) {
             guard !isProgrammaticUpdate, let textView else { return }
-            let range = textView.selectedRange()
-            guard range.length > 0 else {
-                selectedAnchor = nil
-                onSelectionChanged(nil)
-                return
-            }
-
-            let nsText = textView.string as NSString
-            guard NSMaxRange(range) <= nsText.length else { return }
-            let rawSelected = nsText.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rawSelected.isEmpty else {
-                selectedAnchor = nil
-                onSelectionChanged(nil)
-                return
-            }
-
-            let intersectingSpans = spans.filter { span in
-                NSIntersectionRange(span.range, range).length > 0
-            }
-            if let firstSpan = intersectingSpans.first, let lastSpan = intersectingSpans.last {
-                let rangeStart = range.location
-                let rangeEnd = NSMaxRange(range)
-                let startLocalOffset = max(0, min(firstSpan.range.length, rangeStart - firstSpan.range.location))
-                let endLocalOffset = max(0, min(lastSpan.range.length, rangeEnd - lastSpan.range.location))
-                selectedAnchor = SelectionAnchor(
-                    startChunkId: firstSpan.segment.chunkId,
-                    startLocalOffset: startLocalOffset,
-                    endChunkId: lastSpan.segment.chunkId,
-                    endLocalOffset: endLocalOffset,
-                    length: range.length
-                )
-            } else {
-                selectedAnchor = nil
-            }
-
-            let matchingSegments = intersectingSpans.map(\.segment)
-            if let selection = TranscriptSelection.from(segments: matchingSegments, selectedText: rawSelected) {
-                onSelectionChanged(selection)
-            } else if let nearest = spans.min(by: {
-                abs($0.range.location - range.location) < abs($1.range.location - range.location)
-            })?.segment {
-                let selection = TranscriptSelection(
-                    selectedText: rawSelected,
-                    sequenceStart: nearest.sequence,
-                    sequenceEnd: nearest.sequence,
-                    startOffsetSec: nearest.startOffsetSec,
-                    endOffsetSec: nearest.endOffsetSec,
-                    speakers: [nearest.speaker]
-                )
-                onSelectionChanged(selection)
-            }
+            syncSelectionToUpstream(textView: textView)
         }
     }
 }
