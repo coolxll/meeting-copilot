@@ -30,3 +30,6 @@ sessions/
 .env
 .env.*
 config.local.json
+
+# Machine-local private glossaries / org directories (never commit)
+skills/meeting-copilot/references/*.local.md
