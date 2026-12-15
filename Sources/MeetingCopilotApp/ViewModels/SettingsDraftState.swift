@@ -128,7 +128,8 @@ public final class SettingsDraftState {
         guard let bridge = parsedBridgePort else {
             return "端口须为 1024–65535 之间的整数"
         }
-        if draftConfig.bridgeEnabled && draftConfig.mcpEnabled,
+        let localMCPActive = draftConfig.mcpEnabled || draftConfig.agentControlEnabled
+        if draftConfig.bridgeEnabled && localMCPActive,
            let mcp = parsedMCPPort,
            bridge == mcp {
             return "与 HTTP MCP 端口冲突"
@@ -145,12 +146,13 @@ public final class SettingsDraftState {
         guard let mcp = parsedMCPPort else {
             return "端口须为 1024–65535 之间的整数"
         }
-        if draftConfig.mcpEnabled && draftConfig.bridgeEnabled,
+        let localMCPActive = draftConfig.mcpEnabled || draftConfig.agentControlEnabled
+        if localMCPActive && draftConfig.bridgeEnabled,
            let bridge = parsedBridgePort,
            mcp == bridge {
             return "与 Chrome 伴侣插件端口冲突"
         }
-        if draftConfig.mcpEnabled,
+        if localMCPActive,
            let second = parsedSecondScreenPort,
            Int(mcp) == second {
             return "与手机第二屏端口冲突"
@@ -162,7 +164,8 @@ public final class SettingsDraftState {
         guard let second = parsedSecondScreenPort else {
             return "端口须为 1024–65535 之间的整数"
         }
-        if draftConfig.mcpEnabled,
+        let localMCPActive = draftConfig.mcpEnabled || draftConfig.agentControlEnabled
+        if localMCPActive,
            let mcp = parsedMCPPort,
            second == Int(mcp) {
             return "与 HTTP MCP 端口冲突"

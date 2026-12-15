@@ -54,7 +54,12 @@ extension MeetingCoordinator {
         titleOverride: String? = nil,
         modeOverride: RecordingMode? = nil,
         scenarioOverride: ScenarioProfile? = nil,
-        aiEgressDisabledOverride: Bool? = nil
+        aiEgressDisabledOverride: Bool? = nil,
+        boundDirsOverride: [String]? = nil,
+        steeringAnchorsOverride: [String]? = nil,
+        sidebarPausedOverride: Bool? = nil,
+        keepWindowBackgrounded: Bool = false,
+        triggeredByClient: String? = nil
     ) async {
         guard !isTransitioningSession else { return }
         if recordingState == .recording {
@@ -63,13 +68,21 @@ extension MeetingCoordinator {
         }
         let wasPaused = (recordingState == .paused)
         let wasInNewDraft = (currentSession == nil)
-        let standbyAnchorsToCarry: [SteeringAnchor] = wasInNewDraft
+        var standbyAnchorsToCarry: [SteeringAnchor] = wasInNewDraft
             ? (!steeringAnchors.isEmpty ? steeringAnchors : draftSteeringAnchors)
             : (wasPaused ? [] : draftSteeringAnchors)
+        if let steeringAnchorsOverride {
+            var seenTexts = Set(standbyAnchorsToCarry.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) })
+            for raw in steeringAnchorsOverride {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, seenTexts.insert(trimmed).inserted else { continue }
+                standbyAnchorsToCarry.append(SteeringAnchor(text: trimmed))
+            }
+        }
         let initialAIEgressDisabled = aiEgressDisabledOverride ?? (wasPaused ? false : draftAIEgressDisabled)
         pendingStopAfterTransition = false
         recordingState = .starting
-        if isStandardWindowHidden {
+        if !keepWindowBackgrounded && isStandardWindowHidden {
             isStandardWindowHidden = false
             onLayoutStateChanged?()
         }
@@ -139,6 +152,9 @@ extension MeetingCoordinator {
         let defaultSlowEnabled = config.proactiveRadarEnabled && effectiveScenario.defaultSlowLaneEnabled
         let defaultPaused = !config.effectiveFastLaneEnabled(for: effectiveScenario)
             && !defaultSlowEnabled
+        let effectiveSidebarPaused = sidebarPausedOverride ?? defaultPaused
+        let effectiveSlowEnabled = effectiveSidebarPaused ? false : defaultSlowEnabled
+        let effectiveBoundDirs = boundDirsOverride.map(SessionMetadata.normalizePathList) ?? config.boundDirs
 
         var createdMeta: SessionMetadata?
         do {
@@ -150,9 +166,9 @@ extension MeetingCoordinator {
                 asrProvider: config.asrProvider,
                 audioRetentionDays: config.audioRetentionDays,
                 preMeetingContext: config.preMeetingContext,
-                boundDirs: config.boundDirs,
+                boundDirs: effectiveBoundDirs,
                 contextFiles: config.attachedContextFiles,
-                sidebarPaused: defaultPaused,
+                sidebarPaused: effectiveSidebarPaused,
                 aiEgressDisabled: initialAIEgressDisabled
             )
             if !standbyAnchorsToCarry.isEmpty {
@@ -196,8 +212,8 @@ extension MeetingCoordinator {
             lastSummarySessionId = nil
             setCommittedSummaryMarkdown(nil)
             rightPaneTab = .cards
-            isSlowLaneEnabled = defaultSlowEnabled
-            isSidebarPaused = defaultPaused
+            isSlowLaneEnabled = effectiveSlowEnabled
+            isSidebarPaused = effectiveSidebarPaused
             aiEgressDisabled = meta.aiEgressDisabled
             liveDraftCaptions = [:]
             isTingwuStreamingActive = false
@@ -240,8 +256,15 @@ extension MeetingCoordinator {
             await refreshHistoricalRecoverableCount()
             await refreshSessionHistory()
             guard recordingState == .recording else { return }
+            let cleanClient = triggeredByClient?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let captureNotice {
-                showToast(captureNotice, durationSeconds: 6.0)
+                if let cleanClient, !cleanClient.isEmpty {
+                    showToast("由 \(cleanClient) 开始录制：\(meta.title)（\(captureNotice)）", durationSeconds: 6.0)
+                } else {
+                    showToast(captureNotice, durationSeconds: 6.0)
+                }
+            } else if let cleanClient, !cleanClient.isEmpty {
+                showToast("由 \(cleanClient) 开始录制：\(meta.title)")
             } else if isTingwuStreamingActive {
                 showToast("开始录制（云上听悟流式）：\(meta.title)")
             } else {

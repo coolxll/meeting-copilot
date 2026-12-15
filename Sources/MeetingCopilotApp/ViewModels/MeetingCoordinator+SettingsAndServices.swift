@@ -599,12 +599,13 @@ extension MeetingCoordinator {
         }
         candidate.secondScreenPort = parsedSecondScreenPort
 
-        if candidate.mcpEnabled && candidate.bridgeEnabled && candidate.mcpPort == candidate.bridgePort {
+        let candidateLocalMCPActive = candidate.mcpEnabled || candidate.agentControlEnabled
+        if candidateLocalMCPActive && candidate.bridgeEnabled && candidate.mcpPort == candidate.bridgePort {
             selectedSettingsTab = .workspaceAndAgent
             showToast("保存失败：HTTP MCP 端口与 Chrome 伴侣插件端口不能相同", severity: .error)
             return
         }
-        if (candidate.mcpEnabled && candidate.secondScreenPort == Int(candidate.mcpPort))
+        if (candidateLocalMCPActive && candidate.secondScreenPort == Int(candidate.mcpPort))
             || (candidate.bridgeEnabled && candidate.secondScreenPort == Int(candidate.bridgePort)) {
             selectedSettingsTab = .workspaceAndAgent
             showToast("保存失败：手机第二屏服务端口不能与 HTTP MCP 或 Chrome 伴侣插件端口冲突", severity: .error)
@@ -919,9 +920,11 @@ extension MeetingCoordinator {
                 try? await audioPipeline.switchMicrophone(preferredUID: config.preferredMicrophoneUID)
             }
 
+            let localMCPServiceEnabled = config.mcpEnabled || config.agentControlEnabled
             let mcpChanged = (previousConfig.mcpEnabled != config.mcpEnabled)
+                || (previousConfig.agentControlEnabled != config.agentControlEnabled)
                 || (previousConfig.mcpPort != config.mcpPort)
-            let shouldRestartMCP = mcpChanged || (config.mcpEnabled && !mcpServerRunning)
+            let shouldRestartMCP = mcpChanged || (localMCPServiceEnabled && !mcpServerRunning)
             if shouldRestartMCP {
                 await restartLocalMCPServerIfNeeded()
             }
@@ -959,8 +962,8 @@ extension MeetingCoordinator {
             }
 
             var failedLocalServices: [String] = []
-            if config.mcpEnabled && !mcpServerRunning {
-                failedLocalServices.append("本地 MCP(:\(String(config.mcpPort)))")
+            if (config.mcpEnabled || config.agentControlEnabled) && !mcpServerRunning {
+                failedLocalServices.append("本地 MCP/Agent 服务(:\(String(config.mcpPort)))")
             }
             if config.bridgeEnabled && !bridgeServerRunning {
                 failedLocalServices.append("Chrome 伴侣插件(:\(String(config.bridgePort)))")
@@ -1889,12 +1892,13 @@ extension MeetingCoordinator {
     }
 
     func restartLocalMCPServerIfNeeded() async {
+        await configureMCPSessionControlBridge()
         if let server = mcpServer {
             await server.stop()
             mcpServer = nil
             mcpServerRunning = false
         }
-        guard config.mcpEnabled else { return }
+        guard config.mcpEnabled || config.agentControlEnabled else { return }
         if currentMCPAuthToken.isEmpty {
             do {
                 let loaded = try secretsVault.loadOrMigrateAll()
@@ -1928,7 +1932,10 @@ extension MeetingCoordinator {
             port: config.mcpPort,
             handler: mcpHandler,
             authToken: currentMCPAuthToken,
-            auditStore: mcpAuditStore
+            auditStore: mcpAuditStore,
+            controlHandler: makeSessionControlBridge(),
+            mcpEnabled: config.mcpEnabled,
+            agentControlEnabled: config.agentControlEnabled
         )
         do {
             try await server.start()

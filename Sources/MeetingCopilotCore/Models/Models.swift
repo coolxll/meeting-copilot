@@ -1280,6 +1280,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
     public var silenceNudgeSeconds: TimeInterval
     public var mcpPort: UInt16
     public var mcpEnabled: Bool
+    public var agentControlEnabled: Bool
     public var obsidianVaultPath: String
     public var obsidianSubdirectory: String
     public var obsidianIncludeRawTranscript: Bool
@@ -1383,6 +1384,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         case silenceNudgeSeconds
         case mcpPort
         case mcpEnabled
+        case agentControlEnabled
         case obsidianVaultPath
         case obsidianSubdirectory
         case obsidianIncludeRawTranscript
@@ -1461,6 +1463,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.silenceNudgeSeconds = try container.decodeIfPresent(TimeInterval.self, forKey: .silenceNudgeSeconds) ?? defaults.silenceNudgeSeconds
         self.mcpPort = try container.decodeIfPresent(UInt16.self, forKey: .mcpPort) ?? defaults.mcpPort
         self.mcpEnabled = try container.decodeIfPresent(Bool.self, forKey: .mcpEnabled) ?? defaults.mcpEnabled
+        self.agentControlEnabled = try container.decodeIfPresent(Bool.self, forKey: .agentControlEnabled) ?? defaults.agentControlEnabled
         self.obsidianVaultPath = try container.decodeIfPresent(String.self, forKey: .obsidianVaultPath) ?? defaults.obsidianVaultPath
         self.obsidianSubdirectory = try container.decodeIfPresent(String.self, forKey: .obsidianSubdirectory) ?? defaults.obsidianSubdirectory
         self.obsidianIncludeRawTranscript = try container.decodeIfPresent(Bool.self, forKey: .obsidianIncludeRawTranscript) ?? defaults.obsidianIncludeRawTranscript
@@ -1602,7 +1605,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
         autoPolishTranscriptEnabled: Bool = true,
         calendarPrefillSource: CalendarPrefillSource = .appleCalendar,
         externalCalendarCommand: String = "",
-        autoApplyCalendarTitleOnStart: Bool = true
+        autoApplyCalendarTitleOnStart: Bool = true,
+        agentControlEnabled: Bool = false
     ) {
         self.asrBaseURL = asrBaseURL
         self.asrProvider = asrProvider
@@ -1614,6 +1618,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.silenceNudgeSeconds = silenceNudgeSeconds
         self.mcpPort = mcpPort
         self.mcpEnabled = mcpEnabled
+        self.agentControlEnabled = agentControlEnabled
         self.obsidianVaultPath = obsidianVaultPath
         self.obsidianSubdirectory = obsidianSubdirectory
         self.obsidianIncludeRawTranscript = obsidianIncludeRawTranscript

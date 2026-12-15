@@ -230,6 +230,8 @@ public actor MCPProtocolHandler {
     private let cardStore: CardStore
     private let auditStore: MCPAccessAuditStore?
     private let defaultClientName: String?
+    private var controlHandler: (any LocalSessionControlHandling)?
+    private var controlEnabledProvider: (@Sendable () async -> Bool)?
     private var initializedClientName: String?
     private var clientNameBySessionId: [String: String] = [:]
     nonisolated public let transportName: String
@@ -240,7 +242,9 @@ public actor MCPProtocolHandler {
         allowEgressDisabledReads: Bool = false,
         auditStore: MCPAccessAuditStore? = nil,
         transportName: String = "stdio",
-        defaultClientName: String? = nil
+        defaultClientName: String? = nil,
+        controlHandler: (any LocalSessionControlHandling)? = nil,
+        controlEnabledProvider: (@Sendable () async -> Bool)? = nil
     ) {
         self.store = store
         self.storeBaseDirectory = store.baseDirectory
@@ -249,6 +253,24 @@ public actor MCPProtocolHandler {
         self.auditStore = auditStore
         self.transportName = transportName
         self.defaultClientName = Self.normalizeClientLabel(defaultClientName)
+        self.controlHandler = controlHandler
+        self.controlEnabledProvider = controlEnabledProvider
+    }
+
+    public func configureSessionControl(
+        handler: (any LocalSessionControlHandling)?,
+        enabledProvider: (@Sendable () async -> Bool)? = nil
+    ) {
+        self.controlHandler = handler
+        self.controlEnabledProvider = enabledProvider
+    }
+
+    private func isControlModeEnabled() async -> Bool {
+        guard controlHandler != nil else { return false }
+        if let provider = controlEnabledProvider {
+            return await provider()
+        }
+        return true
     }
 
     /// Processes a single JSON-RPC 2.0 request. Returns `nil` for JSON-RPC notifications (no `id`).
@@ -384,8 +406,9 @@ public actor MCPProtocolHandler {
             return .success(id: request.id, result: .object([:]))
 
         case "tools/list":
+            let tools = await toolDefinitions()
             return .success(id: request.id, result: .object([
-                "tools": .array(toolDefinitions())
+                "tools": .array(tools)
             ]))
 
         case "tools/call":
@@ -409,7 +432,7 @@ public actor MCPProtocolHandler {
                 return .failure(id: request.id, code: -32602, message: "Missing required tool 'name'")
             }
             let args = params["arguments"]?.objectValue ?? [:]
-            let outcome = await executeTool(name: toolName, arguments: args)
+            let outcome = await executeTool(name: toolName, arguments: args, clientName: clientName)
             if let auditStore {
                 await auditStore.record(MCPAccessAuditEntry(
                     timestamp: Date(),
@@ -417,7 +440,8 @@ public actor MCPProtocolHandler {
                     toolName: toolName,
                     status: outcome.auditStatus,
                     resultCount: outcome.resultCount,
-                    clientName: clientName
+                    clientName: clientName,
+                    sessionId: outcome.sessionId
                 ))
             }
             return .success(id: request.id, result: outcome.response)
@@ -432,8 +456,8 @@ public actor MCPProtocolHandler {
 
     // MARK: - Tool Schema Definitions (7 Read-Only Tools)
 
-    private func toolDefinitions() -> [JSONValue] {
-        [
+    private func toolDefinitions() async -> [JSONValue] {
+        var tools: [JSONValue] = [
             .object([
                 "name": .string("get_live_transcript"),
                 "description": .string("Read-only: retrieve live or recent transcript segments and bookmarks from the active or specified Meeting Copilot session."),
@@ -540,6 +564,61 @@ public actor MCPProtocolHandler {
                 ])
             ])
         ]
+
+        if await isControlModeEnabled() {
+            tools.append(contentsOf: controlToolDefinitions())
+        }
+        return tools
+    }
+
+    private func controlToolDefinitions() -> [JSONValue] {
+        [
+            .object([
+                "name": .string("start_meeting"),
+                "description": .string("Control (opt-in): cold-start Meeting Copilot if needed and start a new recording session with optional session-scoped title, mode, scenario, bound_dirs, steering_anchors, pause_builtin_sidebar, ai_egress_disabled, and background flag."),
+                "inputSchema": .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "title": .object(["type": .string("string"), "description": .string("Optional meeting title (<= 120 chars).")]),
+                        "mode": .object(["type": .string("string"), "enum": .array([.string("dual"), .string("mic_only"), .string("mic")]), "description": .string("Optional recording mode: dual or mic_only (mic).")]),
+                        "scenario": .object(["type": .string("string"), "enum": .array(ScenarioProfile.allCases.map { .string($0.rawValue) }), "description": .string("Optional meeting scenario profile.")]),
+                        "bound_dirs": .object(["type": .string("array"), "items": .object(["type": .string("string")]), "description": .string("Optional session-scoped local workspace directories.")]),
+                        "steering_anchors": .object(["type": .string("array"), "items": .object(["type": .string("string")]), "description": .string("Optional session-scoped focus/steering anchors.")]),
+                        "pause_builtin_sidebar": .object(["type": .string("boolean"), "description": .string("Pause built-in auto sidebar LLM calls for this session to avoid double spend.")]),
+                        "ai_egress_disabled": .object(["type": .string("boolean"), "description": .string("Disable AI egress for this session.")]),
+                        "background": .object(["type": .string("boolean"), "description": .string("Keep the main workbench window backgrounded when starting.")])
+                    ]),
+                    "additionalProperties": .bool(false)
+                ])
+            ]),
+            .object([
+                "name": .string("stop_meeting"),
+                "description": .string("Control (opt-in): cleanly stop the active Meeting Copilot recording session."),
+                "inputSchema": .object([
+                    "type": .string("object"),
+                    "properties": .object([:]),
+                    "additionalProperties": .bool(false)
+                ])
+            ]),
+            .object([
+                "name": .string("push_card"),
+                "description": .string("Control (opt-in): push a structured insight/caution/extension/qa card into the active Meeting Copilot sidebar and optionally flash the notch ticker."),
+                "inputSchema": .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "kind": .object(["type": .string("string"), "enum": .array([.string("concept"), .string("caution"), .string("extension"), .string("qa")]), "description": .string("Card kind.")]),
+                        "title": .object(["type": .string("string"), "description": .string("Card title (<= 120 chars).")]),
+                        "body": .object(["type": .string("string"), "description": .string("Card Markdown body (<= 4000 chars).")]),
+                        "priority": .object(["type": .string("string"), "enum": .array([.string("p0"), .string("p1")]), "description": .string("Optional priority (p0 or p1). p0 flashes the notch ticker.")]),
+                        "external_url": .object(["type": .string("string"), "description": .string("Optional clickable link (file://, https://, http://, obsidian:// only).")]),
+                        "source": .object(["type": .string("string"), "description": .string("Optional card source label (e.g. agy, claude, codex).")]),
+                        "flash_notch": .object(["type": .string("boolean"), "description": .string("Flash the collapsed notch ticker with this card title.")])
+                    ]),
+                    "required": .array([.string("kind"), .string("title"), .string("body")]),
+                    "additionalProperties": .bool(false)
+                ])
+            ])
+        ]
     }
 
     // MARK: - Tool Implementations
@@ -548,6 +627,14 @@ public actor MCPProtocolHandler {
         let response: JSONValue
         let auditStatus: String
         let resultCount: Int?
+        let sessionId: String?
+
+        init(response: JSONValue, auditStatus: String, resultCount: Int?, sessionId: String? = nil) {
+            self.response = response
+            self.auditStatus = auditStatus
+            self.resultCount = resultCount
+            self.sessionId = sessionId
+        }
     }
 
     private struct SessionFilterParameters {
@@ -569,7 +656,7 @@ public actor MCPProtocolHandler {
         }
     }
 
-    private func executeTool(name: String, arguments: [String: JSONValue]) async -> ToolExecutionOutcome {
+    private func executeTool(name: String, arguments: [String: JSONValue], clientName: String?) async -> ToolExecutionOutcome {
         do {
             switch name {
             case "get_live_transcript":
@@ -992,6 +1079,136 @@ public actor MCPProtocolHandler {
                     resultCount: items.count
                 )
 
+            case "start_meeting":
+                guard let controlHandler, await isControlModeEnabled() else {
+                    return ToolExecutionOutcome(
+                        response: toolError(LocalSessionControlError.controlDisabled.localizedDescription),
+                        auditStatus: "blocked",
+                        resultCount: nil
+                    )
+                }
+                let mode: RecordingMode?
+                if let rawMode = arguments["mode"]?.stringValue {
+                    guard let parsed = LocalSessionControlSanitizer.parseRecordingMode(rawMode) else {
+                        return ToolExecutionOutcome(
+                            response: toolError("Invalid mode '\(rawMode)'. Expected 'dual' or 'mic_only' (or 'mic')."),
+                            auditStatus: "error",
+                            resultCount: nil
+                        )
+                    }
+                    mode = parsed
+                } else {
+                    mode = nil
+                }
+                let scenario: ScenarioProfile?
+                if let rawScenario = arguments["scenario"]?.stringValue {
+                    guard let parsed = ScenarioProfile(rawValue: rawScenario) else {
+                        let allowed = ScenarioProfile.allCases.map(\.rawValue).joined(separator: ", ")
+                        return ToolExecutionOutcome(
+                            response: toolError("Invalid scenario '\(rawScenario)'. Expected one of: \(allowed)."),
+                            auditStatus: "error",
+                            resultCount: nil
+                        )
+                    }
+                    scenario = parsed
+                } else {
+                    scenario = nil
+                }
+                let boundDirs = (arguments["bound_dirs"]?.arrayValue ?? arguments["boundDirs"]?.arrayValue)?.compactMap(\.stringValue)
+                let steeringAnchors = (arguments["steering_anchors"]?.arrayValue ?? arguments["steeringAnchors"]?.arrayValue)?.compactMap(\.stringValue)
+                let req = LocalSessionControlSanitizer.sanitize(
+                    StartMeetingRequest(
+                        title: arguments["title"]?.stringValue,
+                        mode: mode,
+                        scenario: scenario,
+                        boundDirs: boundDirs,
+                        steeringAnchors: steeringAnchors,
+                        pauseBuiltinSidebar: arguments["pause_builtin_sidebar"]?.boolValue ?? arguments["pauseBuiltinSidebar"]?.boolValue,
+                        aiEgressDisabled: arguments["ai_egress_disabled"]?.boolValue ?? arguments["aiEgressDisabled"]?.boolValue,
+                        background: arguments["background"]?.boolValue,
+                        clientName: clientName
+                    ),
+                    fallbackClientName: clientName
+                )
+                let resp = try await controlHandler.startMeeting(req)
+                return ToolExecutionOutcome(
+                    response: try toolSuccessJSON(resp),
+                    auditStatus: "ok",
+                    resultCount: 1,
+                    sessionId: resp.sessionId
+                )
+
+            case "stop_meeting":
+                guard let controlHandler, await isControlModeEnabled() else {
+                    return ToolExecutionOutcome(
+                        response: toolError(LocalSessionControlError.controlDisabled.localizedDescription),
+                        auditStatus: "blocked",
+                        resultCount: nil
+                    )
+                }
+                let resp = try await controlHandler.stopMeeting(clientName: clientName)
+                return ToolExecutionOutcome(
+                    response: try toolSuccessJSON(resp),
+                    auditStatus: "ok",
+                    resultCount: resp.sessionId == nil ? 0 : 1,
+                    sessionId: resp.sessionId
+                )
+
+            case "push_card":
+                guard let controlHandler, await isControlModeEnabled() else {
+                    return ToolExecutionOutcome(
+                        response: toolError(LocalSessionControlError.controlDisabled.localizedDescription),
+                        auditStatus: "blocked",
+                        resultCount: nil
+                    )
+                }
+                guard let kindRaw = arguments["kind"]?.stringValue,
+                      let kind = InsightCard.Kind(rawValue: kindRaw) else {
+                    return ToolExecutionOutcome(
+                        response: toolError("Missing or invalid 'kind'. Expected one of: concept, caution, extension, qa."),
+                        auditStatus: "error",
+                        resultCount: nil
+                    )
+                }
+                guard let title = arguments["title"]?.stringValue,
+                      let body = arguments["body"]?.stringValue else {
+                    return ToolExecutionOutcome(
+                        response: toolError("Missing required arguments 'title' and 'body'."),
+                        auditStatus: "error",
+                        resultCount: nil
+                    )
+                }
+                let priority: InsightCard.Priority?
+                if let rawPriority = arguments["priority"]?.stringValue {
+                    guard let parsed = InsightCard.Priority(rawValue: rawPriority.lowercased()) else {
+                        return ToolExecutionOutcome(
+                            response: toolError("Invalid priority '\(rawPriority)'. Expected 'p0' or 'p1'."),
+                            auditStatus: "error",
+                            resultCount: nil
+                        )
+                    }
+                    priority = parsed
+                } else {
+                    priority = nil
+                }
+                let rawRequest = PushCardRequest(
+                    kind: kind,
+                    title: title,
+                    body: body,
+                    priority: priority,
+                    externalUrl: arguments["external_url"]?.stringValue ?? arguments["externalUrl"]?.stringValue,
+                    source: arguments["source"]?.stringValue,
+                    flashNotch: arguments["flash_notch"]?.boolValue ?? arguments["flashNotch"]?.boolValue
+                )
+                let sanitized = try LocalSessionControlSanitizer.sanitize(rawRequest, fallbackSource: clientName)
+                let resp = try await controlHandler.pushCard(sanitized, clientName: clientName)
+                return ToolExecutionOutcome(
+                    response: try toolSuccessJSON(resp),
+                    auditStatus: "ok",
+                    resultCount: 1,
+                    sessionId: resp.sessionId
+                )
+
             default:
                 return ToolExecutionOutcome(
                     response: toolError("Unknown tool: \(name)"),
@@ -1008,6 +1225,19 @@ public actor MCPProtocolHandler {
                     resultCount: nil
                 )
             }
+        } catch let err as LocalSessionControlError {
+            let status: String
+            switch err {
+            case .controlDisabled, .unauthorized:
+                status = "blocked"
+            default:
+                status = "error"
+            }
+            return ToolExecutionOutcome(
+                response: toolError(err.localizedDescription),
+                auditStatus: status,
+                resultCount: nil
+            )
         } catch {
             return ToolExecutionOutcome(
                 response: toolError(error.localizedDescription),

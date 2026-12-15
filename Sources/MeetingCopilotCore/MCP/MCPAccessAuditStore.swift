@@ -12,6 +12,7 @@ public struct MCPAccessAuditEntry: Codable, Sendable, Equatable, Hashable {
     public let status: String
     public let resultCount: Int?
     public let clientName: String?
+    public let sessionId: String?
 
     public init(
         timestamp: Date = Date(),
@@ -19,7 +20,8 @@ public struct MCPAccessAuditEntry: Codable, Sendable, Equatable, Hashable {
         toolName: String,
         status: String,
         resultCount: Int? = nil,
-        clientName: String? = nil
+        clientName: String? = nil,
+        sessionId: String? = nil
     ) {
         self.timestamp = timestamp
         self.transport = Self.sanitizeIdentifier(transport, fallback: "unknown", maxLength: 16)
@@ -27,6 +29,18 @@ public struct MCPAccessAuditEntry: Codable, Sendable, Equatable, Hashable {
         self.status = Self.sanitizeStatus(status)
         self.resultCount = resultCount
         self.clientName = Self.sanitizeOptionalClientName(clientName)
+        self.sessionId = Self.sanitizeOptionalIdentifier(sessionId, maxLength: 64)
+    }
+
+    private static func sanitizeOptionalIdentifier(_ raw: String?, maxLength: Int) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .unicodeScalars
+            .filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) }
+        let str = String(String.UnicodeScalarView(cleaned)).trimmingCharacters(in: .whitespaces)
+        guard !str.isEmpty else { return nil }
+        return str.count > maxLength ? String(str.prefix(maxLength)) : str
     }
 
     private static func sanitizeOptionalClientName(_ raw: String?) -> String? {

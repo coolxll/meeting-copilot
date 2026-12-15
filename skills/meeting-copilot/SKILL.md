@@ -46,6 +46,26 @@ If MCP is not wired in the current client, **first** verify `~/Library/Applicati
 - **Liveness health check** (unauthenticated):
   `curl -s "http://127.0.0.1:47821/health"`
 
+## 1.5 Agent-First Start / Stop / Push Card (Opt-In Control)
+
+When the user explicitly opts in via **Meeting Copilot 设置 → 「工作区与 Agent」 → 开启「允许本机已鉴权 CLI / MCP 启动新会议与推卡」** (`agentControlEnabled: true`, default `false`), local authenticated Agents holding the `0600` `mcp_token` can cold-start Meeting Copilot and control recording or push live cards to the sidebar / notch HUD — without interrupting App-First usage:
+- **Privacy & Safety**: Still strictly bound by the session `ai_egress_disabled` gate for any transcript/card/bookmark reads; every control action (`start_meeting`, `stop_meeting`, `push_card`) is audited in `mcp_access_audit.jsonl` (metadata only, zero body text), and recording always shows the live red-dot indicator & toast.
+
+### Via MCP Tools (dynamically exposed when opt-in is enabled)
+1. `start_meeting(title?, mode?, scenario?, bound_dirs?, steering_anchors?, pause_builtin_sidebar?, ai_egress_disabled?, background?)` — Cold-starts `MeetingCopilot.app` if not running and begins a session (returns `alreadyRecording: true` without interrupting if a meeting is already active). Pass `pause_builtin_sidebar: true` when the external Agent is driving live analysis to avoid double LLM spend.
+2. `stop_meeting()` — Cleanly stops the active recording session.
+3. `push_card(kind, title, body, priority?, external_url?, source?, flash_notch?)` — Appends a card (`concept` / `caution` / `extension` / `qa`) into the active session's sidebar; `priority: "p0"` or `flash_notch: true` flashes the collapsed notch ticker (`external_url` allows `file://`, `https://`, `http://`, `obsidian://` only).
+
+### Via Direct CLI Subcommands (`meeting-copilot-mcp`)
+- **Start (cold-start + session-scoped options)**:
+  `meeting-copilot-mcp start --title "架构评审" --mode dual --scenario tech_review --dir /path/to/repo --anchor "确认灰度回滚方案" --pause-sidebar --background`
+- **Status (works offline too)**:
+  `meeting-copilot-mcp status`
+- **Push card to sidebar / notch**:
+  `meeting-copilot-mcp push-card --kind caution --priority p0 --title "并发写锁风险" --body "OrderService.swift:142 缺少事务隔离" --url "file:///path/to/OrderService.swift" --source agy --flash-notch`
+- **Stop**:
+  `meeting-copilot-mcp stop`
+
 ## 2. Live Meeting Codebase Fact-Check Workflow
 
 When asked to verify a technical statement during an ongoing meeting:

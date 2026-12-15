@@ -2061,7 +2061,11 @@ public struct SettingsView: View {
                     .frame(width: 8, height: 8)
                 Text(
                     coordinator.mcpServerRunning
-                        ? "HTTP MCP 运行中 (http://127.0.0.1:\(String(coordinator.config.mcpPort))/mcp)"
+                        ? (coordinator.config.agentControlEnabled && !coordinator.config.mcpEnabled
+                            ? "本机 Agent 控制运行中 (http://127.0.0.1:\(String(coordinator.config.mcpPort))，/mcp 已关闭)"
+                            : (coordinator.config.agentControlEnabled
+                                ? "HTTP MCP + Agent 控制运行中 (http://127.0.0.1:\(String(coordinator.config.mcpPort)))"
+                                : "HTTP MCP 运行中 (http://127.0.0.1:\(String(coordinator.config.mcpPort))/mcp)"))
                         : "HTTP MCP 未运行（零本地端口监听）"
                 )
                 .font(.caption)
@@ -2107,6 +2111,13 @@ public struct SettingsView: View {
             }
 
             Text("本机 CLI/Agent 可读取 ~/Library/Application Support/MeetingCopilot/mcp_token（0600 权限）传入 Authorization: Bearer")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Toggle("允许本机已鉴权 CLI / MCP 启动新会议与推卡", isOn: $settingsDraft.draftConfig.agentControlEnabled)
+
+            Text("开启后本机持有 0600 Token 的 Agent（agy / Claude / Codex）可冷启动 App 并免弹窗开启新会议、停止录制及向刘海/侧边栏推送卡片（默认关闭，仍受「关闭 AI 外发」约束且保留审计记录与红灯录制提示）。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
