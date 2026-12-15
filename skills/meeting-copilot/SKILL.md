@@ -29,6 +29,7 @@ When `meeting-copilot` is available on `PATH` (symlinked to `/Applications/Meeti
 - **Search transcripts across meetings**: `meeting-copilot search "<query>" [--from-date YYYY-MM-DD] [--to-date YYYY-MM-DD] [--scenario <profile>] [--limit 20]`
 - **List recent sessions**: `meeting-copilot sessions [--limit 10] [--from-date YYYY-MM-DD] [--scenario <profile>]`
 - **Cards & bookmarks**: `meeting-copilot cards [--session-id <id>] [--kind caution]` / `meeting-copilot bookmarks [--session-id <id>]`
+- **Lossless batch speaker relabeling**: `meeting-copilot relabel-speakers [--session-id <id>] (--plan <file|-> | --raw-speaker <raw>|--from-seq <n> [--to-seq <n>]|--chunk-id <id> --to <name>|--reset-raw) [--dry-run]`
 
 ### Alternative: Local Read-Only MCP Tools
 When the `meeting-copilot` MCP server is connected (either via standalone `meeting-copilot-mcp` stdio CLI — works even when the GUI app is quit at 0 MB — or via `http://127.0.0.1:47821/mcp` with `Authorization: Bearer` while recording), prefer these 7 read-only tools:
@@ -75,6 +76,23 @@ When the user explicitly opts in via **Meeting Copilot 设置 → 「工作区�
 - **Stop**:
   `meeting-copilot stop`
 
+### Pre-Meeting DingTalk `dws` Calendar Auto-Prefill Rule (Agent-First)
+When the user asks to start a meeting (e.g. 「开始开会」「帮我录个会」) **without explicitly providing a meeting title**:
+1. **Query upcoming / ongoing DingTalk calendar events** (skip gracefully without blocking recording if `dws` is unavailable or times out):
+   ```bash
+   dws calendar event list \
+     --start "<now - 30m in ISO-8601, e.g. 2026-12-15T13:30:00+08:00>" \
+     --end "<now + 60m in ISO-8601, e.g. 2026-12-15T15:00:00+08:00>" \
+     --format json
+   ```
+2. **Filter strictly**: keep only events with `status == "confirmed"` (exclude `cancelled` and `isAllDay == true`) that are currently ongoing (`start <= now <= end`) or starting within the next 30 minutes.
+   - If multiple confirmed events overlap, prefer the currently ongoing meeting (or the nearest upcoming start time; ask briefly only if genuinely ambiguous).
+3. **Auto-prefill into `meeting-copilot start`**:
+   - Pass the event's `summary` (or `title`) as `--title "<summary>"`.
+   - Extract concise agenda items / discussion topics from `description` (if present, up to 3–5 concise bullets) and pass each as `--anchor "<agenda item>"`.
+   - Proceed directly to launch: `meeting-copilot start --title "<summary>" --anchor "<topic1>" --anchor "<topic2>" --dir "$PWD" --pause-sidebar --background`.
+   - If no confirmed meeting matches (or `dws` fails), do **not** stall — start cleanly with a sensible fallback title or ask only if needed.
+
 ## 2. Live Meeting Codebase Fact-Check Workflow
 
 When asked to verify a technical statement during an ongoing meeting:
@@ -111,3 +129,34 @@ After a meeting ends and its single-session note is archived in Obsidian (`Meeti
    - Present a concise diff / bulleted proposal listing exact target files (`People/`, `Projects/`, `Decisions/`) and the exact additions/changes to be applied.
    - **WAIT for explicit user confirmation** before writing or modifying any existing Obsidian knowledge page.
    - Never silently overwrite user-curated prose, and never move or reference local `chunks/` audio inside `md_document` (audio cloud archival is strictly isolated in a separate directory outside the Obsidian Vault).
+
+## 5. Post-Meeting Semantic Diarization Workflow (基于议程文档的语义发言人归位)
+
+In offline single-microphone meetings, acoustic voiceprint diarization (`发言人1` / `发言人2`) frequently drifts or merges sequential speakers. When a meeting has a known agenda / reporting-order document (e.g. biweekly review doc, DingTalk doc, or Obsidian agenda), use this lossless workflow to attribute real speaker names:
+
+1. **Privacy Gate, Session Pinning & Transcript Inspection**:
+   - Run `meeting-copilot status [--session-id <id>]` and confirm `ai_egress_disabled: false` and `session.status == "ended"` (non-dry-run batch relabeling refuses active `recording`/`paused` sessions to protect live ASR segments).
+   - **Pin the returned `session.sessionId`** and pass `--session-id <id>` explicitly on every subsequent `tail`, `--dry-run`, apply, and `--reset-raw` command so `latest` cannot shift while awaiting confirmation.
+   - Pull segments via `meeting-copilot tail --session-id <id> --last-minutes 240` (or read `transcript.jsonl` / `transcript.md`). Note each segment's `sequence`, `chunkId`, `startOffsetSec`, `rawSpeakerLabel`, `speakerLabel`, and `text`.
+2. **Align Against Agenda Document**:
+   - Combine the agenda's **reporting order**, **topic / domain keywords**, **explicit absence / skip notes** (e.g. 请假/跳过), and **host transitions / self-introductions** in the transcript to map contiguous `sequence` ranges (or specific `chunkId`s / `rawSpeaker` slices) to real speakers.
+   - Do **not** blindly overwrite an entire `rawSpeakerLabel` across the whole meeting when acoustic drift merged two different people into the same `发言人N`; prefer `fromSequence`..`toSequence` (optionally combined with `rawSpeaker`) or `chunkIds`.
+3. **Dry-Run Preview & Confirmation**:
+   - Write a batch JSON plan (accepts `{"operations": [...]}` or a bare array `[...]`), for example:
+     ```json
+     {
+       "operations": [
+         { "fromSequence": 1, "toSequence": 14, "toName": "主持人" },
+         { "fromSequence": 15, "toSequence": 42, "rawSpeaker": "发言人2", "toName": "阿皮" },
+         { "fromSequence": 43, "toSequence": 78, "rawSpeaker": "发言人2", "toName": "王鑫" },
+         { "chunkIds": ["seg-0045"], "toName": "李四" }
+       ]
+     }
+     ```
+   - Run preview first:
+     `meeting-copilot relabel-speakers --session-id <id> --plan /tmp/relabel-plan.json --dry-run`
+   - Present a concise mapping table (`时间/序号区间` · `原声纹` → `归位发言人` · `语义依据`) and verify affected segment counts before applying (wait for user confirmation if any segment attribution is ambiguous).
+4. **Lossless Apply & Rollback**:
+   - Apply cleanly (when `MeetingCopilot.app` is running, the CLI routes the write through the app's local control endpoint — requires Settings → 「工作区与 Agent」 → `agentControlEnabled: true` — so trailing ASR, open UI, and post-meeting polish stay strictly consistent; if the app is running with control disabled, the CLI refuses offline writes and asks to enable control or quit the app first; when the app is quit, it updates `transcript.jsonl`, `meta.json`, and `transcript.md` offline via atomic per-file replacement while preserving immutable `rawSpeakerLabel`):
+     `meeting-copilot relabel-speakers --session-id <id> --plan /tmp/relabel-plan.json`
+   - Rollback any raw speaker or range at any time without data loss using `--reset-raw` (e.g. `meeting-copilot relabel-speakers --session-id <id> --raw-speaker "发言人2" --reset-raw`).
