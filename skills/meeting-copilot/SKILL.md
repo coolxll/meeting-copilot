@@ -1,12 +1,13 @@
 ---
 name: meeting-copilot
-description: Read live or past Meeting Copilot transcripts and micro-bookmarks via local read-only MCP or session files, cross-check technical claims against local codebases, and help synthesize structured meeting notes or Obsidian knowledge updates.
+description: Start/stop Meeting Copilot recordings on demand via local CLI or MCP, read live or past transcripts/bookmarks/cards, push live insight cards to the macOS notch/sidebar HUD, cross-check technical claims against local codebases, and synthesize structured meeting notes or Obsidian knowledge updates.
 ---
 
 # Meeting Copilot Skill
 
-Use this skill when the user is in a live meeting or reviewing a recent meeting recorded by **Meeting Copilot** on macOS and asks you to:
-- Check what was just discussed or verify a claim against a local repository
+Use this skill when the user wants to start/control a meeting or is in a live/recent meeting recorded by **Meeting Copilot** on macOS and asks you to:
+- Cold-start Meeting Copilot and begin a new recording session bound to the current workspace (`--dir "$PWD"`)
+- Check what was just discussed, push a high-signal card to the notch/sidebar HUD, or verify a claim against a local repository
 - Spot architectural risks, edge cases, or better solutions during a tech review
 - Inspect `⌥B` micro-bookmarks and find supporting code evidence (files + line numbers)
 - Synthesize structured meeting minutes or cross-meeting updates for Obsidian (`md_document`)
@@ -21,7 +22,15 @@ Before reading or processing any session's content with a remote/cloud LLM, insp
 - **MUST**: When `ai_egress_disabled: true` (MCP/HTTP responses) or `"aiEgressDisabled": true` (`meta.json` on disk) is observed on a session, agents **MUST NOT** read, bypass, or upload that session's transcript, bookmarks, sidebar cards, handoffs, or notes to any remote LLM (neither via MCP tools, HTTP endpoints, nor direct local file reads). Stop immediately and inform the user that AI egress is disabled for that session.
 - **Fail-Closed Verification**: If the target session's privacy flag **cannot be verified** (e.g., `sessions/<id>/meta.json` or `sessions/latest/meta.json` is missing/unreadable, or `get_session_status` is unavailable), agents **MUST stop and refuse to read** any transcript, bookmark, card, or handoff content rather than proceeding blindly.
 
-### Preferred: Local Read-Only MCP Tools
+### Preferred (Zero-MCP): Direct `meeting-copilot` CLI
+When `meeting-copilot` is available on `PATH` (symlinked to `/Applications/MeetingCopilot.app/Contents/Resources/bin/meeting-copilot-mcp`), prefer calling it directly via Bash — **no global MCP server needed**, works offline at 0 MB, and enforces the exact same `ai_egress_disabled` gate and metadata-only audit log:
+- **Status & privacy check**: `meeting-copilot status [--session-id <id>]`
+- **Live / recent transcript**: `meeting-copilot tail [--last-minutes 5] [--since-sequence N] [--speaker remote|me] [--session-id <id>]`
+- **Search transcripts across meetings**: `meeting-copilot search "<query>" [--from-date YYYY-MM-DD] [--to-date YYYY-MM-DD] [--scenario <profile>] [--limit 20]`
+- **List recent sessions**: `meeting-copilot sessions [--limit 10] [--from-date YYYY-MM-DD] [--scenario <profile>]`
+- **Cards & bookmarks**: `meeting-copilot cards [--session-id <id>] [--kind caution]` / `meeting-copilot bookmarks [--session-id <id>]`
+
+### Alternative: Local Read-Only MCP Tools
 When the `meeting-copilot` MCP server is connected (either via standalone `meeting-copilot-mcp` stdio CLI — works even when the GUI app is quit at 0 MB — or via `http://127.0.0.1:47821/mcp` with `Authorization: Bearer` while recording), prefer these 7 read-only tools:
 
 1. `get_session_status(session_id?)` — Check active/latest session title, status, segment counts, `transcriptMarkdownPath`, `bound_dirs` (first entry is primary directory), `context_files`, `sidebar_paused`, and `ai_egress_disabled`.
@@ -56,15 +65,15 @@ When the user explicitly opts in via **Meeting Copilot 设置 → 「工作区�
 2. `stop_meeting()` — Cleanly stops the active recording session.
 3. `push_card(kind, title, body, priority?, external_url?, source?, flash_notch?)` — Appends a card (`concept` / `caution` / `extension` / `qa`) into the active session's sidebar; `priority: "p0"` or `flash_notch: true` flashes the collapsed notch ticker (`external_url` allows `file://`, `https://`, `http://`, `obsidian://` only).
 
-### Via Direct CLI Subcommands (`meeting-copilot-mcp`)
-- **Start (cold-start + session-scoped options)**:
-  `meeting-copilot-mcp start --title "架构评审" --mode dual --scenario tech_review --dir /path/to/repo --anchor "确认灰度回滚方案" --pause-sidebar --background`
+### Via Direct CLI Subcommands (`meeting-copilot` / `meeting-copilot-mcp`)
+- **Start (cold-start + bind current repo + mute built-in sidebar for Agent-First)**:
+  `meeting-copilot start --title "架构评审" --mode dual --scenario tech_review --dir "$PWD" --anchor "确认灰度回滚方案" --pause-sidebar --background`
 - **Status (works offline too)**:
-  `meeting-copilot-mcp status`
+  `meeting-copilot status`
 - **Push card to sidebar / notch**:
-  `meeting-copilot-mcp push-card --kind caution --priority p0 --title "并发写锁风险" --body "OrderService.swift:142 缺少事务隔离" --url "file:///path/to/OrderService.swift" --source agy --flash-notch`
+  `meeting-copilot push-card --kind caution --priority p0 --title "并发写锁风险" --body "OrderService.swift:142 缺少事务隔离" --url "file:///path/to/OrderService.swift#L142" --source agy --flash-notch`
 - **Stop**:
-  `meeting-copilot-mcp stop`
+  `meeting-copilot stop`
 
 ## 2. Live Meeting Codebase Fact-Check Workflow
 

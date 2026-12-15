@@ -36,6 +36,21 @@ func printUsage() {
       meeting-copilot-mcp status [--session-id <id>] [--data-dir <path>]
         Print current/latest session status JSON (works offline via local SessionStore).
 
+      meeting-copilot-mcp tail [--last-minutes <n>] [--since-sequence <n>] [--speaker me|remote] [--session-id <id>] [--data-dir <path>]
+        Read live or recent transcript segments and matching bookmarks (enforces ai_egress_disabled).
+
+      meeting-copilot-mcp search <query> [--session-id <id>] [--from-date <YYYY-MM-DD>] [--to-date <YYYY-MM-DD>] [--scenario <profile>] [--offset <n>] [--limit <n>] [--data-dir <path>]
+        Search transcripts and bookmarks across current or past meetings (enforces ai_egress_disabled).
+
+      meeting-copilot-mcp sessions [--from-date <YYYY-MM-DD>] [--to-date <YYYY-MM-DD>] [--scenario <profile>] [--offset <n>] [--limit <n>] [--data-dir <path>]
+        List recent meetings sorted newest-first (metadata only).
+
+      meeting-copilot-mcp cards [--session-id <id>] [--kind concept|caution|extension|qa] [--since-cursor <id>] [--include-downvoted] [--limit <n>] [--data-dir <path>]
+        Read sidebar insight and Q&A cards (enforces ai_egress_disabled).
+
+      meeting-copilot-mcp bookmarks [--session-id <id>] [--data-dir <path>]
+        Read micro-bookmarks (⌥B anchors) for the latest or specified session (enforces ai_egress_disabled).
+
       meeting-copilot-mcp push-card --kind <kind> --title <text> --body <text> [options]
         Push a card into the active session sidebar / notch HUD (requires opt-in).
         Options:
@@ -86,6 +101,48 @@ func requireFlagValue(_ args: [String], index: Int, flag: String) -> String {
     return args[index + 1]
 }
 
+func runReadOnlyMCPTool(
+    toolName: String,
+    arguments: [String: JSONValue],
+    dataDir: URL?,
+    clientLabel: String
+) async -> Never {
+    let baseDir = dataDir ?? SessionStore.defaultBaseDirectory()
+    let store = SessionStore(baseDirectory: baseDir)
+    let auditStore = MCPAccessAuditStore(baseDirectory: store.baseDirectory)
+    let handler = MCPProtocolHandler(
+        store: store,
+        auditStore: auditStore,
+        transportName: "cli",
+        defaultClientName: clientLabel
+    )
+    let rpcRequest = JSONRPCRequest(
+        id: .int(1),
+        method: "tools/call",
+        params: .object([
+            "name": .string(toolName),
+            "arguments": .object(arguments)
+        ])
+    )
+    guard let requestData = try? JSONEncoder().encode(rpcRequest),
+          let responseData = await handler.handleMessage(requestData),
+          let response = try? JSONDecoder().decode(JSONRPCResponse.self, from: responseData) else {
+        failCLI("Failed to invoke local tool '\(toolName)'")
+    }
+    if let err = response.error {
+        failCLI(err.message)
+    }
+    let resultObj = response.result?.objectValue ?? [:]
+    let isError = resultObj["isError"]?.boolValue ?? false
+    let contentText = resultObj["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue ?? "{}"
+    if isError {
+        failCLI(contentText)
+    }
+    print(contentText)
+    fflush(stdout)
+    Darwin.exit(0)
+}
+
 struct OfflineStatusOutput: Encodable {
     let ok: Bool
     let appRunning: Bool
@@ -111,7 +168,7 @@ let executablePath = CommandLine.arguments.first
 let defaultClientLabel = resolveParentProcessName() ?? "cli"
 
 // Determine optional subcommand while still supporting `--data-dir <path> <subcommand>` or `<subcommand> --data-dir <path>`.
-let knownSubcommands: Set<String> = ["start", "stop", "status", "push-card"]
+let knownSubcommands: Set<String> = ["start", "stop", "status", "push-card", "tail", "search", "sessions", "cards", "bookmarks"]
 var subcommand: String?
 var subcommandArgs: [String] = []
 var globalDataDir: URL?
@@ -446,6 +503,209 @@ if let subcommand {
         } catch {
             failCLI(error.localizedDescription)
         }
+
+    case "tail":
+        var dataDir = globalDataDir
+        var toolArgs: [String: JSONValue] = [:]
+        var i = 0
+        while i < subcommandArgs.count {
+            let arg = subcommandArgs[i]
+            switch arg {
+            case "--help", "-h":
+                printUsage()
+                Darwin.exit(0)
+            case "--data-dir":
+                dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
+                i += 2
+            case "--session-id":
+                toolArgs["session_id"] = .string(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            case "--last-minutes":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Double(raw), val > 0 else {
+                    failCLI("Invalid --last-minutes '\(raw)'. Expected positive number.", code: 2)
+                }
+                toolArgs["last_minutes"] = .double(val)
+                i += 2
+            case "--since-sequence":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Int(raw), val >= 0 else {
+                    failCLI("Invalid --since-sequence '\(raw)'. Expected integer >= 0.", code: 2)
+                }
+                toolArgs["since_sequence"] = .int(val)
+                i += 2
+            case "--speaker":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg).lowercased()
+                guard raw == "me" || raw == "remote" else {
+                    failCLI("Invalid --speaker '\(raw)'. Expected me or remote.", code: 2)
+                }
+                toolArgs["speaker"] = .string(raw)
+                i += 2
+            default:
+                failCLI("Unknown option for tail: '\(arg)'", code: 2)
+            }
+        }
+        await runReadOnlyMCPTool(toolName: "get_live_transcript", arguments: toolArgs, dataDir: dataDir, clientLabel: defaultClientLabel)
+
+    case "search":
+        var dataDir = globalDataDir
+        var toolArgs: [String: JSONValue] = [:]
+        var queryParts: [String] = []
+        var i = 0
+        while i < subcommandArgs.count {
+            let arg = subcommandArgs[i]
+            switch arg {
+            case "--help", "-h":
+                printUsage()
+                Darwin.exit(0)
+            case "--data-dir":
+                dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
+                i += 2
+            case "--query", "-q":
+                queryParts.append(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            case "--session-id":
+                toolArgs["session_id"] = .string(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            case "--from-date":
+                toolArgs["from_date"] = .string(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            case "--to-date":
+                toolArgs["to_date"] = .string(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            case "--scenario":
+                toolArgs["scenario"] = .string(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            case "--offset":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Int(raw), val >= 0 else {
+                    failCLI("Invalid --offset '\(raw)'. Expected integer >= 0.", code: 2)
+                }
+                toolArgs["offset"] = .int(val)
+                i += 2
+            case "--limit":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Int(raw), val >= 1 else {
+                    failCLI("Invalid --limit '\(raw)'. Expected integer >= 1.", code: 2)
+                }
+                toolArgs["limit"] = .int(val)
+                i += 2
+            default:
+                if arg.hasPrefix("-") {
+                    failCLI("Unknown option for search: '\(arg)'", code: 2)
+                }
+                queryParts.append(arg)
+                i += 1
+            }
+        }
+        let query = queryParts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            failCLI("Missing search query. Usage: meeting-copilot-mcp search <query> [options]", code: 2)
+        }
+        toolArgs["query"] = .string(query)
+        await runReadOnlyMCPTool(toolName: "search_transcripts", arguments: toolArgs, dataDir: dataDir, clientLabel: defaultClientLabel)
+
+    case "sessions":
+        var dataDir = globalDataDir
+        var toolArgs: [String: JSONValue] = [:]
+        var i = 0
+        while i < subcommandArgs.count {
+            let arg = subcommandArgs[i]
+            switch arg {
+            case "--help", "-h":
+                printUsage()
+                Darwin.exit(0)
+            case "--data-dir":
+                dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
+                i += 2
+            case "--from-date":
+                toolArgs["from_date"] = .string(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            case "--to-date":
+                toolArgs["to_date"] = .string(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            case "--scenario":
+                toolArgs["scenario"] = .string(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            case "--offset":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Int(raw), val >= 0 else {
+                    failCLI("Invalid --offset '\(raw)'. Expected integer >= 0.", code: 2)
+                }
+                toolArgs["offset"] = .int(val)
+                i += 2
+            case "--limit":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Int(raw), val >= 1 else {
+                    failCLI("Invalid --limit '\(raw)'. Expected integer >= 1.", code: 2)
+                }
+                toolArgs["limit"] = .int(val)
+                i += 2
+            default:
+                failCLI("Unknown option for sessions: '\(arg)'", code: 2)
+            }
+        }
+        await runReadOnlyMCPTool(toolName: "list_sessions", arguments: toolArgs, dataDir: dataDir, clientLabel: defaultClientLabel)
+
+    case "cards":
+        var dataDir = globalDataDir
+        var toolArgs: [String: JSONValue] = [:]
+        var i = 0
+        while i < subcommandArgs.count {
+            let arg = subcommandArgs[i]
+            switch arg {
+            case "--help", "-h":
+                printUsage()
+                Darwin.exit(0)
+            case "--data-dir":
+                dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
+                i += 2
+            case "--session-id":
+                toolArgs["session_id"] = .string(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            case "--kind":
+                toolArgs["kind"] = .string(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            case "--since-cursor":
+                toolArgs["since_cursor"] = .string(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            case "--include-downvoted":
+                toolArgs["include_downvoted"] = .bool(true)
+                i += 1
+            case "--limit":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Int(raw), val >= 1 else {
+                    failCLI("Invalid --limit '\(raw)'. Expected integer >= 1.", code: 2)
+                }
+                toolArgs["limit"] = .int(val)
+                i += 2
+            default:
+                failCLI("Unknown option for cards: '\(arg)'", code: 2)
+            }
+        }
+        await runReadOnlyMCPTool(toolName: "get_cards", arguments: toolArgs, dataDir: dataDir, clientLabel: defaultClientLabel)
+
+    case "bookmarks":
+        var dataDir = globalDataDir
+        var toolArgs: [String: JSONValue] = [:]
+        var i = 0
+        while i < subcommandArgs.count {
+            let arg = subcommandArgs[i]
+            switch arg {
+            case "--help", "-h":
+                printUsage()
+                Darwin.exit(0)
+            case "--data-dir":
+                dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
+                i += 2
+            case "--session-id":
+                toolArgs["session_id"] = .string(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            default:
+                failCLI("Unknown option for bookmarks: '\(arg)'", code: 2)
+            }
+        }
+        await runReadOnlyMCPTool(toolName: "get_bookmarks", arguments: toolArgs, dataDir: dataDir, clientLabel: defaultClientLabel)
 
     default:
         failCLI("Unknown subcommand '\(subcommand)'", code: 2)
