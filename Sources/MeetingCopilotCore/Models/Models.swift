@@ -2153,19 +2153,25 @@ public struct MCPTranscriptQuery: Codable, Sendable, Equatable {
     public var sinceSequence: Int?
     public var speaker: SpeakerTrack?
     public var includeEchoSuppressed: Bool
+    public var limit: Int?
+    public var maxChars: Int?
 
     public init(
         sessionId: String? = nil,
         lastMinutes: Double? = nil,
         sinceSequence: Int? = nil,
         speaker: SpeakerTrack? = nil,
-        includeEchoSuppressed: Bool = false
+        includeEchoSuppressed: Bool = false,
+        limit: Int? = nil,
+        maxChars: Int? = nil
     ) {
         self.sessionId = sessionId
         self.lastMinutes = lastMinutes
         self.sinceSequence = sinceSequence
         self.speaker = speaker
         self.includeEchoSuppressed = includeEchoSuppressed
+        self.limit = limit
+        self.maxChars = maxChars
     }
 }
 

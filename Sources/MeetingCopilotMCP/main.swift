@@ -10,9 +10,24 @@ import MeetingCopilotCore
 func printUsage() {
     print("""
     Usage:
-      meeting-copilot-mcp [--data-dir <path>] [--version]
+      meeting-copilot-mcp [--data-dir <path>]
         Run standalone stdio MCP server for Meeting Copilot (7 read-only tools by default;
         adds start_meeting / stop_meeting / push_card when Settings -> 工作区与 Agent opt-in is enabled).
+
+      meeting-copilot-mcp --version [--json]
+        Print server version (plain text by default; pure JSON with --json).
+
+      Global CLI options (accepted before or inside any subcommand):
+        --json                      Emit pure JSON on stdout and structured JSON errors on stderr
+        --data-dir <path>           Custom MeetingCopilot data directory
+
+      Exit codes:
+        0  Success (ok)
+        1  Runtime / I/O error (runtime_error)
+        2  Invalid usage / arguments / malformed JSON (invalid_usage)
+        3  Blocked by privacy or security policy (policy_blocked: ai_egress_disabled, control disabled, auth, app lock)
+        4  Resource not found (not_found: session, handoff, or MeetingCopilot.app)
+        5  State conflict / precondition failed (conflict: no active session, recording session relabel)
 
       meeting-copilot-mcp start [options]
         Cold-start Meeting Copilot if needed and start a new recording session (requires opt-in).
@@ -28,27 +43,28 @@ func printUsage() {
           --app <path>                Explicit MeetingCopilot.app bundle path
           --timeout <sec>             Cold-start readiness timeout in seconds (default: 12)
           --client <name>             Audit client label (default: parent process or cli)
+          --json                      Structured JSON stdout/stderr contract
           --data-dir <path>           Custom MeetingCopilot data directory
 
-      meeting-copilot-mcp stop [--client <name>] [--data-dir <path>]
+      meeting-copilot-mcp stop [--client <name>] [--json] [--data-dir <path>]
         Stop the active recording session cleanly.
 
-      meeting-copilot-mcp status [--session-id <id>] [--data-dir <path>]
+      meeting-copilot-mcp status [--session-id <id>] [--json] [--data-dir <path>]
         Print current/latest session status JSON (works offline via local SessionStore).
 
-      meeting-copilot-mcp tail [--last-minutes <n>] [--since-sequence <n>] [--speaker me|remote] [--session-id <id>] [--data-dir <path>]
+      meeting-copilot-mcp tail [--last-minutes <n>] [--since-sequence <n>] [--speaker me|remote] [--limit <n>] [--max-chars <n>] [--session-id <id>] [--json] [--data-dir <path>]
         Read live or recent transcript segments and matching bookmarks (enforces ai_egress_disabled).
 
-      meeting-copilot-mcp search <query> [--session-id <id>] [--from-date <YYYY-MM-DD>] [--to-date <YYYY-MM-DD>] [--scenario <profile>] [--offset <n>] [--limit <n>] [--data-dir <path>]
+      meeting-copilot-mcp search <query> [--session-id <id>] [--from-date <YYYY-MM-DD>] [--to-date <YYYY-MM-DD>] [--scenario <profile>] [--offset <n>] [--limit <n>] [--json] [--data-dir <path>]
         Search transcripts and bookmarks across current or past meetings (enforces ai_egress_disabled).
 
-      meeting-copilot-mcp sessions [--from-date <YYYY-MM-DD>] [--to-date <YYYY-MM-DD>] [--scenario <profile>] [--offset <n>] [--limit <n>] [--data-dir <path>]
+      meeting-copilot-mcp sessions [--from-date <YYYY-MM-DD>] [--to-date <YYYY-MM-DD>] [--scenario <profile>] [--offset <n>] [--limit <n>] [--json] [--data-dir <path>]
         List recent meetings sorted newest-first (metadata only).
 
-      meeting-copilot-mcp cards [--session-id <id>] [--kind concept|caution|extension|qa] [--since-cursor <id>] [--include-downvoted] [--limit <n>] [--data-dir <path>]
+      meeting-copilot-mcp cards [--session-id <id>] [--kind concept|caution|extension|qa] [--since-cursor <id>] [--include-downvoted] [--limit <n>] [--json] [--data-dir <path>]
         Read sidebar insight and Q&A cards (enforces ai_egress_disabled).
 
-      meeting-copilot-mcp bookmarks [--session-id <id>] [--data-dir <path>]
+      meeting-copilot-mcp bookmarks [--session-id <id>] [--offset <n>] [--limit <n>] [--json] [--data-dir <path>]
         Read micro-bookmarks (⌥B anchors) for the latest or specified session (enforces ai_egress_disabled).
 
       meeting-copilot-mcp relabel-speakers [options]
@@ -72,6 +88,7 @@ func printUsage() {
           --dry-run                  Preview affected segment count & speaker distribution without writing
           --allow-egress-disabled    Allow local CLI relabeling on sessions with aiEgressDisabled=true
           --client <name>            Audit client label (default: parent process or cli)
+          --json                     Structured JSON stdout/stderr contract
           --data-dir <path>          Custom MeetingCopilot data directory
 
       meeting-copilot-mcp push-card --kind <kind> --title <text> --body <text> [options]
@@ -84,25 +101,40 @@ func printUsage() {
           --url <url>                           Optional link (file://, https://, http://, obsidian://)
           --source <label>                      Optional source label (e.g. agy, claude, codex)
           --flash-notch                         Flash the collapsed notch ticker
+          --json                                Structured JSON stdout/stderr contract
           --data-dir <path>                     Custom MeetingCopilot data directory
     """)
 }
 
-func failCLI(_ message: String, code: Int32 = 1) -> Never {
-    fputs("Error: \(message)\n", stderr)
-    Darwin.exit(code)
+nonisolated(unsafe) var globalJSONOutputMode = false
+
+func failCLI(_ message: String, code: MCPCLIExitCode = .runtimeError, hint: String? = nil) -> Never {
+    let formatted = MCPCLIContract.formatErrorOutput(
+        message: message,
+        exitCode: code,
+        hint: hint,
+        jsonMode: globalJSONOutputMode
+    )
+    fputs("\(formatted)\n", stderr)
+    fflush(stderr)
+    Darwin.exit(code.rawValue)
+}
+
+func failCLI(error: Error) -> Never {
+    let classified = MCPCLIContract.classifyError(error)
+    failCLI(classified.message, code: classified.exitCode, hint: classified.hint)
 }
 
 func printJSON<T: Encodable>(_ value: T) -> Never {
     do {
-        let data = try MeetingCoding.makeEncoder(prettyPrinted: true).encode(value)
+        let data = try MeetingCoding.makeEncoder(prettyPrinted: !globalJSONOutputMode).encode(value)
         if let text = String(data: data, encoding: .utf8) {
             print(text)
             fflush(stdout)
         }
-        Darwin.exit(0)
+        Darwin.exit(MCPCLIExitCode.ok.rawValue)
     } catch {
-        failCLI("Failed to encode JSON output: \(error.localizedDescription)")
+        failCLI("Failed to encode JSON output: \(error.localizedDescription)", code: .runtimeError)
     }
 }
 
@@ -119,7 +151,7 @@ func resolveParentProcessName() -> String? {
 
 func requireFlagValue(_ args: [String], index: Int, flag: String) -> String {
     guard index + 1 < args.count else {
-        failCLI("\(flag) requires a value", code: 2)
+        failCLI("\(flag) requires a value", code: .invalidUsage, hint: "Run 'meeting-copilot-mcp --help' for option syntax.")
     }
     return args[index + 1]
 }
@@ -139,31 +171,13 @@ func runReadOnlyMCPTool(
         transportName: "cli",
         defaultClientName: clientLabel
     )
-    let rpcRequest = JSONRPCRequest(
-        id: .int(1),
-        method: "tools/call",
-        params: .object([
-            "name": .string(toolName),
-            "arguments": .object(arguments)
-        ])
-    )
-    guard let requestData = try? JSONEncoder().encode(rpcRequest),
-          let responseData = await handler.handleMessage(requestData),
-          let response = try? JSONDecoder().decode(JSONRPCResponse.self, from: responseData) else {
-        failCLI("Failed to invoke local tool '\(toolName)'")
+    let result = await handler.callToolForCLI(name: toolName, arguments: arguments, clientName: clientLabel)
+    if result.isError {
+        failCLI(result.text, code: result.exitCode, hint: result.hint)
     }
-    if let err = response.error {
-        failCLI(err.message)
-    }
-    let resultObj = response.result?.objectValue ?? [:]
-    let isError = resultObj["isError"]?.boolValue ?? false
-    let contentText = resultObj["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue ?? "{}"
-    if isError {
-        failCLI(contentText)
-    }
-    print(contentText)
+    print(result.text)
     fflush(stdout)
-    Darwin.exit(0)
+    Darwin.exit(MCPCLIExitCode.ok.rawValue)
 }
 
 struct OfflineStatusOutput: Encodable {
@@ -190,13 +204,39 @@ let allArgs = Array(CommandLine.arguments.dropFirst())
 let executablePath = CommandLine.arguments.first
 let defaultClientLabel = resolveParentProcessName() ?? "cli"
 
-// Determine optional subcommand while still supporting `--data-dir <path> <subcommand>` or `<subcommand> --data-dir <path>`.
+// Pre-scan for standalone `--json` flag (skipping values of value-taking flags) so even early usage errors emit JSON on stderr.
+do {
+    let valueFlags: Set<String> = [
+        "--data-dir", "--title", "--mode", "--scenario", "--dir", "--anchor", "--app", "--timeout",
+        "--client", "--session-id", "--kind", "--body", "--priority", "--url", "--external-url",
+        "--source", "--last-minutes", "--since-sequence", "--speaker", "--limit", "--max-chars",
+        "--query", "-q", "--from-date", "--to-date", "--offset", "--since-cursor", "--plan",
+        "--raw-speaker", "--chunk-id", "--from-chunk", "--to-chunk", "--from-seq", "--to-seq",
+        "--from-sec", "--to-sec", "--to"
+    ]
+    var idx = 0
+    while idx < allArgs.count {
+        let token = allArgs[idx]
+        if token == "--json" {
+            globalJSONOutputMode = true
+            break
+        }
+        if valueFlags.contains(token) {
+            idx += 2
+        } else {
+            idx += 1
+        }
+    }
+}
+
 let knownSubcommands: Set<String> = [
     "start", "stop", "status", "push-card", "tail", "search", "sessions", "cards", "bookmarks", "relabel-speakers"
 ]
 var subcommand: String?
 var subcommandArgs: [String] = []
 var globalDataDir: URL?
+var requestedVersion = false
+var requestedHelp = false
 
 do {
     var i = 0
@@ -212,20 +252,50 @@ do {
             case "--data-dir":
                 globalDataDir = URL(fileURLWithPath: requireFlagValue(allArgs, index: i, flag: "--data-dir"), isDirectory: true)
                 i += 2
+            case "--json":
+                globalJSONOutputMode = true
+                i += 1
             case "--version", "-v":
-                print("\(MCPProtocolHandler.serverName) \(MCPProtocolHandler.serverVersion)")
-                Darwin.exit(0)
+                requestedVersion = true
+                i += 1
             case "--help", "-h":
-                printUsage()
-                Darwin.exit(0)
+                requestedHelp = true
+                i += 1
             default:
                 if !arg.hasPrefix("-") {
-                    failCLI("Unknown subcommand '\(arg)'. Run 'meeting-copilot-mcp --help' for usage.", code: 2)
+                    failCLI(
+                        "Unknown subcommand '\(arg)'.",
+                        code: .invalidUsage,
+                        hint: "Run 'meeting-copilot-mcp --help' to list valid subcommands."
+                    )
                 }
-                i += 1
+                failCLI(
+                    "Unknown option '\(arg)'.",
+                    code: .invalidUsage,
+                    hint: "Run 'meeting-copilot-mcp --help' to inspect supported flags."
+                )
             }
         }
     }
+}
+
+if requestedHelp {
+    printUsage()
+    Darwin.exit(MCPCLIExitCode.ok.rawValue)
+}
+
+if requestedVersion {
+    print(MCPCLIContract.formatVersionOutput(jsonMode: globalJSONOutputMode))
+    fflush(stdout)
+    Darwin.exit(MCPCLIExitCode.ok.rawValue)
+}
+
+if subcommand == nil && globalJSONOutputMode {
+    failCLI(
+        "--json requires a CLI subcommand or --version (stdio MCP mode already speaks JSON-RPC 2.0).",
+        code: .invalidUsage,
+        hint: "Try 'meeting-copilot-mcp status --json' or 'meeting-copilot-mcp --version --json'."
+    )
 }
 
 if let subcommand {
@@ -251,6 +321,9 @@ if let subcommand {
             case "--help", "-h":
                 printUsage()
                 Darwin.exit(0)
+            case "--json":
+                globalJSONOutputMode = true
+                i += 1
             case "--data-dir":
                 dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
                 i += 2
@@ -260,7 +333,7 @@ if let subcommand {
             case "--mode":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let parsed = LocalSessionControlSanitizer.parseRecordingMode(raw) else {
-                    failCLI("Invalid --mode '\(raw)'. Expected dual, mic, or mic_only.", code: 2)
+                    failCLI("Invalid --mode '\(raw)'. Expected dual, mic, or mic_only.", code: .invalidUsage)
                 }
                 mode = parsed
                 i += 2
@@ -268,7 +341,7 @@ if let subcommand {
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let parsed = ScenarioProfile(rawValue: raw) else {
                     let allowed = ScenarioProfile.allCases.map(\.rawValue).joined(separator: ", ")
-                    failCLI("Invalid --scenario '\(raw)'. Expected one of: \(allowed).", code: 2)
+                    failCLI("Invalid --scenario '\(raw)'. Expected one of: \(allowed).", code: .invalidUsage)
                 }
                 scenario = parsed
                 i += 2
@@ -293,7 +366,7 @@ if let subcommand {
             case "--timeout":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let parsed = Double(raw), parsed > 0 else {
-                    failCLI("Invalid --timeout '\(raw)'. Expected positive number of seconds.", code: 2)
+                    failCLI("Invalid --timeout '\(raw)'. Expected positive number of seconds.", code: .invalidUsage)
                 }
                 timeoutSeconds = parsed
                 i += 2
@@ -301,7 +374,7 @@ if let subcommand {
                 clientName = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 i += 2
             default:
-                failCLI("Unknown option for start: '\(arg)'", code: 2)
+                failCLI("Unknown option for start: '\(arg)'", code: .invalidUsage, hint: "Run 'meeting-copilot-mcp start --help' for valid options.")
             }
         }
 
@@ -327,7 +400,7 @@ if let subcommand {
             let response = try await client.startMeeting(req)
             printJSON(response)
         } catch {
-            failCLI(error.localizedDescription)
+            failCLI(error: error)
         }
 
     case "stop":
@@ -341,6 +414,9 @@ if let subcommand {
             case "--help", "-h":
                 printUsage()
                 Darwin.exit(0)
+            case "--json":
+                globalJSONOutputMode = true
+                i += 1
             case "--data-dir":
                 dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
                 i += 2
@@ -348,7 +424,7 @@ if let subcommand {
                 clientName = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 i += 2
             default:
-                failCLI("Unknown option for stop: '\(arg)'", code: 2)
+                failCLI("Unknown option for stop: '\(arg)'", code: .invalidUsage, hint: "Run 'meeting-copilot-mcp stop --help' for valid options.")
             }
         }
 
@@ -358,7 +434,7 @@ if let subcommand {
             let response = try await client.stopMeeting(clientName: clientName)
             printJSON(response)
         } catch {
-            failCLI(error.localizedDescription)
+            failCLI(error: error)
         }
 
     case "status":
@@ -372,6 +448,9 @@ if let subcommand {
             case "--help", "-h":
                 printUsage()
                 Darwin.exit(0)
+            case "--json":
+                globalJSONOutputMode = true
+                i += 1
             case "--data-dir":
                 dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
                 i += 2
@@ -379,7 +458,7 @@ if let subcommand {
                 sessionId = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 i += 2
             default:
-                failCLI("Unknown option for status: '\(arg)'", code: 2)
+                failCLI("Unknown option for status: '\(arg)'", code: .invalidUsage, hint: "Run 'meeting-copilot-mcp status --help' for valid options.")
             }
         }
 
@@ -450,7 +529,7 @@ if let subcommand {
                 ))
             }
         } catch {
-            failCLI(error.localizedDescription)
+            failCLI(error: error)
         }
 
     case "push-card":
@@ -470,13 +549,16 @@ if let subcommand {
             case "--help", "-h":
                 printUsage()
                 Darwin.exit(0)
+            case "--json":
+                globalJSONOutputMode = true
+                i += 1
             case "--data-dir":
                 dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
                 i += 2
             case "--kind":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let parsed = InsightCard.Kind(rawValue: raw) else {
-                    failCLI("Invalid --kind '\(raw)'. Expected concept, caution, extension, or qa.", code: 2)
+                    failCLI("Invalid --kind '\(raw)'. Expected concept, caution, extension, or qa.", code: .invalidUsage)
                 }
                 kind = parsed
                 i += 2
@@ -489,7 +571,7 @@ if let subcommand {
             case "--priority":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg).lowercased()
                 guard let parsed = InsightCard.Priority(rawValue: raw) else {
-                    failCLI("Invalid --priority '\(raw)'. Expected p0 or p1.", code: 2)
+                    failCLI("Invalid --priority '\(raw)'. Expected p0 or p1.", code: .invalidUsage)
                 }
                 priority = parsed
                 i += 2
@@ -503,13 +585,13 @@ if let subcommand {
                 flashNotch = true
                 i += 1
             default:
-                failCLI("Unknown option for push-card: '\(arg)'", code: 2)
+                failCLI("Unknown option for push-card: '\(arg)'", code: .invalidUsage, hint: "Run 'meeting-copilot-mcp push-card --help' for valid options.")
             }
         }
 
-        guard let kind else { failCLI("Missing required --kind (concept|caution|extension|qa)", code: 2) }
-        guard let title else { failCLI("Missing required --title", code: 2) }
-        guard let body else { failCLI("Missing required --body", code: 2) }
+        guard let kind else { failCLI("Missing required --kind (concept|caution|extension|qa)", code: .invalidUsage) }
+        guard let title else { failCLI("Missing required --title", code: .invalidUsage) }
+        guard let body else { failCLI("Missing required --body", code: .invalidUsage) }
 
         let baseDir = dataDir ?? SessionStore.defaultBaseDirectory()
         let client = LocalAppControlClient(baseDirectory: baseDir, executablePath: executablePath)
@@ -526,7 +608,7 @@ if let subcommand {
             let response = try await client.pushCard(req, clientName: defaultClientLabel)
             printJSON(response)
         } catch {
-            failCLI(error.localizedDescription)
+            failCLI(error: error)
         }
 
     case "tail":
@@ -539,6 +621,9 @@ if let subcommand {
             case "--help", "-h":
                 printUsage()
                 Darwin.exit(0)
+            case "--json":
+                globalJSONOutputMode = true
+                i += 1
             case "--data-dir":
                 dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
                 i += 2
@@ -548,26 +633,40 @@ if let subcommand {
             case "--last-minutes":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let val = Double(raw), val > 0 else {
-                    failCLI("Invalid --last-minutes '\(raw)'. Expected positive number.", code: 2)
+                    failCLI("Invalid --last-minutes '\(raw)'. Expected positive number.", code: .invalidUsage)
                 }
                 toolArgs["last_minutes"] = .double(val)
                 i += 2
             case "--since-sequence":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let val = Int(raw), val >= 0 else {
-                    failCLI("Invalid --since-sequence '\(raw)'. Expected integer >= 0.", code: 2)
+                    failCLI("Invalid --since-sequence '\(raw)'. Expected integer >= 0.", code: .invalidUsage)
                 }
                 toolArgs["since_sequence"] = .int(val)
                 i += 2
             case "--speaker":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg).lowercased()
                 guard raw == "me" || raw == "remote" else {
-                    failCLI("Invalid --speaker '\(raw)'. Expected me or remote.", code: 2)
+                    failCLI("Invalid --speaker '\(raw)'. Expected me or remote.", code: .invalidUsage)
                 }
                 toolArgs["speaker"] = .string(raw)
                 i += 2
+            case "--limit":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Int(raw), val >= 1 else {
+                    failCLI("Invalid --limit '\(raw)'. Expected integer >= 1.", code: .invalidUsage)
+                }
+                toolArgs["limit"] = .int(val)
+                i += 2
+            case "--max-chars":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Int(raw), val >= MCPProtocolHandler.minMaxChars else {
+                    failCLI("Invalid --max-chars '\(raw)'. Expected integer >= \(MCPProtocolHandler.minMaxChars).", code: .invalidUsage)
+                }
+                toolArgs["max_chars"] = .int(val)
+                i += 2
             default:
-                failCLI("Unknown option for tail: '\(arg)'", code: 2)
+                failCLI("Unknown option for tail: '\(arg)'", code: .invalidUsage, hint: "Run 'meeting-copilot-mcp tail --help' for valid options.")
             }
         }
         await runReadOnlyMCPTool(toolName: "get_live_transcript", arguments: toolArgs, dataDir: dataDir, clientLabel: defaultClientLabel)
@@ -583,6 +682,9 @@ if let subcommand {
             case "--help", "-h":
                 printUsage()
                 Darwin.exit(0)
+            case "--json":
+                globalJSONOutputMode = true
+                i += 1
             case "--data-dir":
                 dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
                 i += 2
@@ -604,20 +706,20 @@ if let subcommand {
             case "--offset":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let val = Int(raw), val >= 0 else {
-                    failCLI("Invalid --offset '\(raw)'. Expected integer >= 0.", code: 2)
+                    failCLI("Invalid --offset '\(raw)'. Expected integer >= 0.", code: .invalidUsage)
                 }
                 toolArgs["offset"] = .int(val)
                 i += 2
             case "--limit":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let val = Int(raw), val >= 1 else {
-                    failCLI("Invalid --limit '\(raw)'. Expected integer >= 1.", code: 2)
+                    failCLI("Invalid --limit '\(raw)'. Expected integer >= 1.", code: .invalidUsage)
                 }
                 toolArgs["limit"] = .int(val)
                 i += 2
             default:
                 if arg.hasPrefix("-") {
-                    failCLI("Unknown option for search: '\(arg)'", code: 2)
+                    failCLI("Unknown option for search: '\(arg)'", code: .invalidUsage, hint: "Run 'meeting-copilot-mcp search --help' for valid options.")
                 }
                 queryParts.append(arg)
                 i += 1
@@ -625,7 +727,7 @@ if let subcommand {
         }
         let query = queryParts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
-            failCLI("Missing search query. Usage: meeting-copilot-mcp search <query> [options]", code: 2)
+            failCLI("Missing search query. Usage: meeting-copilot-mcp search <query> [options]", code: .invalidUsage)
         }
         toolArgs["query"] = .string(query)
         await runReadOnlyMCPTool(toolName: "search_transcripts", arguments: toolArgs, dataDir: dataDir, clientLabel: defaultClientLabel)
@@ -640,6 +742,9 @@ if let subcommand {
             case "--help", "-h":
                 printUsage()
                 Darwin.exit(0)
+            case "--json":
+                globalJSONOutputMode = true
+                i += 1
             case "--data-dir":
                 dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
                 i += 2
@@ -655,19 +760,19 @@ if let subcommand {
             case "--offset":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let val = Int(raw), val >= 0 else {
-                    failCLI("Invalid --offset '\(raw)'. Expected integer >= 0.", code: 2)
+                    failCLI("Invalid --offset '\(raw)'. Expected integer >= 0.", code: .invalidUsage)
                 }
                 toolArgs["offset"] = .int(val)
                 i += 2
             case "--limit":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let val = Int(raw), val >= 1 else {
-                    failCLI("Invalid --limit '\(raw)'. Expected integer >= 1.", code: 2)
+                    failCLI("Invalid --limit '\(raw)'. Expected integer >= 1.", code: .invalidUsage)
                 }
                 toolArgs["limit"] = .int(val)
                 i += 2
             default:
-                failCLI("Unknown option for sessions: '\(arg)'", code: 2)
+                failCLI("Unknown option for sessions: '\(arg)'", code: .invalidUsage, hint: "Run 'meeting-copilot-mcp sessions --help' for valid options.")
             }
         }
         await runReadOnlyMCPTool(toolName: "list_sessions", arguments: toolArgs, dataDir: dataDir, clientLabel: defaultClientLabel)
@@ -682,6 +787,9 @@ if let subcommand {
             case "--help", "-h":
                 printUsage()
                 Darwin.exit(0)
+            case "--json":
+                globalJSONOutputMode = true
+                i += 1
             case "--data-dir":
                 dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
                 i += 2
@@ -700,12 +808,12 @@ if let subcommand {
             case "--limit":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let val = Int(raw), val >= 1 else {
-                    failCLI("Invalid --limit '\(raw)'. Expected integer >= 1.", code: 2)
+                    failCLI("Invalid --limit '\(raw)'. Expected integer >= 1.", code: .invalidUsage)
                 }
                 toolArgs["limit"] = .int(val)
                 i += 2
             default:
-                failCLI("Unknown option for cards: '\(arg)'", code: 2)
+                failCLI("Unknown option for cards: '\(arg)'", code: .invalidUsage, hint: "Run 'meeting-copilot-mcp cards --help' for valid options.")
             }
         }
         await runReadOnlyMCPTool(toolName: "get_cards", arguments: toolArgs, dataDir: dataDir, clientLabel: defaultClientLabel)
@@ -720,14 +828,31 @@ if let subcommand {
             case "--help", "-h":
                 printUsage()
                 Darwin.exit(0)
+            case "--json":
+                globalJSONOutputMode = true
+                i += 1
             case "--data-dir":
                 dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
                 i += 2
             case "--session-id":
                 toolArgs["session_id"] = .string(requireFlagValue(subcommandArgs, index: i, flag: arg))
                 i += 2
+            case "--offset":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Int(raw), val >= 0 else {
+                    failCLI("Invalid --offset '\(raw)'. Expected integer >= 0.", code: .invalidUsage)
+                }
+                toolArgs["offset"] = .int(val)
+                i += 2
+            case "--limit":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Int(raw), val >= 1 else {
+                    failCLI("Invalid --limit '\(raw)'. Expected integer >= 1.", code: .invalidUsage)
+                }
+                toolArgs["limit"] = .int(val)
+                i += 2
             default:
-                failCLI("Unknown option for bookmarks: '\(arg)'", code: 2)
+                failCLI("Unknown option for bookmarks: '\(arg)'", code: .invalidUsage, hint: "Run 'meeting-copilot-mcp bookmarks --help' for valid options.")
             }
         }
         await runReadOnlyMCPTool(toolName: "get_bookmarks", arguments: toolArgs, dataDir: dataDir, clientLabel: defaultClientLabel)
@@ -758,6 +883,9 @@ if let subcommand {
             case "--help", "-h":
                 printUsage()
                 Darwin.exit(0)
+            case "--json":
+                globalJSONOutputMode = true
+                i += 1
             case "--data-dir":
                 dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
                 i += 2
@@ -782,28 +910,28 @@ if let subcommand {
             case "--from-seq":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let val = Int(raw) else {
-                    failCLI("Invalid --from-seq '\(raw)'. Expected integer.", code: 2)
+                    failCLI("Invalid --from-seq '\(raw)'. Expected integer.", code: .invalidUsage)
                 }
                 fromSequence = val
                 i += 2
             case "--to-seq":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let val = Int(raw) else {
-                    failCLI("Invalid --to-seq '\(raw)'. Expected integer.", code: 2)
+                    failCLI("Invalid --to-seq '\(raw)'. Expected integer.", code: .invalidUsage)
                 }
                 toSequence = val
                 i += 2
             case "--from-sec":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let val = Double(raw) else {
-                    failCLI("Invalid --from-sec '\(raw)'. Expected number.", code: 2)
+                    failCLI("Invalid --from-sec '\(raw)'. Expected number.", code: .invalidUsage)
                 }
                 fromOffsetSec = val
                 i += 2
             case "--to-sec":
                 let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 guard let val = Double(raw) else {
-                    failCLI("Invalid --to-sec '\(raw)'. Expected number.", code: 2)
+                    failCLI("Invalid --to-sec '\(raw)'. Expected number.", code: .invalidUsage)
                 }
                 toOffsetSec = val
                 i += 2
@@ -829,7 +957,7 @@ if let subcommand {
                 clientName = requireFlagValue(subcommandArgs, index: i, flag: arg)
                 i += 2
             default:
-                failCLI("Unknown option for relabel-speakers: '\(arg)'", code: 2)
+                failCLI("Unknown option for relabel-speakers: '\(arg)'", code: .invalidUsage, hint: "Run 'meeting-copilot-mcp relabel-speakers --help' for valid options.")
             }
         }
 
@@ -842,7 +970,7 @@ if let subcommand {
                 do {
                     planData = try Data(contentsOf: URL(fileURLWithPath: planPath))
                 } catch {
-                    failCLI("Failed to read plan file '\(planPath)': \(error.localizedDescription)", code: 2)
+                    failCLI("Failed to read plan file '\(planPath)': \(error.localizedDescription)", code: .invalidUsage)
                 }
             }
             let decoder = MeetingCoding.makeDecoder()
@@ -851,7 +979,7 @@ if let subcommand {
             } else if let directOps = try? decoder.decode([SpeakerRelabelOperation].self, from: planData) {
                 operations = directOps
             } else {
-                failCLI("Invalid relabel plan JSON: expected {\"operations\": [...]} or an array of operations.", code: 2)
+                failCLI("Invalid relabel plan JSON: expected {\"operations\": [...]} or an array of operations.", code: .invalidUsage)
             }
         } else {
             let singleOp = SpeakerRelabelOperation(
@@ -884,7 +1012,11 @@ if let subcommand {
                 resolvedSession = try await store.loadLatestSession()
             }
             guard let targetSession = resolvedSession else {
-                failCLI("No session found to relabel.")
+                failCLI(
+                    "No session found to relabel.",
+                    code: .notFound,
+                    hint: "Run 'meeting-copilot-mcp sessions --json' to list available session IDs."
+                )
             }
             let targetId = targetSession.metadata.sessionId
             if targetSession.metadata.aiEgressDisabled && !allowEgressDisabled {
@@ -895,7 +1027,11 @@ if let subcommand {
                     clientName: clientName,
                     sessionId: targetId
                 ))
-                failCLI("Session '\(targetId)' has ai_egress_disabled=true; refusing external relabeling without --allow-egress-disabled.")
+                failCLI(
+                    "Session '\(targetId)' has ai_egress_disabled=true; refusing external relabeling without --allow-egress-disabled.",
+                    code: .policyBlocked,
+                    hint: "Respect the privacy flag or pass --allow-egress-disabled only for strictly local offline edits."
+                )
             }
 
             if !dryRun && (targetSession.metadata.status == .recording || targetSession.metadata.status == .paused) {
@@ -906,7 +1042,11 @@ if let subcommand {
                     clientName: clientName,
                     sessionId: targetId
                 ))
-                failCLI("Session '\(targetId)' is currently \(targetSession.metadata.status.rawValue); refusing non-dry-run batch relabeling while recording/paused to prevent losing live ASR segments. Stop the session first or pass --dry-run.")
+                failCLI(
+                    "Session '\(targetId)' is currently \(targetSession.metadata.status.rawValue); refusing non-dry-run batch relabeling while recording/paused to prevent losing live ASR segments. Stop the session first or pass --dry-run.",
+                    code: .stateConflict,
+                    hint: "Pass --dry-run to preview safely, or stop the recording first."
+                )
             }
 
             if !dryRun {
@@ -940,7 +1080,11 @@ if let subcommand {
                         clientName: clientName,
                         sessionId: targetId
                     ))
-                    failCLI("MeetingCopilot.app is currently running against this data directory while local HTTP/Agent control is unavailable; refusing offline disk rewrite to prevent losing trailing ASR segments. Enable '允许本机已鉴权 CLI / MCP 控制' in Settings, or quit MeetingCopilot.app first.")
+                    failCLI(
+                        "MeetingCopilot.app is currently running against this data directory while local HTTP/Agent control is unavailable; refusing offline disk rewrite to prevent losing trailing ASR segments. Enable '允许本机已鉴权 CLI / MCP 控制' in Settings, or quit MeetingCopilot.app first.",
+                        code: .policyBlocked,
+                        hint: "Enable Settings -> 工作区与 Agent -> agentControlEnabled, or quit MeetingCopilot.app before offline relabeling."
+                    )
                 }
             }
 
@@ -966,11 +1110,11 @@ if let subcommand {
                 clientName: clientName,
                 sessionId: sessionId
             ))
-            failCLI(error.localizedDescription)
+            failCLI(error: error)
         }
 
     default:
-        failCLI("Unknown subcommand '\(subcommand)'", code: 2)
+        failCLI("Unknown subcommand '\(subcommand)'", code: .invalidUsage, hint: "Run 'meeting-copilot-mcp --help' to list valid subcommands.")
     }
 }
 

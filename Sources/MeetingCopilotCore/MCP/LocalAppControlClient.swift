@@ -294,7 +294,7 @@ public struct LocalAppControlClient: LocalSessionControlHandling, Sendable {
         let sanitized = try LocalSessionControlSanitizer.sanitize(request, fallbackSource: clientName)
         let probe = await probeHealth(port: cfg.mcpPort, timeoutSeconds: 1.5)
         guard probe.isRunning else {
-            throw LocalSessionControlError.noActiveSession("Meeting Copilot 未运行，当前没有活动会议可推送卡片。")
+            throw LocalSessionControlError.noActiveSession("Meeting Copilot 未运行，当前没有活动会议可推送卡片。请先调用 start_meeting（或运行 meeting-copilot start）启动会议后再推卡。")
         }
         let token = try requireAuthToken()
         return try await postJSON(

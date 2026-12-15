@@ -24,23 +24,25 @@ Before reading or processing any session's content with a remote/cloud LLM, insp
 
 ### Preferred (Zero-MCP): Direct `meeting-copilot` CLI
 When `meeting-copilot` is available on `PATH` (symlinked to `/Applications/MeetingCopilot.app/Contents/Resources/bin/meeting-copilot-mcp`), prefer calling it directly via Bash — **no global MCP server needed**, works offline at 0 MB, and enforces the exact same `ai_egress_disabled` gate and metadata-only audit log:
-- **Status & privacy check**: `meeting-copilot status [--session-id <id>]`
-- **Live / recent transcript**: `meeting-copilot tail [--last-minutes 5] [--since-sequence N] [--speaker remote|me] [--session-id <id>]`
-- **Search transcripts across meetings**: `meeting-copilot search "<query>" [--from-date YYYY-MM-DD] [--to-date YYYY-MM-DD] [--scenario <profile>] [--limit 20]`
-- **List recent sessions**: `meeting-copilot sessions [--limit 10] [--from-date YYYY-MM-DD] [--scenario <profile>]`
-- **Cards & bookmarks**: `meeting-copilot cards [--session-id <id>] [--kind caution]` / `meeting-copilot bookmarks [--session-id <id>]`
-- **Lossless batch speaker relabeling**: `meeting-copilot relabel-speakers [--session-id <id>] (--plan <file|-> | --raw-speaker <raw>|--from-seq <n> [--to-seq <n>]|--chunk-id <id> --to <name>|--reset-raw) [--dry-run]`
+- **Unified `--json` & semantic exit codes**: Every subcommand and `--version` accepts `--json` (before or after the subcommand), guaranteeing pure JSON on `stdout` on success and structured JSON error (`{"ok":false,"code":...,"exitCode":...,"error":...,"hint":...}`) on `stderr` with empty `stdout` on failure. Semantic exit codes: `0` ok, `1` runtime/I/O error, `2` invalid usage/args, `3` policy/privacy/auth blocked (`ai_egress_disabled`, `agentControlEnabled=false`, auth, app lock), `4` not found, `5` state conflict.
+- **Version check**: `meeting-copilot --version [--json]`
+- **Status & privacy check**: `meeting-copilot status [--session-id <id>] [--json]`
+- **Live / recent transcript**: `meeting-copilot tail [--last-minutes 5] [--since-sequence N] [--speaker remote|me] [--limit 200] [--max-chars 40000] [--session-id <id>] [--json]`
+- **Search transcripts across meetings**: `meeting-copilot search "<query>" [--session-id <id>] [--from-date YYYY-MM-DD] [--to-date YYYY-MM-DD] [--scenario <profile>] [--offset 0] [--limit 20] [--json]`
+- **List recent sessions**: `meeting-copilot sessions [--from-date YYYY-MM-DD] [--to-date YYYY-MM-DD] [--scenario <profile>] [--offset 0] [--limit 20] [--json]`
+- **Cards & bookmarks**: `meeting-copilot cards [--session-id <id>] [--kind caution] [--since-cursor <card_id>] [--include-downvoted] [--limit 50] [--json]` / `meeting-copilot bookmarks [--session-id <id>] [--offset 0] [--limit 100] [--json]`
+- **Lossless batch speaker relabeling**: `meeting-copilot relabel-speakers [--session-id <id>] (--plan <file|-> | --raw-speaker <raw>|--from-seq <n> [--to-seq <n>]|--chunk-id <id> --to <name>|--reset-raw) [--dry-run] [--json]`
 
 ### Alternative: Local Read-Only MCP Tools
-When the `meeting-copilot` MCP server is connected (either via standalone `meeting-copilot-mcp` stdio CLI — works even when the GUI app is quit at 0 MB — or via `http://127.0.0.1:47821/mcp` with `Authorization: Bearer` while recording), prefer these 7 read-only tools:
+When the `meeting-copilot` MCP server is connected (either via standalone `meeting-copilot-mcp` stdio CLI — works even when the GUI app is quit at 0 MB — or via Streamable HTTP `http://127.0.0.1:47821/mcp` with `Authorization: Bearer` while recording), both transports share `MCPProtocolHandler` with identical `initialize.instructions`, MCP tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), bounded pagination/length limits, and self-healing error hints. Prefer these 7 read-only tools (`readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`):
 
 1. `get_session_status(session_id?)` — Check active/latest session title, status, segment counts, `transcriptMarkdownPath`, `bound_dirs` (first entry is primary directory), `context_files`, `sidebar_paused`, and `ai_egress_disabled`.
-2. `get_live_transcript(last_minutes?, since_sequence?, speaker?, session_id?)` — Pull recent dual-track utterances (`remote` = 对方, `me` = 我) plus matching bookmarks.
-3. `get_bookmarks(session_id?)` — Pull human-anchored `⌥B` micro-bookmarks (treat these as highest-priority focus points).
-4. `get_cards(session_id?, kind?, since_cursor?, include_downvoted?, limit?)` — Pull real-time sidebar cards (`concept` / `caution` / `extension` / `qa`) from `cards.jsonl` with feedback patches merged (downvoted cards excluded by default).
-5. `get_handoff(handoff_id, session_id?)` — Read the full self-contained Markdown handoff packet stored under `sessions/<id>/handoffs/<handoff_id>`.
-6. `search_transcripts(query, session_id?, limit?)` — Search across current or past meetings for keywords, APIs, or decisions.
-7. `list_sessions(limit?)` — Discover recent meetings sorted newest-first.
+2. `get_live_transcript(last_minutes?, since_sequence?, speaker?, session_id?, limit?, max_chars?)` — Pull recent dual-track utterances (`remote` = 对方, `me` = 我) plus matching bookmarks; bounded by `limit` (1–500, default 200) and `max_chars` (500–200000, default 40000) with `total_segments`, `truncated`, and `next_since_sequence`.
+3. `get_bookmarks(session_id?, offset?, limit?)` — Pull human-anchored `⌥B` micro-bookmarks (treat these as highest-priority focus points) with pagination (`offset >= 0`, `limit` 1–200, default 100; returns `total_matched`, `count`, `has_more`).
+4. `get_cards(session_id?, kind?, since_cursor?, include_downvoted?, limit?)` — Pull real-time sidebar cards (`concept` / `caution` / `extension` / `qa`) from `cards.jsonl` with feedback patches merged (downvoted cards excluded by default; `limit` 1–200, default 50; returns `has_more` and `next_cursor`).
+5. `get_handoff(handoff_id, session_id?, max_chars?)` — Read the Markdown handoff packet stored under `sessions/<id>/handoffs/<handoff_id>` (bounded by `max_chars` 500–200000, default 60000; returns `total_chars`, `truncated`).
+6. `search_transcripts(query, session_id?, from_date?, to_date?, scenario?, offset?, limit?)` — Search across current or past meetings for keywords, APIs, or decisions (`from_date`/`to_date` accept `YYYY-MM-DD` or ISO-8601; `offset >= 0`, `limit` 1–100, default 20; skips `ai_egress_disabled` sessions).
+7. `list_sessions(from_date?, to_date?, scenario?, offset?, limit?)` — Discover recent meetings sorted newest-first (metadata-only; supports `from_date`/`to_date`, `scenario`, `offset >= 0`, `limit` 1–100, default 20).
 
 ### Zero-Setup Direct File / HTTP Fallbacks
 If MCP is not wired in the current client, **first** verify `~/Library/Application Support/MeetingCopilot/sessions/<id>/meta.json` (or `sessions/latest/meta.json`) is readable and does not set `"aiEgressDisabled": true` (or `get_session_status` reports `ai_egress_disabled: false`). If the flag is `true` or cannot be verified, **stop and refuse to read** any transcript, bookmark, card, or handoff content:
@@ -51,8 +53,8 @@ If MCP is not wired in the current client, **first** verify `~/Library/Applicati
 - **Agent handoff packets**: read `~/Library/Application Support/MeetingCopilot/sessions/latest/handoffs/*.md`
 - **HTTP MCP JSON-RPC** (requires `0600` bearer token from `mcp_token`):
   `curl -s -X POST "http://127.0.0.1:47821/mcp" -H "Content-Type: application/json" -H "Authorization: Bearer $(cat ~/Library/Application\ Support/MeetingCopilot/mcp_token)" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`
-- **Live HTTP snapshot** (while app is running; requires bearer token):
-  `curl -s -H "Authorization: Bearer $(cat ~/Library/Application\ Support/MeetingCopilot/mcp_token)" "http://127.0.0.1:47821/v1/transcript/live?last_minutes=5"`
+- **Live HTTP snapshot** (while app is running; requires bearer token; supports `session_id`, `last_minutes`, `since_sequence`, `speaker`, `limit`, `max_chars`):
+  `curl -s -H "Authorization: Bearer $(cat ~/Library/Application\ Support/MeetingCopilot/mcp_token)" "http://127.0.0.1:47821/v1/transcript/live?last_minutes=5&limit=200"`
 - **Liveness health check** (unauthenticated):
   `curl -s "http://127.0.0.1:47821/health"`
 
@@ -62,19 +64,19 @@ When the user explicitly opts in via **Meeting Copilot 设置 → 「工作区�
 - **Privacy & Safety**: Still strictly bound by the session `ai_egress_disabled` gate for any transcript/card/bookmark reads; every control action (`start_meeting`, `stop_meeting`, `push_card`) is audited in `mcp_access_audit.jsonl` (metadata only, zero body text), and recording always shows the live red-dot indicator & toast.
 
 ### Via MCP Tools (dynamically exposed when opt-in is enabled)
-1. `start_meeting(title?, mode?, scenario?, bound_dirs?, steering_anchors?, pause_builtin_sidebar?, ai_egress_disabled?, background?)` — Cold-starts `MeetingCopilot.app` if not running and begins a session (returns `alreadyRecording: true` without interrupting if a meeting is already active). Pass `pause_builtin_sidebar: true` when the external Agent is driving live analysis to avoid double LLM spend.
-2. `stop_meeting()` — Cleanly stops the active recording session.
-3. `push_card(kind, title, body, priority?, external_url?, source?, flash_notch?)` — Appends a card (`concept` / `caution` / `extension` / `qa`) into the active session's sidebar; `priority: "p0"` or `flash_notch: true` flashes the collapsed notch ticker (`external_url` allows `file://`, `https://`, `http://`, `obsidian://` only).
+1. `start_meeting(title?, mode?, scenario?, bound_dirs?, steering_anchors?, pause_builtin_sidebar?, ai_egress_disabled?, background?)` (`readOnlyHint: false, destructiveHint: false, idempotentHint: true`) — Cold-starts `MeetingCopilot.app` if not running and begins a session (returns `alreadyRecording: true` without interrupting if a meeting is already active). Pass `pause_builtin_sidebar: true` when the external Agent is driving live analysis to avoid double LLM spend.
+2. `stop_meeting()` (`readOnlyHint: false, destructiveHint: false, idempotentHint: true`) — Cleanly stops the active recording session.
+3. `push_card(kind, title, body, priority?, external_url?, source?, flash_notch?)` (`readOnlyHint: false, destructiveHint: false, idempotentHint: false`) — Appends a card (`concept` / `caution` / `extension` / `qa`) into the active session's sidebar; `priority: "p0"` or `flash_notch: true` flashes the collapsed notch ticker (`external_url` allows `file://`, `https://`, `http://`, `obsidian://` only).
 
 ### Via Direct CLI Subcommands (`meeting-copilot` / `meeting-copilot-mcp`)
 - **Start (cold-start + bind current repo + mute built-in sidebar for Agent-First)**:
-  `meeting-copilot start --title "架构评审" --mode dual --scenario tech_review --dir "$PWD" --anchor "确认灰度回滚方案" --pause-sidebar --background`
+  `meeting-copilot start --title "架构评审" --mode dual --scenario tech_review --dir "$PWD" --anchor "确认灰度回滚方案" --pause-sidebar --background --json`
 - **Status (works offline too)**:
-  `meeting-copilot status`
+  `meeting-copilot status --json`
 - **Push card to sidebar / notch**:
-  `meeting-copilot push-card --kind caution --priority p0 --title "并发写锁风险" --body "OrderService.swift:142 缺少事务隔离" --url "file:///path/to/OrderService.swift#L142" --source agy --flash-notch`
+  `meeting-copilot push-card --kind caution --priority p0 --title "并发写锁风险" --body "OrderService.swift:142 缺少事务隔离" --url "file:///path/to/OrderService.swift#L142" --source agy --flash-notch --json`
 - **Stop**:
-  `meeting-copilot stop`
+  `meeting-copilot stop --json`
 
 ### Pre-Meeting DingTalk `dws` Calendar Auto-Prefill Rule (Agent-First)
 When the user asks to start a meeting (e.g. 「开始开会」「帮我录个会」) **without explicitly providing a meeting title**:

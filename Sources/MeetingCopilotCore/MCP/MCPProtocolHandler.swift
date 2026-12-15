@@ -224,6 +224,23 @@ public actor MCPProtocolHandler {
     public static let serverVersion = "0.1.0"
     public static let supportedProtocolVersions: Set<String> = ["2024-11-05", "2025-03-26"]
     public static let egressDisabledRefusalMessage = "该场会议已关闭 AI 外发（ai_egress_disabled = true），已拒绝本地 MCP 读取正文内容"
+    public static let egressDisabledGuidanceSuffix = "。请立即停止读取该场会议正文并告知用户；如需查看其他允许外发的会议，可先调用 list_sessions 检查各场次的 ai_egress_disabled 标记。"
+    public static let serverInstructions = """
+    Meeting Copilot local MCP server (privacy-first, fail-closed).
+    1. Always call get_session_status first to verify ai_egress_disabled, bound_dirs, sidebar_paused, and latestSequence.
+    2. Fail-closed privacy rule: if ai_egress_disabled is true (or status cannot be verified), stop immediately and never read or upload transcript, bookmarks, cards, or handoffs for that session.
+    3. Keep context bounded: use since_sequence/last_minutes/limit/max_chars on get_live_transcript, since_cursor/limit on get_cards, offset/limit on list_sessions/search_transcripts/get_bookmarks, and max_chars on get_handoff.
+    4. Opt-in control tools (start_meeting, stop_meeting, push_card) are only exposed when Settings -> 工作区与 Agent -> agentControlEnabled is true.
+    """
+
+    public static let defaultTranscriptLimit = 200
+    public static let maxTranscriptLimit = 500
+    public static let defaultTranscriptMaxChars = 40_000
+    public static let defaultBookmarksLimit = 100
+    public static let maxBookmarksLimit = 200
+    public static let defaultHandoffMaxChars = 60_000
+    public static let minMaxChars = 500
+    public static let maxMaxChars = 200_000
 
     nonisolated public let storeBaseDirectory: URL
     private let store: SessionStore
@@ -322,6 +339,47 @@ public actor MCPProtocolHandler {
         return try MeetingCoding.makeEncoder(prettyPrinted: false).encode(payload)
     }
 
+    /// Invokes a tool directly for the local CLI (`meeting-copilot-mcp` subcommands), preserving
+    /// identical `ai_egress_disabled` enforcement, metadata-only audit logging, and semantic exit classification.
+    public func callToolForCLI(
+        name: String,
+        arguments: [String: JSONValue],
+        clientName: String? = nil
+    ) async -> MCPCLIToolCallResult {
+        let effectiveClient = Self.normalizeClientLabel(clientName) ?? defaultClientName
+        let outcome = await executeTool(name: name, arguments: arguments, clientName: effectiveClient)
+        if let auditStore {
+            await auditStore.record(MCPAccessAuditEntry(
+                timestamp: Date(),
+                transport: transportName,
+                toolName: name,
+                status: outcome.auditStatus,
+                resultCount: outcome.resultCount,
+                clientName: effectiveClient,
+                sessionId: outcome.sessionId
+            ))
+        }
+        let resultObj = outcome.response.objectValue ?? [:]
+        let isError = resultObj["isError"]?.boolValue ?? false
+        let text = resultObj["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue ?? "{}"
+        if isError {
+            return MCPCLIToolCallResult(
+                text: text,
+                isError: true,
+                auditStatus: outcome.auditStatus,
+                exitCode: outcome.cliExitCode,
+                hint: outcome.cliHint
+            )
+        }
+        return MCPCLIToolCallResult(
+            text: text,
+            isError: false,
+            auditStatus: outcome.auditStatus,
+            exitCode: .ok,
+            hint: nil
+        )
+    }
+
     // MARK: - Method Dispatch
 
     private static func normalizeClientLabel(_ raw: String?) -> String? {
@@ -395,7 +453,8 @@ public actor MCPProtocolHandler {
                 "serverInfo": .object([
                     "name": .string(Self.serverName),
                     "version": .string(Self.serverVersion)
-                ])
+                ]),
+                "instructions": .string(Self.serverInstructions)
             ])
             return .success(id: request.id, result: result)
 
@@ -429,7 +488,7 @@ public actor MCPProtocolHandler {
                         clientName: clientName
                     ))
                 }
-                return .failure(id: request.id, code: -32602, message: "Missing required tool 'name'")
+                return .failure(id: request.id, code: -32602, message: "Missing required tool 'name' in tools/call params. Call tools/list to inspect available tools and schemas.")
             }
             let args = params["arguments"]?.objectValue ?? [:]
             let outcome = await executeTool(name: toolName, arguments: args, clientName: clientName)
@@ -454,31 +513,58 @@ public actor MCPProtocolHandler {
         }
     }
 
-    // MARK: - Tool Schema Definitions (7 Read-Only Tools)
+    // MARK: - Tool Schema Definitions (7 Read-Only Tools + 3 Opt-In Control Tools)
+
+    private static let readOnlyToolAnnotations: JSONValue = .object([
+        "readOnlyHint": .bool(true),
+        "destructiveHint": .bool(false),
+        "idempotentHint": .bool(true),
+        "openWorldHint": .bool(false)
+    ])
+
+    private static func toolAnnotations(
+        readOnly: Bool,
+        destructive: Bool,
+        idempotent: Bool,
+        openWorld: Bool = false
+    ) -> JSONValue {
+        .object([
+            "readOnlyHint": .bool(readOnly),
+            "destructiveHint": .bool(destructive),
+            "idempotentHint": .bool(idempotent),
+            "openWorldHint": .bool(openWorld)
+        ])
+    }
 
     private func toolDefinitions() async -> [JSONValue] {
         var tools: [JSONValue] = [
             .object([
                 "name": .string("get_live_transcript"),
-                "description": .string("Read-only: retrieve live or recent transcript segments and bookmarks from the active or specified Meeting Copilot session."),
+                "description": .string("Read-only: retrieve live or recent transcript segments and matching bookmarks from the active or specified Meeting Copilot session (bounded by limit & max_chars)."),
+                "annotations": Self.readOnlyToolAnnotations,
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
                         "session_id": .object(["type": .string("string"), "description": .string("Optional session ID. Defaults to the latest session.")]),
-                        "last_minutes": .object(["type": .string("number"), "description": .string("Optional rolling window in minutes from the latest timestamp.")]),
-                        "since_sequence": .object(["type": .string("integer"), "description": .string("Optional sequence cursor; returns only segments with sequence > since_sequence.")]),
-                        "speaker": .object(["type": .string("string"), "enum": .array([.string("remote"), .string("me")]), "description": .string("Optional speaker track filter.")])
+                        "last_minutes": .object(["type": .string("number"), "exclusiveMinimum": .int(0), "description": .string("Optional rolling window in minutes (> 0) from the latest timestamp.")]),
+                        "since_sequence": .object(["type": .string("integer"), "minimum": .int(0), "description": .string("Optional sequence cursor (>= 0); returns segments with sequence > since_sequence in forward order for incremental polling.")]),
+                        "speaker": .object(["type": .string("string"), "enum": .array([.string("remote"), .string("me")]), "description": .string("Optional speaker track filter.")]),
+                        "limit": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(Self.maxTranscriptLimit), "description": .string("Maximum number of segments to return (1-\(Self.maxTranscriptLimit), default \(Self.defaultTranscriptLimit)). Keeps earliest matches when since_sequence is set, otherwise latest matches.")]),
+                        "max_chars": .object(["type": .string("integer"), "minimum": .int(Self.minMaxChars), "maximum": .int(Self.maxMaxChars), "description": .string("Maximum character budget for formattedText (\(Self.minMaxChars)-\(Self.maxMaxChars), default \(Self.defaultTranscriptMaxChars)); trims at segment boundaries.")])
                     ]),
                     "additionalProperties": .bool(false)
                 ])
             ]),
             .object([
                 "name": .string("get_bookmarks"),
-                "description": .string("Read-only: retrieve user micro-bookmarks (⌥B anchors) for the latest or specified meeting session."),
+                "description": .string("Read-only: retrieve user micro-bookmarks (⌥B anchors) for the latest or specified meeting session with pagination."),
+                "annotations": Self.readOnlyToolAnnotations,
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
-                        "session_id": .object(["type": .string("string"), "description": .string("Optional session ID. Defaults to the latest session.")])
+                        "session_id": .object(["type": .string("string"), "description": .string("Optional session ID. Defaults to the latest session.")]),
+                        "offset": .object(["type": .string("integer"), "minimum": .int(0), "description": .string("Pagination offset >= 0 (default 0).")]),
+                        "limit": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(Self.maxBookmarksLimit), "description": .string("Maximum number of bookmarks to return (1-\(Self.maxBookmarksLimit), default \(Self.defaultBookmarksLimit)).")])
                     ]),
                     "additionalProperties": .bool(false)
                 ])
@@ -486,6 +572,7 @@ public actor MCPProtocolHandler {
             .object([
                 "name": .string("get_session_status"),
                 "description": .string("Read-only: inspect current or latest session metadata, transcript counts, failed chunks, transcript.md path, bound_dirs, context_files, sidebar_paused, and ai_egress_disabled."),
+                "annotations": Self.readOnlyToolAnnotations,
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
@@ -497,6 +584,7 @@ public actor MCPProtocolHandler {
             .object([
                 "name": .string("get_cards"),
                 "description": .string("Read-only: retrieve sidebar insight and Q&A cards (concept, caution, extension, qa) with feedback patches merged; excludes downvoted cards by default."),
+                "annotations": Self.readOnlyToolAnnotations,
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
@@ -504,19 +592,21 @@ public actor MCPProtocolHandler {
                         "kind": .object(["type": .string("string"), "enum": .array([.string("concept"), .string("caution"), .string("extension"), .string("qa")]), "description": .string("Optional card kind filter.")]),
                         "since_cursor": .object(["type": .string("string"), "description": .string("Optional card ID cursor; returns cards appended after this card ID.")]),
                         "include_downvoted": .object(["type": .string("boolean"), "description": .string("Include cards marked feedback=down (default false).")]),
-                        "limit": .object(["type": .string("integer"), "description": .string("Maximum number of cards to return (default 50).")])
+                        "limit": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(200), "description": .string("Maximum number of cards to return (1-200, default 50).")])
                     ]),
                     "additionalProperties": .bool(false)
                 ])
             ]),
             .object([
                 "name": .string("get_handoff"),
-                "description": .string("Read-only: retrieve the full Markdown content of an agent handoff packet stored under sessions/<id>/handoffs/."),
+                "description": .string("Read-only: retrieve the Markdown content of an agent handoff packet stored under sessions/<id>/handoffs/ (bounded by max_chars)."),
+                "annotations": Self.readOnlyToolAnnotations,
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
                         "handoff_id": .object(["type": .string("string"), "description": .string("Exact handoff filename inside handoffs/ (e.g. 20261211-225000_agy.md).")]),
-                        "session_id": .object(["type": .string("string"), "description": .string("Optional session ID. Defaults to the latest session.")])
+                        "session_id": .object(["type": .string("string"), "description": .string("Optional session ID. Defaults to the latest session.")]),
+                        "max_chars": .object(["type": .string("integer"), "minimum": .int(Self.minMaxChars), "maximum": .int(Self.maxMaxChars), "description": .string("Maximum characters of Markdown content to return (\(Self.minMaxChars)-\(Self.maxMaxChars), default \(Self.defaultHandoffMaxChars)).")])
                     ]),
                     "required": .array([.string("handoff_id")]),
                     "additionalProperties": .bool(false)
@@ -525,10 +615,11 @@ public actor MCPProtocolHandler {
             .object([
                 "name": .string("search_transcripts"),
                 "description": .string("Read-only: keyword search across meeting transcripts and micro-bookmarks with optional cross-day date range, scenario filtering, and pagination."),
+                "annotations": Self.readOnlyToolAnnotations,
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
-                        "query": .object(["type": .string("string"), "description": .string("Keyword or phrase to search for.")]),
+                        "query": .object(["type": .string("string"), "minLength": .int(1), "maxLength": .int(500), "description": .string("Keyword or phrase to search for.")]),
                         "session_id": .object(["type": .string("string"), "description": .string("Optional session ID to scope the search.")]),
                         "from_date": .object(["type": .string("string"), "description": .string("Optional inclusive start date/time filter: YYYY-MM-DD (local start of day) or ISO-8601 timestamp.")]),
                         "to_date": .object(["type": .string("string"), "description": .string("Optional inclusive end date/time filter: YYYY-MM-DD (local end of day 23:59:59.999) or ISO-8601 timestamp.")]),
@@ -547,6 +638,7 @@ public actor MCPProtocolHandler {
             .object([
                 "name": .string("list_sessions"),
                 "description": .string("Read-only: list local Meeting Copilot sessions sorted newest-first with optional cross-day date range, scenario filtering, and pagination (metadata-only)."),
+                "annotations": Self.readOnlyToolAnnotations,
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
@@ -576,14 +668,15 @@ public actor MCPProtocolHandler {
             .object([
                 "name": .string("start_meeting"),
                 "description": .string("Control (opt-in): cold-start Meeting Copilot if needed and start a new recording session with optional session-scoped title, mode, scenario, bound_dirs, steering_anchors, pause_builtin_sidebar, ai_egress_disabled, and background flag."),
+                "annotations": Self.toolAnnotations(readOnly: false, destructive: false, idempotent: true),
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
-                        "title": .object(["type": .string("string"), "description": .string("Optional meeting title (<= 120 chars).")]),
+                        "title": .object(["type": .string("string"), "maxLength": .int(LocalSessionControlSanitizer.maxTitleChars), "description": .string("Optional meeting title (<= 120 chars).")]),
                         "mode": .object(["type": .string("string"), "enum": .array([.string("dual"), .string("mic_only"), .string("mic")]), "description": .string("Optional recording mode: dual or mic_only (mic).")]),
                         "scenario": .object(["type": .string("string"), "enum": .array(ScenarioProfile.allCases.map { .string($0.rawValue) }), "description": .string("Optional meeting scenario profile.")]),
-                        "bound_dirs": .object(["type": .string("array"), "items": .object(["type": .string("string")]), "description": .string("Optional session-scoped local workspace directories.")]),
-                        "steering_anchors": .object(["type": .string("array"), "items": .object(["type": .string("string")]), "description": .string("Optional session-scoped focus/steering anchors.")]),
+                        "bound_dirs": .object(["type": .string("array"), "maxItems": .int(LocalSessionControlSanitizer.maxBoundDirsCount), "items": .object(["type": .string("string")]), "description": .string("Optional session-scoped local workspace directories (max 16).")]),
+                        "steering_anchors": .object(["type": .string("array"), "maxItems": .int(LocalSessionControlSanitizer.maxAnchorsCount), "items": .object(["type": .string("string")]), "description": .string("Optional session-scoped focus/steering anchors (max 20).")]),
                         "pause_builtin_sidebar": .object(["type": .string("boolean"), "description": .string("Pause built-in auto sidebar LLM calls for this session to avoid double spend.")]),
                         "ai_egress_disabled": .object(["type": .string("boolean"), "description": .string("Disable AI egress for this session.")]),
                         "background": .object(["type": .string("boolean"), "description": .string("Keep the main workbench window backgrounded when starting.")])
@@ -594,6 +687,7 @@ public actor MCPProtocolHandler {
             .object([
                 "name": .string("stop_meeting"),
                 "description": .string("Control (opt-in): cleanly stop the active Meeting Copilot recording session."),
+                "annotations": Self.toolAnnotations(readOnly: false, destructive: false, idempotent: true),
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([:]),
@@ -603,15 +697,16 @@ public actor MCPProtocolHandler {
             .object([
                 "name": .string("push_card"),
                 "description": .string("Control (opt-in): push a structured insight/caution/extension/qa card into the active Meeting Copilot sidebar and optionally flash the notch ticker."),
+                "annotations": Self.toolAnnotations(readOnly: false, destructive: false, idempotent: false),
                 "inputSchema": .object([
                     "type": .string("object"),
                     "properties": .object([
                         "kind": .object(["type": .string("string"), "enum": .array([.string("concept"), .string("caution"), .string("extension"), .string("qa")]), "description": .string("Card kind.")]),
-                        "title": .object(["type": .string("string"), "description": .string("Card title (<= 120 chars).")]),
-                        "body": .object(["type": .string("string"), "description": .string("Card Markdown body (<= 4000 chars).")]),
+                        "title": .object(["type": .string("string"), "maxLength": .int(LocalSessionControlSanitizer.maxTitleChars), "description": .string("Card title (<= 120 chars).")]),
+                        "body": .object(["type": .string("string"), "maxLength": .int(LocalSessionControlSanitizer.maxCardBodyChars), "description": .string("Card Markdown body (<= 4000 chars).")]),
                         "priority": .object(["type": .string("string"), "enum": .array([.string("p0"), .string("p1")]), "description": .string("Optional priority (p0 or p1). p0 flashes the notch ticker.")]),
-                        "external_url": .object(["type": .string("string"), "description": .string("Optional clickable link (file://, https://, http://, obsidian:// only).")]),
-                        "source": .object(["type": .string("string"), "description": .string("Optional card source label (e.g. agy, claude, codex).")]),
+                        "external_url": .object(["type": .string("string"), "maxLength": .int(LocalSessionControlSanitizer.maxURLChars), "description": .string("Optional clickable link (file://, https://, http://, obsidian:// only).")]),
+                        "source": .object(["type": .string("string"), "maxLength": .int(LocalSessionControlSanitizer.maxSourceChars), "description": .string("Optional card source label (e.g. agy, claude, codex).")]),
                         "flash_notch": .object(["type": .string("boolean"), "description": .string("Flash the collapsed notch ticker with this card title.")])
                     ]),
                     "required": .array([.string("kind"), .string("title"), .string("body")]),
@@ -628,12 +723,23 @@ public actor MCPProtocolHandler {
         let auditStatus: String
         let resultCount: Int?
         let sessionId: String?
+        let cliExitCode: MCPCLIExitCode
+        let cliHint: String?
 
-        init(response: JSONValue, auditStatus: String, resultCount: Int?, sessionId: String? = nil) {
+        init(
+            response: JSONValue,
+            auditStatus: String,
+            resultCount: Int?,
+            sessionId: String? = nil,
+            cliExitCode: MCPCLIExitCode = .ok,
+            cliHint: String? = nil
+        ) {
             self.response = response
             self.auditStatus = auditStatus
             self.resultCount = resultCount
             self.sessionId = sessionId
+            self.cliExitCode = cliExitCode
+            self.cliHint = cliHint
         }
     }
 
@@ -665,9 +771,11 @@ public actor MCPProtocolHandler {
                 if let speakerRaw {
                     guard let parsed = SpeakerTrack(rawValue: speakerRaw) else {
                         return ToolExecutionOutcome(
-                            response: toolError("Invalid speaker '\(speakerRaw)'. Expected 'remote' or 'me'."),
+                            response: toolError("Invalid speaker '\(speakerRaw)'. Expected 'remote' or 'me' (omit speaker to include both tracks)."),
                             auditStatus: "error",
-                            resultCount: nil
+                            resultCount: nil,
+                            cliExitCode: .invalidUsage,
+                            cliHint: "Pass speaker='remote' or speaker='me', or omit it to include both tracks."
                         )
                     }
                     speaker = parsed
@@ -675,11 +783,45 @@ public actor MCPProtocolHandler {
                     speaker = nil
                 }
 
+                let lastMinutes: Double?
+                if let rawMinutes = arguments["last_minutes"], rawMinutes != .null {
+                    guard let val = rawMinutes.doubleValue, val > 0, val.isFinite else {
+                        return ToolExecutionOutcome(
+                            response: toolError("Invalid 'last_minutes': expected a positive number > 0 (e.g. 5)."),
+                            auditStatus: "error",
+                            resultCount: nil,
+                            cliExitCode: .invalidUsage,
+                            cliHint: "Pass a positive number for last_minutes (e.g. 5)."
+                        )
+                    }
+                    lastMinutes = val
+                } else {
+                    lastMinutes = nil
+                }
+
+                let sinceSequence: Int?
+                if let rawSeq = arguments["since_sequence"], rawSeq != .null {
+                    guard let val = rawSeq.intValue, val >= 0 else {
+                        return ToolExecutionOutcome(
+                            response: toolError("Invalid 'since_sequence': expected an integer >= 0 (use latestSequence from get_session_status or next_since_sequence from a prior call)."),
+                            auditStatus: "error",
+                            resultCount: nil,
+                            cliExitCode: .invalidUsage,
+                            cliHint: "Pass an integer >= 0 for since_sequence."
+                        )
+                    }
+                    sinceSequence = val
+                } else {
+                    sinceSequence = nil
+                }
+
                 let query = MCPTranscriptQuery(
                     sessionId: arguments["session_id"]?.stringValue,
-                    lastMinutes: arguments["last_minutes"]?.doubleValue,
-                    sinceSequence: arguments["since_sequence"]?.intValue,
-                    speaker: speaker
+                    lastMinutes: lastMinutes,
+                    sinceSequence: sinceSequence,
+                    speaker: speaker,
+                    limit: arguments["limit"]?.intValue,
+                    maxChars: arguments["max_chars"]?.intValue
                 )
                 let payload = try await buildLiveTranscriptPayload(query: query)
                 return ToolExecutionOutcome(
@@ -689,34 +831,63 @@ public actor MCPProtocolHandler {
                 )
 
             case "get_bookmarks":
+                let offset = max(0, arguments["offset"]?.intValue ?? 0)
+                let limit = max(1, min(Self.maxBookmarksLimit, arguments["limit"]?.intValue ?? Self.defaultBookmarksLimit))
                 let session = try await resolveSession(sessionId: arguments["session_id"]?.stringValue)
                 struct BookmarksPayload: Encodable {
-                    let sessionId: String
-                    let title: String
+                    let sessionId: String?
+                    let title: String?
+                    let total_matched: Int
+                    let offset: Int
+                    let count: Int
+                    let has_more: Bool
                     let bookmarks: [Bookmark]
                 }
                 guard let session else {
                     return ToolExecutionOutcome(
-                        response: toolSuccessText("{\"sessionId\":null,\"bookmarks\":[]}"),
+                        response: try toolSuccessJSON(BookmarksPayload(
+                            sessionId: nil,
+                            title: nil,
+                            total_matched: 0,
+                            offset: offset,
+                            count: 0,
+                            has_more: false,
+                            bookmarks: []
+                        )),
                         auditStatus: "ok",
                         resultCount: 0
                     )
                 }
                 if !allowEgressDisabledReads && session.metadata.aiEgressDisabled {
                     return ToolExecutionOutcome(
-                        response: toolError(Self.egressDisabledRefusalMessage),
+                        response: toolError(Self.egressDisabledRefusalMessage + Self.egressDisabledGuidanceSuffix),
                         auditStatus: "blocked",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .policyBlocked,
+                        cliHint: "Stop reading this session's content; run 'meeting-copilot sessions --json' to inspect ai_egress_disabled on other sessions."
                     )
                 }
+                let totalMatched = session.bookmarks.count
+                let pageBookmarks: [Bookmark]
+                if offset < totalMatched {
+                    let endIdx = min(totalMatched, offset + limit)
+                    pageBookmarks = Array(session.bookmarks[offset..<endIdx])
+                } else {
+                    pageBookmarks = []
+                }
+                let hasMore = (offset + pageBookmarks.count) < totalMatched
                 return ToolExecutionOutcome(
                     response: try toolSuccessJSON(BookmarksPayload(
                         sessionId: session.metadata.sessionId,
                         title: session.metadata.title,
-                        bookmarks: session.bookmarks
+                        total_matched: totalMatched,
+                        offset: offset,
+                        count: pageBookmarks.count,
+                        has_more: hasMore,
+                        bookmarks: pageBookmarks
                     )),
                     auditStatus: "ok",
-                    resultCount: session.bookmarks.count
+                    resultCount: pageBookmarks.count
                 )
 
             case "get_session_status":
@@ -796,21 +967,24 @@ public actor MCPProtocolHandler {
                 struct CardsPayload: Encodable {
                     let sessionId: String?
                     let count: Int
+                    let has_more: Bool
                     let next_cursor: String?
                     let cards: [InsightCard]
                 }
                 guard let session else {
                     return ToolExecutionOutcome(
-                        response: try toolSuccessJSON(CardsPayload(sessionId: nil, count: 0, next_cursor: nil, cards: [])),
+                        response: try toolSuccessJSON(CardsPayload(sessionId: nil, count: 0, has_more: false, next_cursor: nil, cards: [])),
                         auditStatus: "ok",
                         resultCount: 0
                     )
                 }
                 if !allowEgressDisabledReads && session.metadata.aiEgressDisabled {
                     return ToolExecutionOutcome(
-                        response: toolError(Self.egressDisabledRefusalMessage),
+                        response: toolError(Self.egressDisabledRefusalMessage + Self.egressDisabledGuidanceSuffix),
                         auditStatus: "blocked",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .policyBlocked,
+                        cliHint: "Stop reading this session's content; run 'meeting-copilot sessions --json' to inspect ai_egress_disabled on other sessions."
                     )
                 }
 
@@ -818,9 +992,11 @@ public actor MCPProtocolHandler {
                 if let kindRaw = arguments["kind"]?.stringValue {
                     guard let parsed = InsightCard.Kind(rawValue: kindRaw) else {
                         return ToolExecutionOutcome(
-                            response: toolError("Invalid card kind '\(kindRaw)'. Expected one of: concept, caution, extension, qa."),
+                            response: toolError("Invalid card kind '\(kindRaw)'. Expected one of: concept, caution, extension, qa (omit kind to return all card kinds)."),
                             auditStatus: "error",
-                            resultCount: nil
+                            resultCount: nil,
+                            cliExitCode: .invalidUsage,
+                            cliHint: "Pass --kind with one of: concept, caution, extension, qa."
                         )
                     }
                     kind = parsed
@@ -836,17 +1012,20 @@ public actor MCPProtocolHandler {
                     includeDownvoted = false
                 }
                 let limit = max(1, min(200, arguments["limit"]?.intValue ?? 50))
-                let cards = try await cardStore.loadCards(
+                let fetched = try await cardStore.loadCards(
                     sessionId: session.metadata.sessionId,
                     kind: kind,
                     sinceCardId: sinceCursor,
                     includeDownvoted: includeDownvoted,
-                    limit: limit
+                    limit: limit + 1
                 )
+                let hasMore = fetched.count > limit
+                let cards = hasMore ? Array(fetched.prefix(limit)) : fetched
                 return ToolExecutionOutcome(
                     response: try toolSuccessJSON(CardsPayload(
                         sessionId: session.metadata.sessionId,
                         count: cards.count,
+                        has_more: hasMore,
                         next_cursor: cards.last?.id,
                         cards: cards
                     )),
@@ -855,32 +1034,40 @@ public actor MCPProtocolHandler {
                 )
 
             case "get_handoff":
-                guard let rawHandoffId = arguments["handoff_id"]?.stringValue else {
+                guard let rawHandoffId = arguments["handoff_id"]?.stringValue, !rawHandoffId.isEmpty else {
                     return ToolExecutionOutcome(
-                        response: toolError("Missing required argument 'handoff_id'."),
+                        response: toolError("Missing required argument 'handoff_id'. Provide the exact filename under sessions/<id>/handoffs/ (e.g. '20261211-225000_agy.md')."),
                         auditStatus: "error",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .invalidUsage,
+                        cliHint: "Provide the exact handoff filename inside handoffs/."
                     )
                 }
                 guard Self.isValidHandoffFilename(rawHandoffId) else {
                     return ToolExecutionOutcome(
-                        response: toolError("Invalid handoff_id '\(rawHandoffId)': path traversal and path separators are forbidden."),
+                        response: toolError("Invalid handoff_id '\(rawHandoffId)': path traversal and path separators are forbidden. Pass only a bare filename such as '20261211-225000_agy.md'."),
                         auditStatus: "error",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .invalidUsage,
+                        cliHint: "Pass only a bare filename without '/' or '..'."
                     )
                 }
                 guard let session = try await resolveSession(sessionId: arguments["session_id"]?.stringValue) else {
                     return ToolExecutionOutcome(
-                        response: toolError("No meeting session found."),
+                        response: toolError("No meeting session found. Call list_sessions to discover valid session IDs, or start a recording first."),
                         auditStatus: "error",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .notFound,
+                        cliHint: "Run 'meeting-copilot sessions --json' to list available sessions."
                     )
                 }
                 if !allowEgressDisabledReads && session.metadata.aiEgressDisabled {
                     return ToolExecutionOutcome(
-                        response: toolError(Self.egressDisabledRefusalMessage),
+                        response: toolError(Self.egressDisabledRefusalMessage + Self.egressDisabledGuidanceSuffix),
                         auditStatus: "blocked",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .policyBlocked,
+                        cliHint: "Stop reading this session's content; run 'meeting-copilot sessions --json' to inspect ai_egress_disabled on other sessions."
                     )
                 }
                 let handoffsDir = await store.handoffsDirectory(for: session.metadata.sessionId)
@@ -889,9 +1076,11 @@ public actor MCPProtocolHandler {
                 let canonicalCandidate = AudioRetentionManager.canonicalFileURL(for: candidateURL)
                 guard canonicalCandidate.deletingLastPathComponent() == canonicalDir else {
                     return ToolExecutionOutcome(
-                        response: toolError("Access denied: handoff_id escapes handoffs directory."),
+                        response: toolError("Access denied: handoff_id escapes handoffs directory. Pass a regular filename inside sessions/<id>/handoffs/."),
                         auditStatus: "error",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .invalidUsage,
+                        cliHint: "Pass a regular file inside sessions/<id>/handoffs/."
                     )
                 }
 
@@ -899,16 +1088,24 @@ public actor MCPProtocolHandler {
                 var isDir: ObjCBool = false
                 guard fm.fileExists(atPath: canonicalCandidate.path, isDirectory: &isDir), !isDir.boolValue else {
                     return ToolExecutionOutcome(
-                        response: toolError("Handoff file not found: \(rawHandoffId)"),
+                        response: toolError("Handoff file not found: '\(rawHandoffId)' in session '\(session.metadata.sessionId)'. Call get_session_status to verify session_id and check the exact filename under handoffs/."),
                         auditStatus: "error",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .notFound,
+                        cliHint: "Verify session_id with 'meeting-copilot status --json' and check the filename under handoffs/."
                     )
                 }
-                let content = try String(contentsOf: canonicalCandidate, encoding: .utf8)
+                let fullContent = try String(contentsOf: canonicalCandidate, encoding: .utf8)
+                let effectiveMaxChars = max(Self.minMaxChars, min(Self.maxMaxChars, arguments["max_chars"]?.intValue ?? Self.defaultHandoffMaxChars))
+                let totalChars = fullContent.count
+                let truncated = totalChars > effectiveMaxChars
+                let exposedContent = truncated ? String(fullContent.prefix(effectiveMaxChars)) : fullContent
                 struct HandoffPayload: Encodable {
                     let sessionId: String
                     let handoff_id: String
                     let path: String
+                    let total_chars: Int
+                    let truncated: Bool
                     let content: String
                 }
                 return ToolExecutionOutcome(
@@ -916,7 +1113,9 @@ public actor MCPProtocolHandler {
                         sessionId: session.metadata.sessionId,
                         handoff_id: rawHandoffId,
                         path: canonicalCandidate.path,
-                        content: content
+                        total_chars: totalChars,
+                        truncated: truncated,
+                        content: exposedContent
                     )),
                     auditStatus: "ok",
                     resultCount: 1
@@ -926,9 +1125,11 @@ public actor MCPProtocolHandler {
                 guard let query = arguments["query"]?.stringValue,
                       !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     return ToolExecutionOutcome(
-                        response: toolError("Missing required non-empty argument 'query'."),
+                        response: toolError("Missing required non-empty argument 'query'. Pass a keyword or phrase (e.g. {\"query\":\"rate limit\"})."),
                         auditStatus: "error",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .invalidUsage,
+                        cliHint: "Pass a non-empty search keyword or phrase."
                     )
                 }
                 let filters = try Self.parseSessionFilterParameters(arguments: arguments)
@@ -1084,7 +1285,9 @@ public actor MCPProtocolHandler {
                     return ToolExecutionOutcome(
                         response: toolError(LocalSessionControlError.controlDisabled.localizedDescription),
                         auditStatus: "blocked",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .policyBlocked,
+                        cliHint: "Enable Settings -> 工作区与 Agent -> 允许本机已鉴权 CLI / MCP 启动新会议与推卡."
                     )
                 }
                 let mode: RecordingMode?
@@ -1093,7 +1296,9 @@ public actor MCPProtocolHandler {
                         return ToolExecutionOutcome(
                             response: toolError("Invalid mode '\(rawMode)'. Expected 'dual' or 'mic_only' (or 'mic')."),
                             auditStatus: "error",
-                            resultCount: nil
+                            resultCount: nil,
+                            cliExitCode: .invalidUsage,
+                            cliHint: "Pass mode='dual' or mode='mic_only'."
                         )
                     }
                     mode = parsed
@@ -1107,7 +1312,9 @@ public actor MCPProtocolHandler {
                         return ToolExecutionOutcome(
                             response: toolError("Invalid scenario '\(rawScenario)'. Expected one of: \(allowed)."),
                             auditStatus: "error",
-                            resultCount: nil
+                            resultCount: nil,
+                            cliExitCode: .invalidUsage,
+                            cliHint: "Pass one of: \(allowed)."
                         )
                     }
                     scenario = parsed
@@ -1143,7 +1350,9 @@ public actor MCPProtocolHandler {
                     return ToolExecutionOutcome(
                         response: toolError(LocalSessionControlError.controlDisabled.localizedDescription),
                         auditStatus: "blocked",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .policyBlocked,
+                        cliHint: "Enable Settings -> 工作区与 Agent -> 允许本机已鉴权 CLI / MCP 启动新会议与推卡."
                     )
                 }
                 let resp = try await controlHandler.stopMeeting(clientName: clientName)
@@ -1159,7 +1368,9 @@ public actor MCPProtocolHandler {
                     return ToolExecutionOutcome(
                         response: toolError(LocalSessionControlError.controlDisabled.localizedDescription),
                         auditStatus: "blocked",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .policyBlocked,
+                        cliHint: "Enable Settings -> 工作区与 Agent -> 允许本机已鉴权 CLI / MCP 启动新会议与推卡."
                     )
                 }
                 guard let kindRaw = arguments["kind"]?.stringValue,
@@ -1167,7 +1378,9 @@ public actor MCPProtocolHandler {
                     return ToolExecutionOutcome(
                         response: toolError("Missing or invalid 'kind'. Expected one of: concept, caution, extension, qa."),
                         auditStatus: "error",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .invalidUsage,
+                        cliHint: "Pass kind as one of: concept, caution, extension, qa."
                     )
                 }
                 guard let title = arguments["title"]?.stringValue,
@@ -1175,7 +1388,9 @@ public actor MCPProtocolHandler {
                     return ToolExecutionOutcome(
                         response: toolError("Missing required arguments 'title' and 'body'."),
                         auditStatus: "error",
-                        resultCount: nil
+                        resultCount: nil,
+                        cliExitCode: .invalidUsage,
+                        cliHint: "Provide non-empty 'title' and 'body' arguments."
                     )
                 }
                 let priority: InsightCard.Priority?
@@ -1184,7 +1399,9 @@ public actor MCPProtocolHandler {
                         return ToolExecutionOutcome(
                             response: toolError("Invalid priority '\(rawPriority)'. Expected 'p0' or 'p1'."),
                             auditStatus: "error",
-                            resultCount: nil
+                            resultCount: nil,
+                            cliExitCode: .invalidUsage,
+                            cliHint: "Pass priority='p0' or priority='p1'."
                         )
                     }
                     priority = parsed
@@ -1211,21 +1428,55 @@ public actor MCPProtocolHandler {
 
             default:
                 return ToolExecutionOutcome(
-                    response: toolError("Unknown tool: \(name)"),
+                    response: toolError("Unknown tool '\(name)'. Call tools/list to inspect available tools (read-only: get_session_status, get_live_transcript, get_bookmarks, get_cards, get_handoff, search_transcripts, list_sessions; opt-in control: start_meeting, stop_meeting, push_card when agentControlEnabled=true)."),
                     auditStatus: "error",
-                    resultCount: nil
+                    resultCount: nil,
+                    cliExitCode: .invalidUsage,
+                    cliHint: "Run 'meeting-copilot --help' or inspect tools/list."
                 )
             }
+        } catch let err as FilterParseError {
+            return ToolExecutionOutcome(
+                response: toolError(err.localizedDescription),
+                auditStatus: "error",
+                resultCount: nil,
+                cliExitCode: .invalidUsage,
+                cliHint: "Run 'meeting-copilot --help' to inspect valid date/scenario/pagination formats."
+            )
         } catch let err as MCPProtocolError {
+            let classified = MCPCLIContract.classifyError(err)
             switch err {
             case .egressDisabled:
                 return ToolExecutionOutcome(
-                    response: toolError(err.localizedDescription),
+                    response: toolError(err.localizedDescription + Self.egressDisabledGuidanceSuffix),
                     auditStatus: "blocked",
-                    resultCount: nil
+                    resultCount: nil,
+                    cliExitCode: classified.exitCode,
+                    cliHint: classified.hint
+                )
+            }
+        } catch let err as SessionStoreError {
+            let classified = MCPCLIContract.classifyError(err)
+            switch err {
+            case .sessionNotFound(let sid):
+                return ToolExecutionOutcome(
+                    response: toolError("Session '\(sid)' not found. Call list_sessions to discover valid session IDs, or omit session_id to target the latest session."),
+                    auditStatus: "error",
+                    resultCount: nil,
+                    cliExitCode: .notFound,
+                    cliHint: classified.hint
+                )
+            default:
+                return ToolExecutionOutcome(
+                    response: toolError(err.localizedDescription),
+                    auditStatus: "error",
+                    resultCount: nil,
+                    cliExitCode: classified.exitCode,
+                    cliHint: classified.hint
                 )
             }
         } catch let err as LocalSessionControlError {
+            let classified = MCPCLIContract.classifyError(err)
             let status: String
             switch err {
             case .controlDisabled, .unauthorized:
@@ -1236,13 +1487,18 @@ public actor MCPProtocolHandler {
             return ToolExecutionOutcome(
                 response: toolError(err.localizedDescription),
                 auditStatus: status,
-                resultCount: nil
+                resultCount: nil,
+                cliExitCode: classified.exitCode,
+                cliHint: classified.hint
             )
         } catch {
+            let classified = MCPCLIContract.classifyError(error)
             return ToolExecutionOutcome(
                 response: toolError(error.localizedDescription),
                 auditStatus: "error",
-                resultCount: nil
+                resultCount: nil,
+                cliExitCode: classified.exitCode,
+                cliHint: classified.hint
             )
         }
     }
@@ -1254,6 +1510,9 @@ public actor MCPProtocolHandler {
         let title: String?
         let status: SessionStatus?
         let latestSequence: Int
+        let total_segments: Int
+        let truncated: Bool
+        let next_since_sequence: Int?
         let segments: [TranscriptSegment]
         let bookmarks: [Bookmark]
         let formattedText: String
@@ -1266,6 +1525,9 @@ public actor MCPProtocolHandler {
                 title: nil,
                 status: nil,
                 latestSequence: 0,
+                total_segments: 0,
+                truncated: false,
+                next_since_sequence: nil,
                 segments: [],
                 bookmarks: [],
                 formattedText: ""
@@ -1298,9 +1560,86 @@ public actor MCPProtocolHandler {
             filteredBookmarks = filteredBookmarks.filter { $0.offsetSec >= cutoff }
         }
 
-        let formattedLines = filteredSegments.map { seg in
+        let totalSegments = filteredSegments.count
+        let effectiveLimit = max(1, min(Self.maxTranscriptLimit, query.limit ?? Self.defaultTranscriptLimit))
+        let effectiveMaxChars = max(Self.minMaxChars, min(Self.maxMaxChars, query.maxChars ?? Self.defaultTranscriptMaxChars))
+        let isForwardCursorMode = (query.sinceSequence != nil)
+
+        // In forward cursor mode (`since_sequence != nil`), sort by ascending `sequence` before slicing so
+        // overlapping dual-track utterances (ordered by `startOffsetSec` on disk) never advance `next_since_sequence`
+        // past an unreturned lower-sequence segment.
+        if isForwardCursorMode {
+            filteredSegments.sort { lhs, rhs in
+                if lhs.sequence != rhs.sequence {
+                    return lhs.sequence < rhs.sequence
+                }
+                if lhs.startOffsetSec != rhs.startOffsetSec {
+                    return lhs.startOffsetSec < rhs.startOffsetSec
+                }
+                return lhs.chunkId < rhs.chunkId
+            }
+        }
+
+        var truncated = false
+        if filteredSegments.count > effectiveLimit {
+            truncated = true
+            if isForwardCursorMode {
+                filteredSegments = Array(filteredSegments.prefix(effectiveLimit))
+            } else {
+                filteredSegments = Array(filteredSegments.suffix(effectiveLimit))
+            }
+        }
+
+        func formatLine(_ seg: TranscriptSegment) -> String {
             let clock = MeetingCoding.formatClockTime(startedAt: session.metadata.startedAt, offsetSec: seg.startOffsetSec)
             return "[\(clock)] \(seg.effectiveSpeakerDisplayName): \(seg.effectiveText)"
+        }
+
+        var formattedLines = filteredSegments.map(formatLine)
+        let joinedCount = formattedLines.reduce(0) { $0 + $1.count } + max(0, formattedLines.count - 1)
+        if joinedCount > effectiveMaxChars && !filteredSegments.isEmpty {
+            truncated = true
+            var keptSegments: [TranscriptSegment] = []
+            var keptLines: [String] = []
+            var usedChars = 0
+
+            if isForwardCursorMode {
+                for (seg, line) in zip(filteredSegments, formattedLines) {
+                    let delta = line.count + (keptLines.isEmpty ? 0 : 1)
+                    if !keptLines.isEmpty && usedChars + delta > effectiveMaxChars {
+                        break
+                    }
+                    keptSegments.append(seg)
+                    keptLines.append(line)
+                    usedChars += delta
+                    if usedChars >= effectiveMaxChars {
+                        break
+                    }
+                }
+            } else {
+                for (seg, line) in zip(filteredSegments, formattedLines).reversed() {
+                    let delta = line.count + (keptLines.isEmpty ? 0 : 1)
+                    if !keptLines.isEmpty && usedChars + delta > effectiveMaxChars {
+                        break
+                    }
+                    keptSegments.append(seg)
+                    keptLines.append(line)
+                    usedChars += delta
+                    if usedChars >= effectiveMaxChars {
+                        break
+                    }
+                }
+                keptSegments.reverse()
+                keptLines.reverse()
+            }
+            filteredSegments = keptSegments
+            formattedLines = keptLines
+        }
+
+        var formattedText = formattedLines.joined(separator: "\n")
+        if formattedText.count > effectiveMaxChars {
+            truncated = true
+            formattedText = String(formattedText.prefix(effectiveMaxChars))
         }
 
         return LiveTranscriptPayload(
@@ -1308,9 +1647,12 @@ public actor MCPProtocolHandler {
             title: session.metadata.title,
             status: session.metadata.status,
             latestSequence: Self.contiguousFinalizedSequence(in: session.segments),
+            total_segments: totalSegments,
+            truncated: truncated,
+            next_since_sequence: filteredSegments.map(\.sequence).max(),
             segments: filteredSegments,
             bookmarks: filteredBookmarks,
-            formattedText: formattedLines.joined(separator: "\n")
+            formattedText: formattedText
         )
     }
 
@@ -1355,10 +1697,10 @@ public actor MCPProtocolHandler {
         let fromDate: Date?
         if let rawFrom = arguments["from_date"], rawFrom != .null {
             guard let fromStr = rawFrom.stringValue else {
-                throw FilterParseError.invalidArgument("Invalid 'from_date': expected a YYYY-MM-DD or ISO-8601 date string.")
+                throw FilterParseError.invalidArgument("Invalid 'from_date': expected a YYYY-MM-DD (e.g. 2026-12-15) or ISO-8601 date string.")
             }
             guard let parsed = parseDateBoundary(fromStr, isUpperBound: false) else {
-                throw FilterParseError.invalidArgument("Invalid 'from_date' value '\(fromStr)': expected YYYY-MM-DD or ISO-8601 timestamp.")
+                throw FilterParseError.invalidArgument("Invalid 'from_date' value '\(fromStr)': expected YYYY-MM-DD (e.g. 2026-12-15) or ISO-8601 timestamp (e.g. 2026-12-15T09:00:00+08:00).")
             }
             fromDate = parsed
         } else {
@@ -1368,10 +1710,10 @@ public actor MCPProtocolHandler {
         let toDate: Date?
         if let rawTo = arguments["to_date"], rawTo != .null {
             guard let toStr = rawTo.stringValue else {
-                throw FilterParseError.invalidArgument("Invalid 'to_date': expected a YYYY-MM-DD or ISO-8601 date string.")
+                throw FilterParseError.invalidArgument("Invalid 'to_date': expected a YYYY-MM-DD (e.g. 2026-12-15) or ISO-8601 date string.")
             }
             guard let parsed = parseDateBoundary(toStr, isUpperBound: true) else {
-                throw FilterParseError.invalidArgument("Invalid 'to_date' value '\(toStr)': expected YYYY-MM-DD or ISO-8601 timestamp.")
+                throw FilterParseError.invalidArgument("Invalid 'to_date' value '\(toStr)': expected YYYY-MM-DD (e.g. 2026-12-15) or ISO-8601 timestamp (e.g. 2026-12-15T23:59:59+08:00).")
             }
             toDate = parsed
         } else {

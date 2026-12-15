@@ -842,6 +842,10 @@ public actor LocalHTTPMCPServer {
                     if let v = item.value, let i = Int(v) { query.sinceSequence = i }
                 case "speaker":
                     if let v = item.value, let sp = SpeakerTrack(rawValue: v) { query.speaker = sp }
+                case "limit":
+                    if let v = item.value, let i = Int(v), i >= 1 { query.limit = i }
+                case "max_chars":
+                    if let v = item.value, let i = Int(v), i >= 1 { query.maxChars = i }
                 default:
                     break
                 }
@@ -850,7 +854,7 @@ public actor LocalHTTPMCPServer {
                 let data = try await handler.liveTranscriptSnapshotJSON(query: query)
                 return ("200 OK", "application/json; charset=utf-8", [], data)
             } catch let err as MCPProtocolError {
-                return ("403 Forbidden", "application/json; charset=utf-8", [], encodeErrorJSON(err.localizedDescription))
+                return ("403 Forbidden", "application/json; charset=utf-8", [], encodeErrorJSON(err.localizedDescription + MCPProtocolHandler.egressDisabledGuidanceSuffix))
             } catch {
                 return ("404 Not Found", "application/json; charset=utf-8", [], encodeErrorJSON(error.localizedDescription))
             }
