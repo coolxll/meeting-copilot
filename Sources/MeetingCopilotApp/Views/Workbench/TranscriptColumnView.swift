@@ -602,22 +602,33 @@ public struct TranscriptColumnView: View {
     private struct SpeakerChipItem: Identifiable {
         let displayName: String
         let track: SpeakerTrack
-        let rawSpeakerLabel: String?
-        var id: String { "\(track.rawValue):\(rawSpeakerLabel ?? displayName)" }
+        let colorSeedLabel: String?
+        let rawSpeakerLabel: String
+        let showRawDisambiguator: Bool
+        var id: String { "\(track.rawValue):\(rawSpeakerLabel):\(displayName)" }
     }
 
     private var distinctSpeakerChips: [SpeakerChipItem] {
+        var rawLabelsByDisplayName: [String: Set<String>] = [:]
+        for seg in coordinator.visibleSegments {
+            rawLabelsByDisplayName[seg.effectiveSpeakerDisplayName, default: []].insert(seg.effectiveRawSpeakerLabel)
+        }
+
         var seen: Set<String> = []
         var items: [SpeakerChipItem] = []
         for seg in coordinator.visibleSegments {
             let displayName = seg.effectiveSpeakerDisplayName
-            let stableKey = "\(seg.speaker.rawValue):\(seg.speakerLabel ?? displayName)"
+            let rawLabel = seg.effectiveRawSpeakerLabel
+            let stableKey = "\(seg.speaker.rawValue):\(rawLabel):\(displayName)"
             guard seen.insert(stableKey).inserted else { continue }
+            let hasMultipleRawsForDisplay = (rawLabelsByDisplayName[displayName]?.count ?? 0) > 1
             items.append(
                 SpeakerChipItem(
                     displayName: displayName,
                     track: seg.speaker,
-                    rawSpeakerLabel: seg.speakerLabel
+                    colorSeedLabel: seg.speakerLabel,
+                    rawSpeakerLabel: rawLabel,
+                    showRawDisambiguator: hasMultipleRawsForDisplay && rawLabel != displayName
                 )
             )
         }
@@ -648,11 +659,12 @@ public struct TranscriptColumnView: View {
                     ForEach(chips) { chip in
                         let chipColor = SpeakerVisualStyle.swiftUIColor(
                             track: chip.track,
-                            speakerLabel: chip.rawSpeakerLabel
+                            speakerLabel: chip.colorSeedLabel
                         )
                         Button {
                             coordinator.beginSpeakerRename(
                                 forLabel: chip.displayName,
+                                rawSpeakerLabel: chip.rawSpeakerLabel,
                                 anchorChipId: chip.id
                             )
                         } label: {
@@ -660,6 +672,12 @@ public struct TranscriptColumnView: View {
                                 Text(chip.displayName)
                                     .font(.system(size: 9.5, weight: .semibold))
                                     .lineLimit(1)
+                                if chip.showRawDisambiguator {
+                                    Text("(\(chip.rawSpeakerLabel))")
+                                        .font(.system(size: 8.5, weight: .medium))
+                                        .opacity(0.72)
+                                        .lineLimit(1)
+                                }
                                 Image(systemName: "pencil")
                                     .font(.system(size: 8))
                                     .opacity(0.75)
@@ -677,7 +695,11 @@ public struct TranscriptColumnView: View {
                         .popover(isPresented: speakerRenameChipPopoverBinding(for: chip.id), arrowEdge: .bottom) {
                             speakerRenamePopoverContent
                         }
-                        .help("点击重命名「\(chip.displayName)」并应用到本场全部")
+                        .help(
+                            chip.rawSpeakerLabel != chip.displayName
+                                ? "「\(chip.displayName)」（原声纹：\(chip.rawSpeakerLabel)）· 点击重命名或还原"
+                                : "点击重命名原声纹「\(chip.rawSpeakerLabel)」"
+                        )
                     }
                 }
             }
@@ -688,14 +710,41 @@ public struct TranscriptColumnView: View {
     }
 
     private var speakerRenamePopoverContent: some View {
-        let canCommit = !coordinator.renameSpeakerDraftName
+        let trimmedDraft = coordinator.renameSpeakerDraftName
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty
+        let canCommit = !trimmedDraft.isEmpty
+        let rawLabel = coordinator.renameSpeakerRawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetLabel = coordinator.renameSpeakerTargetLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSegmentAnchor = coordinator.renameSpeakerAnchorSegmentId != nil
+        let isAliased = !rawLabel.isEmpty && rawLabel != targetLabel
+        let effectiveScope: SpeakerRenameScope = hasSegmentAnchor ? coordinator.renameSpeakerScope : .allMatchingRawSpeaker
+        let primaryButtonTitle: String = {
+            switch effectiveScope {
+            case .singleSegment:
+                return "仅改当前段"
+            case .fromSegmentForward:
+                return "从此段起应用"
+            case .allMatchingRawSpeaker:
+                return "应用到该声纹全部"
+            }
+        }()
 
         return VStack(alignment: .leading, spacing: 10) {
-            Text("重命名「\(coordinator.renameSpeakerTargetLabel)」并应用到本场全部")
-                .font(.system(size: 12, weight: .semibold))
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("重命名「\(targetLabel)」")
+                    .font(.system(size: 12, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                if isAliased {
+                    Text("原始声纹：\(rawLabel)（无损保留，可随时拆分或还原）")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !rawLabel.isEmpty {
+                    Text("原始声纹：\(rawLabel)")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
 
             TextField("输入真实姓名（如 张总 / 架构师）", text: $coordinator.renameSpeakerDraftName)
                 .textFieldStyle(.roundedBorder)
@@ -707,6 +756,53 @@ public struct TranscriptColumnView: View {
                 .onExitCommand {
                     coordinator.closeSpeakerRenamePopover()
                 }
+
+            if hasSegmentAnchor {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("应用范围：")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(SpeakerRenameScope.allCases) { scope in
+                            let isSelected = coordinator.renameSpeakerScope == scope
+                            let count = coordinator.affectedSegmentCountForSpeakerRename(scope: scope)
+                            Button {
+                                coordinator.renameSpeakerScope = scope
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                                    Text(scope.displayName)
+                                        .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Text("\(count) 段")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                                .background(
+                                    isSelected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    Text(effectiveScope.shortDescription)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                let allCount = coordinator.affectedSegmentCountForSpeakerRename(scope: .allMatchingRawSpeaker)
+                Text("将作用于原始声纹「\(rawLabel)」本场全部 \(allCount) 段；若需按单句或时间段切分，请点击对应句子的发言人标签。")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if let meeting = coordinator.activeUpcomingCalendarMeeting,
                meeting.endDate > Date(),
@@ -741,13 +837,20 @@ public struct TranscriptColumnView: View {
             }
 
             HStack(spacing: 8) {
+                if isAliased {
+                    Button("还原原声纹") {
+                        coordinator.restoreSpeakerToRawLabel()
+                    }
+                    .controlSize(.small)
+                    .help("按当前所选范围还原为原始声纹标签「\(rawLabel)」")
+                }
                 Spacer()
                 Button("取消") {
-                    coordinator.showSpeakerRenamePopover = false
+                    coordinator.closeSpeakerRenamePopover()
                 }
                 .controlSize(.small)
 
-                Button("应用到全部") {
+                Button(primaryButtonTitle) {
                     coordinator.commitSpeakerRename()
                 }
                 .controlSize(.small)
@@ -756,9 +859,9 @@ public struct TranscriptColumnView: View {
             }
         }
         .padding(14)
-        .frame(width: 310)
+        .frame(width: 332)
         .onExitCommand {
-            coordinator.showSpeakerRenamePopover = false
+            coordinator.closeSpeakerRenamePopover()
         }
     }
 
@@ -1065,6 +1168,7 @@ public struct TranscriptColumnView: View {
             Button {
                 coordinator.beginSpeakerRename(
                     forLabel: seg.effectiveSpeakerDisplayName,
+                    rawSpeakerLabel: seg.effectiveRawSpeakerLabel,
                     anchorSegmentId: seg.chunkId
                 )
             } label: {
@@ -1079,7 +1183,11 @@ public struct TranscriptColumnView: View {
             .popover(isPresented: speakerRenameSegmentPopoverBinding(for: seg.chunkId), arrowEdge: .bottom) {
                 speakerRenamePopoverContent
             }
-            .help("点击重命名「\(seg.effectiveSpeakerDisplayName)」并应用到本场全部")
+            .help(
+                seg.hasCustomSpeakerOverride
+                    ? "「\(seg.effectiveSpeakerDisplayName)」（原声纹：\(seg.effectiveRawSpeakerLabel)）· 点击重命名/切分/还原"
+                    : "点击重命名或按此段切分「\(seg.effectiveSpeakerDisplayName)」"
+            )
 
             segmentRowBody(seg, activeSearchQuery: activeSearchQuery, isActiveSearchMatch: isActiveSearchMatch)
 
@@ -1173,10 +1281,11 @@ public struct TranscriptColumnView: View {
             Button {
                 coordinator.beginSpeakerRename(
                     forLabel: seg.effectiveSpeakerDisplayName,
+                    rawSpeakerLabel: seg.effectiveRawSpeakerLabel,
                     anchorSegmentId: seg.chunkId
                 )
             } label: {
-                Label("重命名发言人「\(seg.effectiveSpeakerDisplayName)」…", systemImage: "person.text.rectangle")
+                Label("重命名 / 切分发言人「\(seg.effectiveSpeakerDisplayName)」…", systemImage: "person.text.rectangle")
             }
         }
         .animation(.easeInOut(duration: 0.2), value: isJumpHighlighted)

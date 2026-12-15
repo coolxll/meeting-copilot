@@ -306,6 +306,28 @@ public struct LocalAppControlClient: LocalSessionControlHandling, Sendable {
         )
     }
 
+    public func relabelSpeakers(
+        _ request: RelabelSpeakersRequest,
+        clientName: String?
+    ) async throws -> SpeakerRelabelResult {
+        let cfg = loadConfig()
+        guard cfg.agentControlEnabled else {
+            throw LocalSessionControlError.controlDisabled
+        }
+        let probe = await probeHealth(port: cfg.mcpPort, timeoutSeconds: 1.5)
+        guard probe.isRunning else {
+            throw LocalSessionControlError.operationFailed("Meeting Copilot 当前未运行。")
+        }
+        let token = try requireAuthToken()
+        return try await postJSON(
+            port: cfg.mcpPort,
+            path: "/v1/sessions/relabel-speakers",
+            token: token,
+            clientName: clientName,
+            payload: request
+        )
+    }
+
     // MARK: - HTTP & Process Helpers
 
     private func requireAuthToken() throws -> String {

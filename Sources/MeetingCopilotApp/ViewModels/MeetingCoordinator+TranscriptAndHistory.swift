@@ -630,18 +630,14 @@ extension MeetingCoordinator {
 
         var segment = incomingSegment
         var aliasApplied = false
-        if let aliases = currentSession?.speakerAliases, !aliases.isEmpty {
-            if let rawLabel = segment.speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !rawLabel.isEmpty,
-               let mapped = aliases[rawLabel],
+        if !segment.hasCustomSpeakerOverride,
+           let sessionMeta = currentSession,
+           (!sessionMeta.speakerAliases.isEmpty || !sessionMeta.speakerForwardAliasRules.isEmpty) {
+            let rawKey = segment.effectiveRawSpeakerLabel
+            if let mapped = sessionMeta.resolvedSpeakerAlias(for: segment),
                !mapped.isEmpty,
-               mapped != rawLabel {
-                segment.speakerLabel = mapped
-                aliasApplied = true
-            } else if let mapped = aliases[segment.effectiveSpeakerDisplayName],
-                      !mapped.isEmpty,
-                      mapped != segment.effectiveSpeakerDisplayName {
-                segment.speakerLabel = mapped
+               mapped != rawKey {
+                segment.applySpeakerDisplayOverride(mapped)
                 aliasApplied = true
             }
         }
@@ -889,15 +885,30 @@ extension MeetingCoordinator {
 
     public func beginSpeakerRename(
         forLabel label: String,
+        rawSpeakerLabel: String? = nil,
         anchorSegmentId: String? = nil,
         anchorChipId: String? = nil
     ) {
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        let resolvedRaw: String
+        if let explicit = rawSpeakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            resolvedRaw = explicit
+        } else if let segId = anchorSegmentId,
+                  let idx = segmentIndexByChunkId[segId],
+                  idx < segments.count {
+            resolvedRaw = segments[idx].effectiveRawSpeakerLabel
+        } else {
+            resolvedRaw = trimmed
+        }
+
         renameSpeakerTargetLabel = trimmed
+        renameSpeakerRawLabel = resolvedRaw
         renameSpeakerDraftName = trimmed
         renameSpeakerAnchorSegmentId = anchorSegmentId
         renameSpeakerAnchorChipId = anchorChipId
+        renameSpeakerScope = .allMatchingRawSpeaker
         showSpeakerRenamePopover = true
     }
 
@@ -905,16 +916,53 @@ extension MeetingCoordinator {
         showSpeakerRenamePopover = false
         renameSpeakerAnchorSegmentId = nil
         renameSpeakerAnchorChipId = nil
+        renameSpeakerRawLabel = ""
+        renameSpeakerScope = .allMatchingRawSpeaker
+    }
+
+    /// Returns the number of visible transcript segments affected by a given rename scope
+    /// for the currently open speaker rename popover.
+    public func affectedSegmentCountForSpeakerRename(scope: SpeakerRenameScope) -> Int {
+        let rawKey = renameSpeakerRawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawKey.isEmpty else { return 0 }
+        let visible = visibleSegments
+        switch scope {
+        case .singleSegment:
+            guard let anchorId = renameSpeakerAnchorSegmentId else { return 0 }
+            return visible.contains(where: { $0.chunkId == anchorId }) ? 1 : 0
+        case .fromSegmentForward:
+            guard let anchorId = renameSpeakerAnchorSegmentId,
+                  let anchorIdx = visible.firstIndex(where: { $0.chunkId == anchorId }) else {
+                return 0
+            }
+            return visible[anchorIdx...].filter { $0.effectiveRawSpeakerLabel == rawKey }.count
+        case .allMatchingRawSpeaker:
+            return visible.filter { $0.effectiveRawSpeakerLabel == rawKey }.count
+        }
+    }
+
+    public func restoreSpeakerToRawLabel() {
+        let rawKey = renameSpeakerRawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawKey.isEmpty else { return }
+        renameSpeakerDraftName = rawKey
+        commitSpeakerRename()
     }
 
     public func commitSpeakerRename() {
         let from = renameSpeakerTargetLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawKey = renameSpeakerRawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveRaw = rawKey.isEmpty ? from : rawKey
         let to = renameSpeakerDraftName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !from.isEmpty, !to.isEmpty else {
+        let anchorId = renameSpeakerAnchorSegmentId
+        let effectiveScope: SpeakerRenameScope = (anchorId == nil) ? .allMatchingRawSpeaker : renameSpeakerScope
+
+        guard !effectiveRaw.isEmpty, !to.isEmpty else {
             showToast("说话人名称不能为空")
             return
         }
-        guard from != to else {
+        // Only short-circuit as no-op when renaming the single segment to its exact current display name
+        // or when all affected segments already display `to`.
+        if effectiveScope == .singleSegment && from == to {
             closeSpeakerRenamePopover()
             return
         }
@@ -930,8 +978,11 @@ extension MeetingCoordinator {
             do {
                 let result = try await self.store.renameSpeaker(
                     sessionId: sessionId,
-                    fromLabel: from,
-                    toName: to
+                    fromLabel: from.isEmpty ? effectiveRaw : from,
+                    toName: to,
+                    scope: effectiveScope,
+                    anchorChunkId: anchorId,
+                    rawSpeakerLabel: effectiveRaw
                 )
                 guard self.currentSession?.sessionId == sessionId else { return }
                 self.currentSession = result.metadata
@@ -941,11 +992,24 @@ extension MeetingCoordinator {
                 for seg in result.updatedSegments {
                     mergedByChunkId[seg.chunkId] = seg
                 }
+                let anchorSegment = anchorId.flatMap { mergedByChunkId[$0] }
                 for existing in self.segments where mergedByChunkId[existing.chunkId] == nil {
                     var copy = existing
-                    let rawLabel = copy.speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if copy.effectiveSpeakerDisplayName == from || rawLabel == from {
-                        copy.speakerLabel = to
+                    switch effectiveScope {
+                    case .singleSegment:
+                        if copy.chunkId == anchorId {
+                            copy.applySpeakerDisplayOverride(to)
+                        }
+                    case .fromSegmentForward:
+                        if copy.effectiveRawSpeakerLabel == effectiveRaw,
+                           let anchor = anchorSegment,
+                           !Self.segmentComesBefore(copy, anchor) {
+                            copy.applySpeakerDisplayOverride(to)
+                        }
+                    case .allMatchingRawSpeaker:
+                        if copy.effectiveRawSpeakerLabel == effectiveRaw {
+                            copy.applySpeakerDisplayOverride(to)
+                        }
                     }
                     mergedByChunkId[copy.chunkId] = copy
                 }
@@ -954,7 +1018,16 @@ extension MeetingCoordinator {
                     segments: Array(mergedByChunkId.values),
                     bookmarks: self.bookmarks
                 )
-                self.showToast("已将「\(from)」重命名为「\(to)」")
+
+                let isRestoring = (to == effectiveRaw)
+                switch effectiveScope {
+                case .singleSegment:
+                    self.showToast(isRestoring ? "已将当前段还原为「\(effectiveRaw)」" : "已仅将当前段改为「\(to)」")
+                case .fromSegmentForward:
+                    self.showToast(isRestoring ? "已从此段起将「\(effectiveRaw)」还原" : "已从此段起将「\(effectiveRaw)」往后改为「\(to)」")
+                case .allMatchingRawSpeaker:
+                    self.showToast(isRestoring ? "已将原始声纹「\(effectiveRaw)」本场全部还原" : "已将原始声纹「\(effectiveRaw)」本场全部改为「\(to)」")
+                }
             } catch {
                 self.showToast("重命名说话人失败：\(error.localizedDescription)")
             }

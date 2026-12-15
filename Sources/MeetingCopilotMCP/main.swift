@@ -51,6 +51,29 @@ func printUsage() {
       meeting-copilot-mcp bookmarks [--session-id <id>] [--data-dir <path>]
         Read micro-bookmarks (⌥B anchors) for the latest or specified session (enforces ai_egress_disabled).
 
+      meeting-copilot-mcp relabel-speakers [options]
+        Losslessly relabel speakers in a session (preserves immutable rawSpeakerLabel; atomically updates
+        transcript.jsonl, meta.json, and transcript.md). Enforces ai_egress_disabled by default.
+        Options:
+          --session-id <id>          Target session ID (default: latest)
+          --plan <file|->            Batch JSON plan file (or '-' for stdin): {"operations":[...]} or [...]
+          --raw-speaker <label>      Match original immutable rawSpeakerLabel (e.g. 发言人2 / 对方·发言人1)
+          --chunk-id <id>            Match specific segment chunkId (repeatable)
+          --from-chunk <id>          Start from segment chunkId (inclusive)
+          --to-chunk <id>            End at segment chunkId (inclusive)
+          --from-seq <n>             Start from sequence number (inclusive)
+          --to-seq <n>               End at sequence number (inclusive)
+          --from-sec <sec>           Start from offset seconds (inclusive)
+          --to-sec <sec>             End at offset seconds (inclusive)
+          --to <name>                Target display speaker name
+          --reset-raw                Restore matched segments to their original rawSpeakerLabel
+          --update-alias             Also persist meta.speakerAliases[rawSpeaker]
+          --no-update-alias          Do not modify meta.speakerAliases
+          --dry-run                  Preview affected segment count & speaker distribution without writing
+          --allow-egress-disabled    Allow local CLI relabeling on sessions with aiEgressDisabled=true
+          --client <name>            Audit client label (default: parent process or cli)
+          --data-dir <path>          Custom MeetingCopilot data directory
+
       meeting-copilot-mcp push-card --kind <kind> --title <text> --body <text> [options]
         Push a card into the active session sidebar / notch HUD (requires opt-in).
         Options:
@@ -168,7 +191,9 @@ let executablePath = CommandLine.arguments.first
 let defaultClientLabel = resolveParentProcessName() ?? "cli"
 
 // Determine optional subcommand while still supporting `--data-dir <path> <subcommand>` or `<subcommand> --data-dir <path>`.
-let knownSubcommands: Set<String> = ["start", "stop", "status", "push-card", "tail", "search", "sessions", "cards", "bookmarks"]
+let knownSubcommands: Set<String> = [
+    "start", "stop", "status", "push-card", "tail", "search", "sessions", "cards", "bookmarks", "relabel-speakers"
+]
 var subcommand: String?
 var subcommandArgs: [String] = []
 var globalDataDir: URL?
@@ -706,6 +731,243 @@ if let subcommand {
             }
         }
         await runReadOnlyMCPTool(toolName: "get_bookmarks", arguments: toolArgs, dataDir: dataDir, clientLabel: defaultClientLabel)
+
+    case "relabel-speakers":
+        var dataDir = globalDataDir
+        var sessionId: String?
+        var planPath: String?
+        var rawSpeaker: String?
+        var chunkIds: [String] = []
+        var fromChunkId: String?
+        var toChunkId: String?
+        var fromSequence: Int?
+        var toSequence: Int?
+        var fromOffsetSec: Double?
+        var toOffsetSec: Double?
+        var toName: String?
+        var resetToRaw = false
+        var updateAlias: Bool?
+        var dryRun = false
+        var allowEgressDisabled = false
+        var clientName = defaultClientLabel
+
+        var i = 0
+        while i < subcommandArgs.count {
+            let arg = subcommandArgs[i]
+            switch arg {
+            case "--help", "-h":
+                printUsage()
+                Darwin.exit(0)
+            case "--data-dir":
+                dataDir = URL(fileURLWithPath: requireFlagValue(subcommandArgs, index: i, flag: arg), isDirectory: true)
+                i += 2
+            case "--session-id":
+                sessionId = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                i += 2
+            case "--plan":
+                planPath = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                i += 2
+            case "--raw-speaker":
+                rawSpeaker = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                i += 2
+            case "--chunk-id":
+                chunkIds.append(requireFlagValue(subcommandArgs, index: i, flag: arg))
+                i += 2
+            case "--from-chunk":
+                fromChunkId = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                i += 2
+            case "--to-chunk":
+                toChunkId = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                i += 2
+            case "--from-seq":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Int(raw) else {
+                    failCLI("Invalid --from-seq '\(raw)'. Expected integer.", code: 2)
+                }
+                fromSequence = val
+                i += 2
+            case "--to-seq":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Int(raw) else {
+                    failCLI("Invalid --to-seq '\(raw)'. Expected integer.", code: 2)
+                }
+                toSequence = val
+                i += 2
+            case "--from-sec":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Double(raw) else {
+                    failCLI("Invalid --from-sec '\(raw)'. Expected number.", code: 2)
+                }
+                fromOffsetSec = val
+                i += 2
+            case "--to-sec":
+                let raw = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                guard let val = Double(raw) else {
+                    failCLI("Invalid --to-sec '\(raw)'. Expected number.", code: 2)
+                }
+                toOffsetSec = val
+                i += 2
+            case "--to":
+                toName = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                i += 2
+            case "--reset-raw":
+                resetToRaw = true
+                i += 1
+            case "--update-alias":
+                updateAlias = true
+                i += 1
+            case "--no-update-alias":
+                updateAlias = false
+                i += 1
+            case "--dry-run":
+                dryRun = true
+                i += 1
+            case "--allow-egress-disabled":
+                allowEgressDisabled = true
+                i += 1
+            case "--client":
+                clientName = requireFlagValue(subcommandArgs, index: i, flag: arg)
+                i += 2
+            default:
+                failCLI("Unknown option for relabel-speakers: '\(arg)'", code: 2)
+            }
+        }
+
+        let operations: [SpeakerRelabelOperation]
+        if let planPath {
+            let planData: Data
+            if planPath == "-" {
+                planData = FileHandle.standardInput.readDataToEndOfFile()
+            } else {
+                do {
+                    planData = try Data(contentsOf: URL(fileURLWithPath: planPath))
+                } catch {
+                    failCLI("Failed to read plan file '\(planPath)': \(error.localizedDescription)", code: 2)
+                }
+            }
+            let decoder = MeetingCoding.makeDecoder()
+            if let plan = try? decoder.decode(SpeakerRelabelPlan.self, from: planData) {
+                operations = plan.operations
+            } else if let directOps = try? decoder.decode([SpeakerRelabelOperation].self, from: planData) {
+                operations = directOps
+            } else {
+                failCLI("Invalid relabel plan JSON: expected {\"operations\": [...]} or an array of operations.", code: 2)
+            }
+        } else {
+            let singleOp = SpeakerRelabelOperation(
+                rawSpeaker: rawSpeaker,
+                chunkIds: chunkIds.isEmpty ? nil : chunkIds,
+                fromChunkId: fromChunkId,
+                toChunkId: toChunkId,
+                fromSequence: fromSequence,
+                toSequence: toSequence,
+                fromOffsetSec: fromOffsetSec,
+                toOffsetSec: toOffsetSec,
+                toName: toName,
+                resetToRaw: resetToRaw ? true : nil,
+                updateAlias: updateAlias
+            )
+            operations = [singleOp]
+        }
+
+        let baseDir = dataDir ?? SessionStore.defaultBaseDirectory()
+        let store = SessionStore(baseDirectory: baseDir)
+        let auditStore = MCPAccessAuditStore(baseDirectory: store.baseDirectory)
+        let controlClient = LocalAppControlClient(baseDirectory: baseDir, executablePath: executablePath)
+        let cfg = controlClient.loadConfig()
+
+        do {
+            let resolvedSession: LoadedSession?
+            if let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+                resolvedSession = try await store.loadSession(sessionId: sid)
+            } else {
+                resolvedSession = try await store.loadLatestSession()
+            }
+            guard let targetSession = resolvedSession else {
+                failCLI("No session found to relabel.")
+            }
+            let targetId = targetSession.metadata.sessionId
+            if targetSession.metadata.aiEgressDisabled && !allowEgressDisabled {
+                await auditStore.record(MCPAccessAuditEntry(
+                    transport: "cli",
+                    toolName: "relabel_speakers",
+                    status: "blocked",
+                    clientName: clientName,
+                    sessionId: targetId
+                ))
+                failCLI("Session '\(targetId)' has ai_egress_disabled=true; refusing external relabeling without --allow-egress-disabled.")
+            }
+
+            if !dryRun && (targetSession.metadata.status == .recording || targetSession.metadata.status == .paused) {
+                await auditStore.record(MCPAccessAuditEntry(
+                    transport: "cli",
+                    toolName: "relabel_speakers",
+                    status: "blocked",
+                    clientName: clientName,
+                    sessionId: targetId
+                ))
+                failCLI("Session '\(targetId)' is currently \(targetSession.metadata.status.rawValue); refusing non-dry-run batch relabeling while recording/paused to prevent losing live ASR segments. Stop the session first or pass --dry-run.")
+            }
+
+            if !dryRun {
+                let isLockHeldForDir = AppDataDirectoryLock.isHeldByAnotherProcess(baseDirectory: baseDir)
+                let isDefaultDir = baseDir.standardizedFileURL == SessionStore.defaultBaseDirectory().standardizedFileURL
+                let hasLocalConfig = FileManager.default.fileExists(atPath: store.configFileURL.path)
+                let shouldProbeHTTP = isDefaultDir || (isLockHeldForDir && hasLocalConfig)
+                let isAppHTTPReachable: Bool
+                if shouldProbeHTTP {
+                    isAppHTTPReachable = (await controlClient.probeHealth(port: cfg.mcpPort, timeoutSeconds: 0.5)).isRunning
+                } else {
+                    isAppHTTPReachable = false
+                }
+
+                if isAppHTTPReachable {
+                    // Serialize through the running MeetingCopilot.app instance so its SessionStore cache,
+                    // trailing ASR queue, post-meeting polisher, and open Workbench UI stay strictly consistent.
+                    let req = RelabelSpeakersRequest(
+                        sessionId: targetId,
+                        operations: operations,
+                        dryRun: false,
+                        allowEgressDisabled: allowEgressDisabled
+                    )
+                    let appResult = try await controlClient.relabelSpeakers(req, clientName: clientName)
+                    printJSON(appResult)
+                } else if isLockHeldForDir {
+                    await auditStore.record(MCPAccessAuditEntry(
+                        transport: "cli",
+                        toolName: "relabel_speakers",
+                        status: "blocked",
+                        clientName: clientName,
+                        sessionId: targetId
+                    ))
+                    failCLI("MeetingCopilot.app is currently running against this data directory while local HTTP/Agent control is unavailable; refusing offline disk rewrite to prevent losing trailing ASR segments. Enable '允许本机已鉴权 CLI / MCP 控制' in Settings, or quit MeetingCopilot.app first.")
+                }
+            }
+
+            let result = try await store.relabelSpeakers(
+                sessionId: targetId,
+                operations: operations,
+                dryRun: dryRun
+            )
+            await auditStore.record(MCPAccessAuditEntry(
+                transport: "cli",
+                toolName: dryRun ? "relabel_speakers_dry_run" : "relabel_speakers",
+                status: "ok",
+                resultCount: result.changedSegmentCount,
+                clientName: clientName,
+                sessionId: targetId
+            ))
+            printJSON(result)
+        } catch {
+            await auditStore.record(MCPAccessAuditEntry(
+                transport: "cli",
+                toolName: "relabel_speakers",
+                status: "error",
+                clientName: clientName,
+                sessionId: sessionId
+            ))
+            failCLI(error.localizedDescription)
+        }
 
     default:
         failCLI("Unknown subcommand '\(subcommand)'", code: 2)

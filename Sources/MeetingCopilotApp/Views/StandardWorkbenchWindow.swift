@@ -24,6 +24,7 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
     private var hasMountedWorkbenchContent: Bool = false
     private var lastAppliedSharingType: NSWindow.SharingType = .none
     private var preferredOpacity: Double = 1.0
+    private var lastAnchoredVisibleFrame: NSRect?
 
     public init() {
         let initialFrame = WorkbenchFrameStore.resolveRestoredExpandedFrame(
@@ -176,12 +177,39 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
         self.alphaValue = CGFloat(clamped)
     }
 
+    public func centerAtTop(resetSize: Bool = false) {
+        if isInFullScreen || isTransitioningFullScreen {
+            exitFullScreenIfNeeded { [weak self] in
+                self?.centerAtTop(resetSize: resetSize)
+            }
+            return
+        }
+        if self.isMiniaturized {
+            self.deminiaturize(nil)
+        }
+        let targetScreen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let desiredSize = resetSize ? FloatingHUDPanel.defaultExpandedSize : self.frame.size
+        let targetFrame = WorkbenchFrameStore.topCenterFrame(for: desiredSize, on: targetScreen)
+        isTransitioningLayout = true
+        self.setFrame(targetFrame, display: true, animate: true)
+        isTransitioningLayout = false
+        lastAnchoredVisibleFrame = targetScreen?.visibleFrame
+        saveWorkbenchFrameIfNormal()
+    }
+
     public func reanchorForScreenChange() {
         guard isVisible, !isMiniaturized, !isInFullScreen, !isTransitioningFullScreen else { return }
         let targetScreen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
-        let clamped = WorkbenchFrameStore.clampedExpandedFrame(self.frame, on: targetScreen)
+        let targetVisible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let resolved = WorkbenchFramePolicy.resolveScreenChangeFrame(
+            currentFrame: self.frame,
+            previousScreenVisibleFrame: lastAnchoredVisibleFrame,
+            targetVisibleFrame: targetVisible,
+            minSize: FloatingHUDPanel.minExpandedSize
+        )
+        lastAnchoredVisibleFrame = targetVisible
         isTransitioningLayout = true
-        self.setFrame(clamped, display: true)
+        self.setFrame(resolved, display: true)
         isTransitioningLayout = false
         saveWorkbenchFrameIfNormal()
     }
@@ -195,6 +223,7 @@ public final class StandardWorkbenchWindow: NSWindow, NSWindowDelegate {
               !isTransitioningLayout else {
             return
         }
+        lastAnchoredVisibleFrame = (self.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
         WorkbenchFrameStore.saveExpandedFrameIfValid(from: self)
     }
 

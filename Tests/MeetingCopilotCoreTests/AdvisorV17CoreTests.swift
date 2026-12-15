@@ -298,16 +298,22 @@ struct AdvisorV17CoreTests {
         #expect(renameMe.metadata.speakerAliases["我"] == "Alex")
         #expect(renameMe.updatedSegments[3].speakerLabel == "Alex")
 
-        // Transitive rename: "张架构师" -> "张总" also updates existing alias value
-        let renameTransitive = try await store.renameSpeaker(
+        // Lossless re-rename by rawSpeakerLabel: "对方·发言人1" (currently "张架构师") -> "张总"
+        // updates only the raw voiceprint alias key and never inserts display name "张架构师" as an alias key.
+        let renameAgain = try await store.renameSpeaker(
             sessionId: meta.sessionId,
             fromLabel: "张架构师",
-            toName: "张总"
+            toName: "张总",
+            scope: .allMatchingRawSpeaker,
+            anchorChunkId: "c1",
+            rawSpeakerLabel: "对方·发言人1"
         )
-        #expect(renameTransitive.metadata.speakerAliases["对方·发言人1"] == "张总")
-        #expect(renameTransitive.metadata.speakerAliases["张架构师"] == "张总")
-        #expect(renameTransitive.updatedSegments[0].speakerLabel == "张总")
-        #expect(renameTransitive.updatedSegments[2].speakerLabel == "张总")
+        #expect(renameAgain.metadata.speakerAliases["对方·发言人1"] == "张总")
+        #expect(renameAgain.metadata.speakerAliases["张架构师"] == nil)
+        #expect(renameAgain.updatedSegments[0].speakerLabel == "张总")
+        #expect(renameAgain.updatedSegments[0].rawSpeakerLabel == "对方·发言人1")
+        #expect(renameAgain.updatedSegments[2].speakerLabel == "张总")
+        #expect(renameAgain.updatedSegments[2].rawSpeakerLabel == "对方·发言人1")
 
         // Blank labels throw
         await #expect(throws: SessionStoreError.self) {

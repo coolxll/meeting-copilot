@@ -170,18 +170,71 @@ public struct WorkbenchView: View {
     // MARK: - Top Control Bar
 
     private var topControlBar: some View {
-        GeometryReader { proxy in
+        let canDragWindow = (!coordinator.isWindowPinnedOnTop || !coordinator.isMaximized)
+            && !coordinator.isClickThroughMode
+
+        return GeometryReader { proxy in
             topControlBarRow(width: proxy.size.width)
                 .frame(width: proxy.size.width, height: proxy.size.height)
         }
         .frame(height: 38)
         .frame(minWidth: 0, maxWidth: .infinity)
         .background {
-            Color.clear
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    coordinator.toggleMaximized()
+            WindowDragAreaView(
+                isDragEnabled: canDragWindow,
+                showsGrabCursor: false,
+                onDoubleClick: {
+                    coordinator.centerWorkbenchAtTop(resetSize: false)
                 }
+            )
+        }
+        .contextMenu {
+            topBarWindowContextMenu
+        }
+    }
+
+    @ViewBuilder
+    private var topBarWindowContextMenu: some View {
+        Button {
+            coordinator.centerWorkbenchAtTop(resetSize: false)
+        } label: {
+            Label("顶部居中工作台", systemImage: "align.horizontal.center")
+        }
+
+        Button {
+            coordinator.centerWorkbenchAtTop(resetSize: true)
+        } label: {
+            Label("重置默认尺寸并顶部居中", systemImage: "arrow.counterclockwise")
+        }
+
+        Divider()
+
+        Button {
+            coordinator.toggleMaximized()
+        } label: {
+            Label(
+                coordinator.isMaximized ? "还原浮窗尺寸 (⌘⇧F)" : "沉浸最大化 (⌘⇧F)",
+                systemImage: coordinator.isMaximized
+                    ? "arrow.down.right.and.arrow.up.left"
+                    : "arrow.up.left.and.arrow.down.right"
+            )
+        }
+
+        Button {
+            coordinator.toggleWindowPinnedOnTop()
+        } label: {
+            Label(
+                coordinator.isWindowPinnedOnTop ? "切换为标准窗口模式 (⌘⇧P)" : "切换为置顶浮窗模式 (⌘⇧P)",
+                systemImage: coordinator.isWindowPinnedOnTop ? "macwindow" : "pin"
+            )
+        }
+
+        Divider()
+
+        Button {
+            coordinator.collapseToPill()
+        } label: {
+            Label("收起到顶部刘海胶囊", systemImage: "chevron.up")
         }
     }
 
@@ -190,6 +243,34 @@ public struct WorkbenchView: View {
         let isCompact = width < 820
 
         return HStack(spacing: 4) {
+            // Explicit native drag handle (always accessible even when top bar is dense at compact width)
+            if coordinator.isWindowPinnedOnTop {
+                ZStack {
+                    WindowDragAreaView(
+                        isDragEnabled: !coordinator.isMaximized && !coordinator.isClickThroughMode,
+                        showsGrabCursor: true,
+                        onDoubleClick: {
+                            coordinator.centerWorkbenchAtTop(resetSize: false)
+                        }
+                    )
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(coordinator.isMaximized ? 0.28 : 0.56))
+                        .allowsHitTesting(false)
+                }
+                .frame(width: 18, height: 22)
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .fixedSize()
+                .help(
+                    coordinator.isMaximized
+                        ? "沉浸最大化中；双击退出并顶部居中（右键更多窗口操作）"
+                        : "按住拖动移动浮窗；双击一键顶部居中（右键更多窗口操作）"
+                )
+                .contextMenu {
+                    topBarWindowContextMenu
+                }
+            }
+
             // LEFT ZONE (always visible): History Drawer + Mode Badge + Title / Timer
             Button {
                 coordinator.toggleHistoryDrawer()

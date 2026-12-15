@@ -36,6 +36,7 @@ private struct FloatingHUDRootView: View {
 @MainActor
 public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let coordinator = MeetingCoordinator()
+    private var appDataDirectoryLock: AppDataDirectoryLock?
     private let floatingHUDHostGate = FloatingHUDHostGate()
     private var hudPanel: FloatingHUDPanel?
     private var standardWindow: StandardWorkbenchWindow?
@@ -49,6 +50,10 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
     private var didReplyToTerminate: Bool = false
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        let dirLock = AppDataDirectoryLock(baseDirectory: coordinator.dataDirectoryURL)
+        dirLock.acquire()
+        self.appDataDirectoryLock = dirLock
+
         NSApp.setActivationPolicy(.accessory)
         installMainMenu()
 
@@ -120,6 +125,18 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
             self?.hudPanel?.applyClickThrough(enabled)
         }
 
+        coordinator.onCenterWorkbenchAtTop = { [weak self] resetSize in
+            guard let self else { return }
+            if self.coordinator.isWindowPinnedOnTop {
+                self.hudPanel?.centerExpandedAtTop(resetSize: resetSize, animated: true)
+            } else {
+                if self.coordinator.isStandardWindowHidden || self.standardWindow?.isVisible != true {
+                    self.bringWorkbenchToFront()
+                }
+                self.standardWindow?.centerAtTop(resetSize: resetSize)
+            }
+        }
+
         coordinator.onRequestKeyWindowFocus = { [weak self] deferToNextRunLoop in
             guard let self else { return }
             if deferToNextRunLoop {
@@ -137,6 +154,7 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
             onToggleHUD: { [weak self] in self?.toggleHUDFromUser() },
             onTogglePinnedOnTop: { [weak self] in self?.coordinator.toggleWindowPinnedOnTop() },
             onToggleMaximize: { [weak self] in self?.coordinator.toggleMaximized() },
+            onCenterTop: { [weak self] in self?.coordinator.centerWorkbenchAtTop(resetSize: false) },
             onBringToFront: { [weak self] in self?.bringWorkbenchToFront() },
             isStandardWindowMiniaturized: { [weak self] in self?.standardWindow?.isMiniaturized == true },
             onTacticalWhatToSay: { [weak self] in self?.triggerTacticalWhatToSayFromUser() },
@@ -311,6 +329,8 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        appDataDirectoryLock?.release()
+        appDataDirectoryLock = nil
         NotificationCenter.default.removeObserver(
             self,
             name: NSApplication.didChangeScreenParametersNotification,
@@ -753,6 +773,22 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
         toggleMaximizeItem.keyEquivalentModifierMask = [.command, .shift]
         toggleMaximizeItem.target = self
         windowMenu.addItem(toggleMaximizeItem)
+
+        let centerTopItem = NSMenuItem(
+            title: "顶部居中工作台",
+            action: #selector(centerWorkbenchAtTopFromMenu),
+            keyEquivalent: ""
+        )
+        centerTopItem.target = self
+        windowMenu.addItem(centerTopItem)
+
+        let resetFrameItem = NSMenuItem(
+            title: "重置默认尺寸并顶部居中",
+            action: #selector(resetWorkbenchFrameFromMenu),
+            keyEquivalent: ""
+        )
+        resetFrameItem.target = self
+        windowMenu.addItem(resetFrameItem)
         windowMenu.addItem(.separator())
 
         let minimizeItem = NSMenuItem(
@@ -814,6 +850,14 @@ public final class MeetingCopilotAppDelegate: NSObject, NSApplicationDelegate, N
 
     @objc private func toggleMaximizeFromMenu() {
         coordinator.toggleMaximized()
+    }
+
+    @objc private func centerWorkbenchAtTopFromMenu() {
+        coordinator.centerWorkbenchAtTop(resetSize: false)
+    }
+
+    @objc private func resetWorkbenchFrameFromMenu() {
+        coordinator.centerWorkbenchAtTop(resetSize: true)
     }
 
     @objc private func toggleCardFocusModeFromMenu() {

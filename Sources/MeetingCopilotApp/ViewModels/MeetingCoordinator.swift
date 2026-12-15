@@ -526,7 +526,9 @@ public final class MeetingCoordinator {
     public var showSecondScreenPopover: Bool = false
     public var showSpeakerRenamePopover: Bool = false
     public var renameSpeakerTargetLabel: String = ""
+    public var renameSpeakerRawLabel: String = ""
     public var renameSpeakerDraftName: String = ""
+    public var renameSpeakerScope: SpeakerRenameScope = .allMatchingRawSpeaker
 
     // Callbacks for AppKit panel sync
     public var onLayoutStateChanged: (@MainActor () -> Void)?
@@ -534,6 +536,7 @@ public final class MeetingCoordinator {
     @ObservationIgnored public var onRequestKeyWindowFocus: (@MainActor (Bool) -> Void)?
     @ObservationIgnored public var onOpacityChanged: (@MainActor (Double) -> Void)?
     @ObservationIgnored public var onClickThroughChanged: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored public var onCenterWorkbenchAtTop: (@MainActor (Bool) -> Void)?
     @ObservationIgnored public var onCollapsedToast: (@MainActor (String, ToastSeverity) -> Void)?
     @ObservationIgnored public var onReloadHotKeys: (@MainActor ([String: HotKeyBinding]?) -> Void)?
     @ObservationIgnored public var onSetHotKeySuspended: (@MainActor (Bool) -> Void)?
@@ -1269,6 +1272,8 @@ public final class MeetingCoordinator {
         showSpeakerRenamePopover = false
         renameSpeakerAnchorSegmentId = nil
         renameSpeakerAnchorChipId = nil
+        renameSpeakerRawLabel = ""
+        renameSpeakerScope = .allMatchingRawSpeaker
         onLayoutStateChanged?()
     }
 
@@ -1373,6 +1378,8 @@ public final class MeetingCoordinator {
         showSpeakerRenamePopover = false
         renameSpeakerAnchorSegmentId = nil
         renameSpeakerAnchorChipId = nil
+        renameSpeakerRawLabel = ""
+        renameSpeakerScope = .allMatchingRawSpeaker
         onClickThroughChanged?(true)
         let exitKeyHint = hotKeyDisplayHint(for: HotKeyManager.Action.toggleClickThrough.rawValue)
         let exitInstruction = exitKeyHint.isEmpty ? "从菜单栏图标退出" : "按 \(exitKeyHint) 或点击菜单栏图标退出"
@@ -1510,6 +1517,36 @@ public final class MeetingCoordinator {
             disableClickThroughMode()
         }
         onLayoutStateChanged?()
+    }
+
+    /// Expands (if collapsed), exits maximized mode (if floating maximized), and snaps the
+    /// active Workbench / Floating HUD to top-center of the current display.
+    public func centerWorkbenchAtTop(resetSize: Bool = false) {
+        let needsPresentationChange = !isExpanded
+            || (isWindowPinnedOnTop && isMaximized)
+            || (!isWindowPinnedOnTop && isStandardWindowHidden)
+
+        if !isExpanded {
+            isExpanded = true
+            clearNotchTacticalTicker()
+            if unreadCautionCardsCount > 0 {
+                unreadCautionCardsCount = 0
+            }
+        }
+        if isWindowPinnedOnTop && isMaximized {
+            isMaximized = false
+        }
+        isStandardWindowHidden = false
+
+        if needsPresentationChange {
+            onLayoutStateChanged?()
+            DispatchQueue.main.async { [weak self] in
+                self?.onCenterWorkbenchAtTop?(resetSize)
+            }
+        } else {
+            onCenterWorkbenchAtTop?(resetSize)
+        }
+        showToast(resetSize ? "已重置默认尺寸并顶部居中" : "已将工作台顶部居中", severity: .info)
     }
 
     public func toggleRightSidebarVisible() {

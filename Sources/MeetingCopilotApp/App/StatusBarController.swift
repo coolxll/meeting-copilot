@@ -184,6 +184,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private let onToggleHUD: @MainActor () -> Void
     private let onTogglePinnedOnTop: @MainActor () -> Void
     private let onToggleMaximize: @MainActor () -> Void
+    private let onCenterTop: (@MainActor () -> Void)?
     private let onBringToFront: (@MainActor () -> Void)?
     private let isStandardWindowMiniaturized: (@MainActor () -> Bool)?
     private let onTacticalWhatToSay: (@MainActor () -> Void)?
@@ -204,6 +205,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         onToggleHUD: @escaping @MainActor () -> Void,
         onTogglePinnedOnTop: @escaping @MainActor () -> Void,
         onToggleMaximize: @escaping @MainActor () -> Void,
+        onCenterTop: (@MainActor () -> Void)? = nil,
         onBringToFront: (@MainActor () -> Void)? = nil,
         isStandardWindowMiniaturized: (@MainActor () -> Bool)? = nil,
         onTacticalWhatToSay: (@MainActor () -> Void)? = nil,
@@ -215,6 +217,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         self.onToggleHUD = onToggleHUD
         self.onTogglePinnedOnTop = onTogglePinnedOnTop
         self.onToggleMaximize = onToggleMaximize
+        self.onCenterTop = onCenterTop
         self.onBringToFront = onBringToFront
         self.isStandardWindowMiniaturized = isStandardWindowMiniaturized
         self.onTacticalWhatToSay = onTacticalWhatToSay
@@ -465,6 +468,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                 : (coordinator.isMaximized ? "还原浮窗尺寸（窗口内 ⌘⇧F）" : "沉浸最大化浮窗（窗口内 ⌘⇧F）"),
             action: #selector(handleToggleMaximize)
         ))
+        menu.addItem(makeItem(
+            title: coordinator.isWindowPinnedOnTop ? "顶部居中浮窗" : "顶部居中工作台",
+            action: #selector(handleCenterTop)
+        ))
         // Consolidated Display & Stealth submenu
         let displayStealthSubmenu = NSMenu(title: "显示与隐身")
         displayStealthSubmenu.autoenablesItems = false
@@ -599,6 +606,14 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func handleToggleMaximize() {
         onToggleMaximize()
+    }
+
+    @objc private func handleCenterTop() {
+        if let onCenterTop {
+            onCenterTop()
+        } else {
+            coordinator.centerWorkbenchAtTop(resetSize: false)
+        }
     }
 
     @objc private func handleBringToFront() {

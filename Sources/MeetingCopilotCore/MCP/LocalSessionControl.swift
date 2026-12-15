@@ -308,12 +308,38 @@ public struct PushCardResponse: Codable, Sendable, Equatable {
     }
 }
 
+public struct RelabelSpeakersRequest: Codable, Sendable, Equatable {
+    public var sessionId: String?
+    public var operations: [SpeakerRelabelOperation]
+    public var dryRun: Bool?
+    public var allowEgressDisabled: Bool?
+
+    public init(
+        sessionId: String? = nil,
+        operations: [SpeakerRelabelOperation],
+        dryRun: Bool? = nil,
+        allowEgressDisabled: Bool? = nil
+    ) {
+        self.sessionId = sessionId
+        self.operations = operations
+        self.dryRun = dryRun
+        self.allowEgressDisabled = allowEgressDisabled
+    }
+}
+
 // MARK: - Control Handler Protocol
 
 public protocol LocalSessionControlHandling: Sendable {
     func startMeeting(_ request: StartMeetingRequest) async throws -> StartMeetingResponse
     func stopMeeting(clientName: String?) async throws -> StopMeetingResponse
     func pushCard(_ request: PushCardRequest, clientName: String?) async throws -> PushCardResponse
+    func relabelSpeakers(_ request: RelabelSpeakersRequest, clientName: String?) async throws -> SpeakerRelabelResult
+}
+
+public extension LocalSessionControlHandling {
+    func relabelSpeakers(_ request: RelabelSpeakersRequest, clientName: String?) async throws -> SpeakerRelabelResult {
+        throw LocalSessionControlError.operationFailed("当前控制处理器不支持批量重标发言人")
+    }
 }
 
 // MARK: - Input Sanitizer

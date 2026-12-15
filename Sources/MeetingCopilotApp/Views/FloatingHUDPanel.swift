@@ -163,7 +163,9 @@ public struct NotchGeometry: Equatable, Sendable {
 public enum WorkbenchFrameStore {
     public static let workbenchFrameAutosaveName: NSWindow.FrameAutosaveName = "MeetingCopilotWorkbenchFrame"
     private static let workbenchFrameDefaultsKey = "MeetingCopilotWorkbenchFrame"
+    private static let workbenchScreenVisibleFrameDefaultsKey = "MeetingCopilotWorkbenchScreenVisibleFrame"
     private static var cachedExpandedFrame: NSRect?
+    private static var cachedSavedScreenVisibleFrame: NSRect?
 
     public static func saveExpandedFrameIfValid(from window: NSWindow) {
         let current = window.frame
@@ -171,45 +173,107 @@ public enum WorkbenchFrameStore {
               current.height >= FloatingHUDPanel.minExpandedSize.height - 1 else {
             return
         }
+        let screenVisible = (window.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
         cachedExpandedFrame = current
+        cachedSavedScreenVisibleFrame = screenVisible
         // Save both under standard AppKit autosave slot and explicit descriptor key;
         // never attach persistent `frameAutosaveName` so collapsing to 368×40 cannot overwrite it.
         window.saveFrame(usingName: workbenchFrameAutosaveName)
         UserDefaults.standard.set(window.frameDescriptor, forKey: workbenchFrameDefaultsKey)
+        if let screenVisible {
+            UserDefaults.standard.set(formatRectDescriptor(screenVisible), forKey: workbenchScreenVisibleFrameDefaultsKey)
+        }
+    }
+
+    public static func resolvePreferredExpandedSize(on screen: NSScreen?) -> NSSize {
+        let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        if let cached = cachedExpandedFrame,
+           cached.width >= FloatingHUDPanel.minExpandedSize.width - 1,
+           cached.height >= FloatingHUDPanel.minExpandedSize.height - 1 {
+            return WorkbenchFramePolicy.clampedSize(
+                cached.size,
+                in: visible,
+                minSize: FloatingHUDPanel.minExpandedSize
+            )
+        }
+        let defaults = UserDefaults.standard
+        if let desc = defaults.string(forKey: workbenchFrameDefaultsKey),
+           let parsed = parseFrameDescriptor(desc) {
+            return WorkbenchFramePolicy.clampedSize(
+                parsed.size,
+                in: visible,
+                minSize: FloatingHUDPanel.minExpandedSize
+            )
+        }
+        return WorkbenchFramePolicy.clampedSize(
+            FloatingHUDPanel.defaultExpandedSize,
+            in: visible,
+            minSize: FloatingHUDPanel.minExpandedSize
+        )
     }
 
     public static func resolveRestoredExpandedFrame(on screen: NSScreen?) -> NSRect {
         let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
+        let targetVisible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let savedFrame = loadSavedExpandedFrame()
+        let savedScreenVisible = loadSavedScreenVisibleFrame()
+
+        return WorkbenchFramePolicy.resolveRestoredFrame(
+            savedFrame: savedFrame,
+            savedScreenVisibleFrame: savedScreenVisible,
+            targetVisibleFrame: targetVisible,
+            defaultSize: FloatingHUDPanel.defaultExpandedSize,
+            minSize: FloatingHUDPanel.minExpandedSize
+        )
+    }
+
+    private static func loadSavedExpandedFrame() -> NSRect? {
         if let cached = cachedExpandedFrame,
            cached.width >= FloatingHUDPanel.minExpandedSize.width - 1,
            cached.height >= FloatingHUDPanel.minExpandedSize.height - 1 {
-            return clampedExpandedFrame(cached, on: targetScreen)
+            return cached
         }
-
         let defaults = UserDefaults.standard
         if let desc = defaults.string(forKey: workbenchFrameDefaultsKey),
            let parsed = parseFrameDescriptor(desc) {
             cachedExpandedFrame = parsed
-            return clampedExpandedFrame(parsed, on: targetScreen)
+            return parsed
         }
         if let appKitDesc = defaults.string(forKey: "NSWindow Frame \(workbenchFrameAutosaveName)"),
            let parsed = parseFrameDescriptor(appKitDesc) {
             cachedExpandedFrame = parsed
-            return clampedExpandedFrame(parsed, on: targetScreen)
+            return parsed
         }
-
-        return clampedExpandedFrame(
-            topCenterFrame(for: FloatingHUDPanel.defaultExpandedSize, on: targetScreen),
-            on: targetScreen
-        )
+        return nil
     }
 
-    public static func parseFrameDescriptor(_ descriptor: String) -> NSRect? {
+    private static func loadSavedScreenVisibleFrame() -> NSRect? {
+        if let cached = cachedSavedScreenVisibleFrame {
+            return cached
+        }
+        if let desc = UserDefaults.standard.string(forKey: workbenchScreenVisibleFrameDefaultsKey),
+           let parsed = parseAnyRectDescriptor(desc) {
+            cachedSavedScreenVisibleFrame = parsed
+            return parsed
+        }
+        return nil
+    }
+
+    private static func formatRectDescriptor(_ rect: NSRect) -> String {
+        "\(rect.origin.x) \(rect.origin.y) \(rect.size.width) \(rect.size.height)"
+    }
+
+    private static func parseAnyRectDescriptor(_ descriptor: String) -> NSRect? {
         let parts = descriptor
             .split(whereSeparator: { $0.isWhitespace })
             .compactMap { Double($0) }
-        guard parts.count >= 4 else { return nil }
-        let rect = NSRect(x: parts[0], y: parts[1], width: parts[2], height: parts[3])
+        guard parts.count >= 4, parts[2] > 0, parts[3] > 0 else { return nil }
+        return NSRect(x: parts[0], y: parts[1], width: parts[2], height: parts[3])
+    }
+
+    public static func parseFrameDescriptor(_ descriptor: String) -> NSRect? {
+        guard let rect = parseAnyRectDescriptor(descriptor) else { return nil }
         guard rect.width >= FloatingHUDPanel.minExpandedSize.width - 1,
               rect.height >= FloatingHUDPanel.minExpandedSize.height - 1 else {
             return nil
@@ -219,22 +283,97 @@ public enum WorkbenchFrameStore {
 
     public static func clampedExpandedFrame(_ candidate: NSRect, on screen: NSScreen?) -> NSRect {
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let maxW = max(FloatingHUDPanel.minExpandedSize.width, visible.width - 16)
-        let maxH = max(FloatingHUDPanel.minExpandedSize.height, visible.height - 16)
-        let width = max(FloatingHUDPanel.minExpandedSize.width, min(candidate.width, maxW))
-        let height = max(FloatingHUDPanel.minExpandedSize.height, min(candidate.height, maxH))
-
-        let originX = max(visible.minX + 8, min(candidate.origin.x, visible.maxX - width - 8))
-        let originY = max(visible.minY + 8, min(candidate.origin.y, visible.maxY - height - 6))
-        return NSRect(x: originX, y: originY, width: width, height: height)
+        return WorkbenchFramePolicy.clampedFrame(
+            candidate,
+            in: visible,
+            minSize: FloatingHUDPanel.minExpandedSize
+        )
     }
 
     public static func topCenterFrame(for size: NSSize, on screen: NSScreen?) -> NSRect {
         let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
         let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let originX = visible.midX - size.width / 2.0
-        let originY = visible.maxY - size.height - 8.0
-        return NSRect(origin: NSPoint(x: originX, y: originY), size: size)
+        return WorkbenchFramePolicy.topCenterFrame(
+            for: size,
+            in: visible,
+            minSize: FloatingHUDPanel.minExpandedSize
+        )
+    }
+}
+
+/// Native AppKit drag capture surface for SwiftUI top bars & explicit drag handles.
+/// Uses `window.performDrag(with:)` and `acceptsFirstMouse = true` so dragging a non-activating
+/// floating HUD works on the first press without being swallowed by SwiftUI tap gestures.
+@MainActor
+public final class WindowDragCaptureNSView: NSView {
+    public var isDragEnabled: Bool = true
+    public var showsGrabCursor: Bool = false
+    public var onDoubleClick: (@MainActor () -> Void)?
+
+    public override var mouseDownCanMoveWindow: Bool {
+        isDragEnabled
+    }
+
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    public override func resetCursorRects() {
+        super.resetCursorRects()
+        if showsGrabCursor && isDragEnabled {
+            addCursorRect(bounds, cursor: .openHand)
+        }
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        if event.clickCount >= 2, let onDoubleClick {
+            onDoubleClick()
+            return
+        }
+        if isDragEnabled, let window {
+            if let panel = window as? FloatingHUDPanel {
+                panel.beginUserWindowDrag(with: event)
+            } else {
+                window.performDrag(with: event)
+            }
+            return
+        }
+        super.mouseDown(with: event)
+    }
+}
+
+@MainActor
+public struct WindowDragAreaView: NSViewRepresentable {
+    public var isDragEnabled: Bool
+    public var showsGrabCursor: Bool
+    public var onDoubleClick: (@MainActor () -> Void)?
+
+    public init(
+        isDragEnabled: Bool = true,
+        showsGrabCursor: Bool = false,
+        onDoubleClick: (@MainActor () -> Void)? = nil
+    ) {
+        self.isDragEnabled = isDragEnabled
+        self.showsGrabCursor = showsGrabCursor
+        self.onDoubleClick = onDoubleClick
+    }
+
+    public func makeNSView(context: Context) -> WindowDragCaptureNSView {
+        let view = WindowDragCaptureNSView()
+        view.isDragEnabled = isDragEnabled
+        view.showsGrabCursor = showsGrabCursor
+        view.onDoubleClick = onDoubleClick
+        return view
+    }
+
+    public func updateNSView(_ nsView: WindowDragCaptureNSView, context: Context) {
+        let cursorChanged = (nsView.showsGrabCursor != showsGrabCursor) || (nsView.isDragEnabled != isDragEnabled)
+        nsView.isDragEnabled = isDragEnabled
+        nsView.showsGrabCursor = showsGrabCursor
+        nsView.onDoubleClick = onDoubleClick
+        if cursorChanged {
+            nsView.window?.invalidateCursorRects(for: nsView)
+        }
     }
 }
 
@@ -275,6 +414,9 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
     private var needsFrameRefreshOnShow: Bool = false
     private var preferredExpandedOpacity: Double = 1.0
     private var clickThroughEnabled: Bool = false
+    private var lastAnchoredVisibleFrame: NSRect?
+    private var isUserDraggingWindow: Bool = false
+    private var pendingCrossScreenOriginVisibleFrame: NSRect?
 
     public override var canBecomeKey: Bool {
         !ignoresMouseEvents && (allowsKeyInput || isExpandedMode)
@@ -332,6 +474,15 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
             } else {
                 self.isMovableByWindowBackground = false
             }
+        } else if event.type == .leftMouseUp,
+                  !isUserDraggingWindow,
+                  let previousVisible = pendingCrossScreenOriginVisibleFrame {
+            pendingCrossScreenOriginVisibleFrame = nil
+            recenterForCrossScreenIfNeeded(
+                previousVisibleFrame: previousVisible,
+                targetScreen: self.screen ?? NSScreen.main ?? NSScreen.screens.first,
+                animated: true
+            )
         }
 
         // Allow horizontal dragging of the active collapsed pill on non-notched displays
@@ -402,6 +553,7 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         let geometry = NotchGeometry.detect(for: NSScreen.main ?? NSScreen.screens.first)
         let initialFrame = geometry.collapsedFrame(activeEars: false)
         self.currentNotchGeometry = geometry
+        self.lastAnchoredVisibleFrame = geometry.visibleFrame
         super.init(
             contentRect: initialFrame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -439,14 +591,124 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
 
     // MARK: - NSWindowDelegate (Persist Expanded Workbench Frame Only)
 
+    public func beginUserWindowDrag(with event: NSEvent) {
+        guard isExpandedMode, !isMaximizedMode, !clickThroughEnabled else { return }
+        let originVisible = lastAnchoredVisibleFrame
+            ?? (self.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+        isUserDraggingWindow = true
+        pendingCrossScreenOriginVisibleFrame = nil
+        self.performDrag(with: event)
+        isUserDraggingWindow = false
+
+        let targetScreen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let previousVisible = pendingCrossScreenOriginVisibleFrame ?? originVisible
+        pendingCrossScreenOriginVisibleFrame = nil
+        if let previousVisible,
+           let targetVisible = targetScreen?.visibleFrame,
+           WorkbenchFramePolicy.screensDifferMaterially(previousVisible, targetVisible) {
+            recenterForCrossScreenIfNeeded(
+                previousVisibleFrame: previousVisible,
+                targetScreen: targetScreen,
+                animated: true
+            )
+        } else if isVisible && isExpandedMode && !isMaximizedMode && !isTransitioningLayout {
+            persistExpandedWorkbenchFrameIfValid()
+        }
+    }
+
     public func windowDidResize(_ notification: Notification) {
-        guard isVisible, isExpandedMode, !isMaximizedMode, !isTransitioningLayout else { return }
+        guard isVisible, isExpandedMode, !isMaximizedMode, !isTransitioningLayout, !isUserDraggingWindow else { return }
         persistExpandedWorkbenchFrameIfValid()
     }
 
     public func windowDidMove(_ notification: Notification) {
         guard isVisible, isExpandedMode, !isMaximizedMode, !isTransitioningLayout else { return }
+        // Do not overwrite `lastAnchoredVisibleFrame` mid-drag while the mouse button is still pressed.
+        if isUserDraggingWindow || (NSEvent.pressedMouseButtons & 1) != 0 {
+            return
+        }
+        if let previousVisible = pendingCrossScreenOriginVisibleFrame {
+            pendingCrossScreenOriginVisibleFrame = nil
+            recenterForCrossScreenIfNeeded(
+                previousVisibleFrame: previousVisible,
+                targetScreen: self.screen ?? NSScreen.main ?? NSScreen.screens.first,
+                animated: true
+            )
+            return
+        }
         persistExpandedWorkbenchFrameIfValid()
+    }
+
+    public func windowDidChangeScreen(_ notification: Notification) {
+        guard isVisible, isExpandedMode, !isMaximizedMode, !isTransitioningLayout else { return }
+        let targetScreen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let previousVisible = pendingCrossScreenOriginVisibleFrame ?? lastAnchoredVisibleFrame
+
+        if isUserDraggingWindow || (NSEvent.pressedMouseButtons & 1) != 0 {
+            // Preserve the origin screen geometry until the user finishes dragging and releases the mouse.
+            if pendingCrossScreenOriginVisibleFrame == nil {
+                pendingCrossScreenOriginVisibleFrame = previousVisible
+            }
+            return
+        }
+
+        recenterForCrossScreenIfNeeded(
+            previousVisibleFrame: previousVisible,
+            targetScreen: targetScreen,
+            animated: true
+        )
+    }
+
+    private func recenterForCrossScreenIfNeeded(
+        previousVisibleFrame: NSRect?,
+        targetScreen: NSScreen?,
+        animated: Bool
+    ) {
+        guard isVisible, isExpandedMode, !isMaximizedMode else { return }
+        let geometry = NotchGeometry.detect(for: targetScreen)
+        updateNotchGeometry(geometry)
+        lastAnchoredVisibleFrame = geometry.visibleFrame
+
+        let resolved = WorkbenchFramePolicy.resolveScreenChangeFrame(
+            currentFrame: self.frame,
+            previousScreenVisibleFrame: previousVisibleFrame,
+            targetVisibleFrame: geometry.visibleFrame,
+            minSize: Self.minExpandedSize
+        )
+
+        let needsReposition = abs(resolved.origin.x - self.frame.origin.x) > 1.0
+            || abs(resolved.origin.y - self.frame.origin.y) > 1.0
+            || abs(resolved.size.width - self.frame.size.width) > 1.0
+            || abs(resolved.size.height - self.frame.size.height) > 1.0
+
+        guard needsReposition else {
+            persistExpandedWorkbenchFrameIfValid()
+            return
+        }
+
+        layoutTransitionGeneration &+= 1
+        let generation = layoutTransitionGeneration
+        isTransitioningLayout = true
+
+        if animated {
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.16
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                self.animator().setFrame(resolved, display: true)
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.layoutTransitionGeneration == generation else { return }
+                    self.isTransitioningLayout = false
+                    if self.isVisible && self.isExpandedMode && !self.isMaximizedMode {
+                        self.persistExpandedWorkbenchFrameIfValid()
+                    }
+                }
+            })
+        } else {
+            self.setFrame(resolved, display: true)
+            self.isTransitioningLayout = false
+            persistExpandedWorkbenchFrameIfValid()
+        }
     }
 
     // MARK: - Layout Transitions
@@ -733,11 +995,72 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         }
     }
 
+    /// Smoothly centers the expanded Floating HUD at the top-center of the active screen.
+    /// Optionally resets dimensions back to `defaultExpandedSize` and persists the new frame.
+    public func centerExpandedAtTop(resetSize: Bool = false, animated: Bool = true) {
+        guard isVisible, isExpandedMode else { return }
+        let targetScreen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let targetVisible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let desiredSize: NSSize
+        if resetSize {
+            desiredSize = Self.defaultExpandedSize
+        } else if isMaximizedMode {
+            desiredSize = WorkbenchFrameStore.resolvePreferredExpandedSize(on: targetScreen)
+        } else {
+            desiredSize = self.frame.size
+        }
+
+        let targetFrame = WorkbenchFrameStore.topCenterFrame(for: desiredSize, on: targetScreen)
+        isMaximizedMode = false
+        layoutTransitionGeneration &+= 1
+        let generation = layoutTransitionGeneration
+        isTransitioningLayout = true
+        lastAnchoredVisibleFrame = targetVisible
+
+        self.minSize = NSSize(width: 1, height: 1)
+        self.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+
+        if animated {
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.18
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                self.animator().setFrame(targetFrame, display: true)
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.layoutTransitionGeneration == generation else { return }
+                    self.minSize = Self.minExpandedSize
+                    self.maxSize = NSSize(
+                        width: CGFloat.greatestFiniteMagnitude,
+                        height: CGFloat.greatestFiniteMagnitude
+                    )
+                    self.isTransitioningLayout = false
+                    if self.isVisible && self.isExpandedMode && !self.isMaximizedMode {
+                        self.persistExpandedWorkbenchFrameIfValid()
+                    }
+                }
+            })
+        } else {
+            self.setFrame(targetFrame, display: true)
+            self.minSize = Self.minExpandedSize
+            self.maxSize = NSSize(
+                width: CGFloat.greatestFiniteMagnitude,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+            self.isTransitioningLayout = false
+            persistExpandedWorkbenchFrameIfValid()
+        }
+    }
+
     public func reanchorForScreenChange() {
         guard isVisible else { return }
         let targetScreen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
         let geometry = NotchGeometry.detect(for: targetScreen)
+        let previousVisible = lastAnchoredVisibleFrame ?? currentNotchGeometry.visibleFrame
         updateNotchGeometry(geometry)
+        lastAnchoredVisibleFrame = geometry.visibleFrame
 
         let targetFrame: NSRect
         if !isExpandedMode {
@@ -750,7 +1073,12 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
         } else if isMaximizedMode {
             targetFrame = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         } else {
-            targetFrame = WorkbenchFrameStore.clampedExpandedFrame(self.frame, on: targetScreen)
+            targetFrame = WorkbenchFramePolicy.resolveScreenChangeFrame(
+                currentFrame: self.frame,
+                previousScreenVisibleFrame: previousVisible,
+                targetVisibleFrame: geometry.visibleFrame,
+                minSize: Self.minExpandedSize
+            )
         }
 
         layoutTransitionGeneration &+= 1
@@ -792,6 +1120,7 @@ public final class FloatingHUDPanel: NSPanel, NSWindowDelegate {
     }
 
     private func persistExpandedWorkbenchFrameIfValid() {
+        lastAnchoredVisibleFrame = (self.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
         WorkbenchFrameStore.saveExpandedFrameIfValid(from: self)
     }
 }

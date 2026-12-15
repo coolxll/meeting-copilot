@@ -258,6 +258,7 @@ public struct SessionMetadata: Codable, Sendable, Equatable, Identifiable {
     public var pendingRefinementMinutesId: String?
     public var steeringAnchors: [SteeringAnchor]
     public var speakerAliases: [String: String]
+    public var speakerForwardAliasRules: [SpeakerForwardAliasRule]
 
     public var id: String { sessionId }
     public var primaryBoundDir: String? { boundDirs.first }
@@ -285,6 +286,7 @@ public struct SessionMetadata: Codable, Sendable, Equatable, Identifiable {
         case pendingRefinementMinutesId
         case steeringAnchors
         case speakerAliases
+        case speakerForwardAliasRules
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -325,6 +327,7 @@ public struct SessionMetadata: Codable, Sendable, Equatable, Identifiable {
         self.pendingRefinementMinutesId = try container.decodeIfPresent(String.self, forKey: .pendingRefinementMinutesId)
         self.steeringAnchors = try container.decodeIfPresent([SteeringAnchor].self, forKey: .steeringAnchors) ?? []
         self.speakerAliases = try container.decodeIfPresent([String: String].self, forKey: .speakerAliases) ?? [:]
+        self.speakerForwardAliasRules = try container.decodeIfPresent([SpeakerForwardAliasRule].self, forKey: .speakerForwardAliasRules) ?? []
     }
 
     public init(
@@ -349,7 +352,8 @@ public struct SessionMetadata: Codable, Sendable, Equatable, Identifiable {
         offlineRefinedAt: Date? = nil,
         pendingRefinementMinutesId: String? = nil,
         steeringAnchors: [SteeringAnchor] = [],
-        speakerAliases: [String: String] = [:]
+        speakerAliases: [String: String] = [:],
+        speakerForwardAliasRules: [SpeakerForwardAliasRule] = []
     ) {
         self.sessionId = sessionId
         self.title = title
@@ -373,6 +377,33 @@ public struct SessionMetadata: Codable, Sendable, Equatable, Identifiable {
         self.pendingRefinementMinutesId = pendingRefinementMinutesId
         self.steeringAnchors = steeringAnchors
         self.speakerAliases = speakerAliases
+        self.speakerForwardAliasRules = speakerForwardAliasRules
+    }
+
+    /// Resolves the boundary-aware speaker alias for `segment`'s immutable `effectiveRawSpeakerLabel`.
+    /// Anchored forward rules whose boundary precedes or matches `segment` take precedence (latest
+    /// matching anchor wins), falling back to session-wide `speakerAliases[rawKey]`.
+    public func resolvedSpeakerAlias(for segment: TranscriptSegment) -> String? {
+        let rawKey = segment.effectiveRawSpeakerLabel
+        var matchedRule: SpeakerForwardAliasRule?
+        for rule in speakerForwardAliasRules where rule.rawSpeakerLabel == rawKey {
+            guard rule.matchesAnchorOrLater(segment) else { continue }
+            if let current = matchedRule {
+                if !rule.anchorPrecedes(current) {
+                    matchedRule = rule
+                }
+            } else {
+                matchedRule = rule
+            }
+        }
+        if let rule = matchedRule {
+            let trimmed = rule.targetName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let alias = speakerAliases[rawKey]?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
+            return alias
+        }
+        return nil
     }
 
     public static func normalizePathList(_ paths: [String]) -> [String] {
@@ -404,6 +435,9 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
     public var errorMessage: String?
     public var updatedAt: Date
     public var speakerLabel: String?
+    /// Immutable original diarization/track speaker identity (e.g. `发言人2` or `对方·发言人1`).
+    /// Preserved losslessly across user renames so merged speakers can always be split or restored.
+    public var rawSpeakerLabel: String?
     public var polishedText: String?
     public var polishedAt: Date?
 
@@ -433,6 +467,53 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
             return label
         }
         return speaker.displayName
+    }
+
+    /// Original immutable speaker label before any alias or manual override.
+    /// Falls back to `speakerLabel` for legacy JSONL records created before `rawSpeakerLabel` existed,
+    /// or `speaker.displayName` (`对方`/`我`) when no diarization label was present.
+    public var effectiveRawSpeakerLabel: String {
+        if let raw = rawSpeakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        if let label = speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        return speaker.displayName
+    }
+
+    /// True when the current displayed speaker name differs from the original raw speaker label.
+    public var hasCustomSpeakerOverride: Bool {
+        effectiveSpeakerDisplayName != effectiveRawSpeakerLabel
+    }
+
+    /// Assigns an ASR/diarization-produced speaker label, locking `rawSpeakerLabel` losslessly.
+    public mutating func applyDiarizedSpeakerLabel(_ label: String?) {
+        let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = (trimmed?.isEmpty == false) ? trimmed : nil
+        self.rawSpeakerLabel = clean
+        self.speakerLabel = clean
+    }
+
+    /// Applies a display name override (or restores to original when `newName == effectiveRawSpeakerLabel`)
+    /// while preserving `rawSpeakerLabel` losslessly.
+    public mutating func applySpeakerDisplayOverride(_ newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let rawKey = effectiveRawSpeakerLabel
+        if rawSpeakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            rawSpeakerLabel = rawKey
+        }
+        if trimmed == rawKey {
+            speakerLabel = (rawKey == speaker.displayName) ? nil : rawKey
+        } else {
+            speakerLabel = trimmed
+        }
+    }
+
+    /// Restores the displayed speaker label back to its original immutable `rawSpeakerLabel`.
+    public mutating func restoreOriginalSpeakerLabel() {
+        applySpeakerDisplayOverride(effectiveRawSpeakerLabel)
     }
 
     public static func formatTingwuSpeakerLabel(
@@ -495,6 +576,59 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
         }
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case chunkId
+        case sequence
+        case speaker
+        case startOffsetSec
+        case endOffsetSec
+        case audioFile
+        case status
+        case text
+        case provider
+        case attempts
+        case echoSuppressed
+        case errorMessage
+        case updatedAt
+        case speakerLabel
+        case rawSpeakerLabel
+        case polishedText
+        case polishedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.chunkId = try container.decode(String.self, forKey: .chunkId)
+        self.sequence = try container.decode(Int.self, forKey: .sequence)
+        self.speaker = try container.decode(SpeakerTrack.self, forKey: .speaker)
+        self.startOffsetSec = try container.decode(Double.self, forKey: .startOffsetSec)
+        self.endOffsetSec = try container.decode(Double.self, forKey: .endOffsetSec)
+        self.audioFile = try container.decode(String.self, forKey: .audioFile)
+        self.status = try container.decode(SegmentStatus.self, forKey: .status)
+        self.text = try container.decode(String.self, forKey: .text)
+        self.provider = try container.decodeIfPresent(String.self, forKey: .provider)
+        self.attempts = try container.decode(Int.self, forKey: .attempts)
+        self.echoSuppressed = try container.decode(Bool.self, forKey: .echoSuppressed)
+        self.errorMessage = try container.decodeIfPresent(String.self, forKey: .errorMessage)
+        self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        let decodedSpeakerLabel = try container.decodeIfPresent(String.self, forKey: .speakerLabel)
+        let trimmedSpeaker = decodedSpeakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSpeaker = (trimmedSpeaker?.isEmpty == false) ? trimmedSpeaker : nil
+        self.speakerLabel = cleanSpeaker
+
+        if container.contains(.rawSpeakerLabel) {
+            let decodedRaw = try container.decodeIfPresent(String.self, forKey: .rawSpeakerLabel)
+            let trimmedRaw = decodedRaw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.rawSpeakerLabel = (trimmedRaw?.isEmpty == false) ? trimmedRaw : nil
+        } else {
+            // Backward compatibility with legacy JSONL written before `rawSpeakerLabel` existed.
+            self.rawSpeakerLabel = cleanSpeaker
+        }
+
+        self.polishedText = try container.decodeIfPresent(String.self, forKey: .polishedText)
+        self.polishedAt = try container.decodeIfPresent(Date.self, forKey: .polishedAt)
+    }
+
     public init(
         chunkId: String,
         sequence: Int,
@@ -510,6 +644,7 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
         errorMessage: String? = nil,
         updatedAt: Date = Date(),
         speakerLabel: String? = nil,
+        rawSpeakerLabel: String? = nil,
         polishedText: String? = nil,
         polishedAt: Date? = nil
     ) {
@@ -526,9 +661,206 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
         self.echoSuppressed = echoSuppressed
         self.errorMessage = errorMessage
         self.updatedAt = updatedAt
-        self.speakerLabel = speakerLabel
+        let trimmedSpeaker = speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSpeaker = (trimmedSpeaker?.isEmpty == false) ? trimmedSpeaker : nil
+        let trimmedRaw = rawSpeakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRaw = (trimmedRaw?.isEmpty == false) ? trimmedRaw : cleanSpeaker
+        self.speakerLabel = cleanSpeaker
+        self.rawSpeakerLabel = cleanRaw
         self.polishedText = polishedText
         self.polishedAt = polishedAt
+    }
+}
+
+/// Boundary-anchored forward speaker alias rule created by `SpeakerRenameScope.fromSegmentForward`.
+/// Only applies to segments at or after `(anchorStartOffsetSec, anchorSequence, anchorChunkId)` in
+/// chronological segment order, ensuring late-finishing or retried pre-anchor segments retain their earlier alias.
+public struct SpeakerForwardAliasRule: Codable, Sendable, Equatable, Hashable {
+    public let rawSpeakerLabel: String
+    public let anchorStartOffsetSec: Double
+    public let anchorSequence: Int
+    public let anchorChunkId: String
+    public let targetName: String
+
+    public init(
+        rawSpeakerLabel: String,
+        anchorStartOffsetSec: Double,
+        anchorSequence: Int,
+        anchorChunkId: String,
+        targetName: String
+    ) {
+        self.rawSpeakerLabel = rawSpeakerLabel
+        self.anchorStartOffsetSec = anchorStartOffsetSec
+        self.anchorSequence = anchorSequence
+        self.anchorChunkId = anchorChunkId
+        self.targetName = targetName
+    }
+
+    public func matchesAnchorOrLater(_ segment: TranscriptSegment) -> Bool {
+        if abs(segment.startOffsetSec - anchorStartOffsetSec) > 0.001 {
+            return segment.startOffsetSec > anchorStartOffsetSec
+        }
+        if segment.sequence != anchorSequence {
+            return segment.sequence > anchorSequence
+        }
+        return segment.chunkId >= anchorChunkId
+    }
+
+    public func anchorPrecedes(_ other: SpeakerForwardAliasRule) -> Bool {
+        if abs(anchorStartOffsetSec - other.anchorStartOffsetSec) > 0.001 {
+            return anchorStartOffsetSec < other.anchorStartOffsetSec
+        }
+        if anchorSequence != other.anchorSequence {
+            return anchorSequence < other.anchorSequence
+        }
+        return anchorChunkId < other.anchorChunkId
+    }
+
+    public func anchorIsAtOrAfter(segment: TranscriptSegment) -> Bool {
+        if abs(anchorStartOffsetSec - segment.startOffsetSec) > 0.001 {
+            return anchorStartOffsetSec > segment.startOffsetSec
+        }
+        if anchorSequence != segment.sequence {
+            return anchorSequence > segment.sequence
+        }
+        return anchorChunkId >= segment.chunkId
+    }
+}
+
+public enum SpeakerRenameScope: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    /// Modify only the single anchored segment (fixes isolated diarization drift).
+    case singleSegment = "single_segment"
+    /// Modify from the anchored segment forward for segments sharing the same raw speaker label.
+    case fromSegmentForward = "from_segment_forward"
+    /// Modify all segments in the session sharing the same raw speaker label and persist `speakerAliases[raw]`.
+    case allMatchingRawSpeaker = "all_matching_raw_speaker"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .singleSegment:
+            return "仅改当前段"
+        case .fromSegmentForward:
+            return "从此段起往后改"
+        case .allMatchingRawSpeaker:
+            return "该原始声纹本场全部改"
+        }
+    }
+
+    public var shortDescription: String {
+        switch self {
+        case .singleSegment:
+            return "仅修正这一句的说话人，不影响其他段落"
+        case .fromSegmentForward:
+            return "保留前面已标对段落，仅从此段起往后改同一原声纹"
+        case .allMatchingRawSpeaker:
+            return "基于原始声纹精确替换本场全部，可随时拆分或还原"
+        }
+    }
+}
+
+/// Declarative rule for batch post-meeting speaker relabeling / semantic diarization.
+public struct SpeakerRelabelOperation: Codable, Sendable, Equatable {
+    public var rawSpeaker: String?
+    public var chunkIds: [String]?
+    public var fromChunkId: String?
+    public var toChunkId: String?
+    public var fromSequence: Int?
+    public var toSequence: Int?
+    public var fromOffsetSec: Double?
+    public var toOffsetSec: Double?
+    public var toName: String?
+    public var resetToRaw: Bool?
+    public var updateAlias: Bool?
+
+    public init(
+        rawSpeaker: String? = nil,
+        chunkIds: [String]? = nil,
+        fromChunkId: String? = nil,
+        toChunkId: String? = nil,
+        fromSequence: Int? = nil,
+        toSequence: Int? = nil,
+        fromOffsetSec: Double? = nil,
+        toOffsetSec: Double? = nil,
+        toName: String? = nil,
+        resetToRaw: Bool? = nil,
+        updateAlias: Bool? = nil
+    ) {
+        self.rawSpeaker = rawSpeaker
+        self.chunkIds = chunkIds
+        self.fromChunkId = fromChunkId
+        self.toChunkId = toChunkId
+        self.fromSequence = fromSequence
+        self.toSequence = toSequence
+        self.fromOffsetSec = fromOffsetSec
+        self.toOffsetSec = toOffsetSec
+        self.toName = toName
+        self.resetToRaw = resetToRaw
+        self.updateAlias = updateAlias
+    }
+
+    public var isSessionWideRawSpeakerRule: Bool {
+        let hasRaw = rawSpeaker?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hasRangeOrChunk = (chunkIds?.isEmpty == false)
+            || (fromChunkId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            || (toChunkId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            || fromSequence != nil
+            || toSequence != nil
+            || fromOffsetSec != nil
+            || toOffsetSec != nil
+        return hasRaw && !hasRangeOrChunk
+    }
+}
+
+public struct SpeakerRelabelPlan: Codable, Sendable, Equatable {
+    public var operations: [SpeakerRelabelOperation]
+
+    public init(operations: [SpeakerRelabelOperation]) {
+        self.operations = operations
+    }
+}
+
+public struct SpeakerDistributionItem: Codable, Sendable, Equatable {
+    public let displayName: String
+    public let rawSpeakerLabels: [String]
+    public let segmentCount: Int
+
+    public init(displayName: String, rawSpeakerLabels: [String], segmentCount: Int) {
+        self.displayName = displayName
+        self.rawSpeakerLabels = rawSpeakerLabels
+        self.segmentCount = segmentCount
+    }
+}
+
+public struct SpeakerRelabelResult: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let sessionId: String
+    public let dryRun: Bool
+    public let appliedOperationCount: Int
+    public let changedSegmentCount: Int
+    public let totalSegmentCount: Int
+    public let speakerAliases: [String: String]
+    public let speakerDistribution: [SpeakerDistributionItem]
+
+    public init(
+        ok: Bool = true,
+        sessionId: String,
+        dryRun: Bool,
+        appliedOperationCount: Int,
+        changedSegmentCount: Int,
+        totalSegmentCount: Int,
+        speakerAliases: [String: String],
+        speakerDistribution: [SpeakerDistributionItem]
+    ) {
+        self.ok = ok
+        self.sessionId = sessionId
+        self.dryRun = dryRun
+        self.appliedOperationCount = appliedOperationCount
+        self.changedSegmentCount = changedSegmentCount
+        self.totalSegmentCount = totalSegmentCount
+        self.speakerAliases = speakerAliases
+        self.speakerDistribution = speakerDistribution
     }
 }
 

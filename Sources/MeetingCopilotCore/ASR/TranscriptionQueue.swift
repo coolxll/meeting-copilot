@@ -401,11 +401,13 @@ public actor TranscriptionQueue {
                     current.status = .done
                     current.text = glossaryReplacer.apply(to: sub.text.trimmingCharacters(in: .whitespacesAndNewlines))
                     current.provider = usedProvider ?? job.provider
-                    current.speakerLabel = TranscriptSegment.formatDiarizedSpeakerLabel(
-                        rawSpeakerId: sub.speakerId,
-                        speakerName: sub.speakerName,
-                        track: current.speaker,
-                        recordingMode: job.recordingMode
+                    current.applyDiarizedSpeakerLabel(
+                        TranscriptSegment.formatDiarizedSpeakerLabel(
+                            rawSpeakerId: sub.speakerId,
+                            speakerName: sub.speakerName,
+                            track: current.speaker,
+                            recordingMode: job.recordingMode
+                        )
                     )
                     current.errorMessage = nil
                     current.updatedAt = Date()

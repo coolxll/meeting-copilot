@@ -747,7 +747,12 @@ public actor LocalHTTPMCPServer {
             return ("200 OK", "application/json; charset=utf-8", [], Data(payload.utf8))
         }
 
-        let isControlPath = (path == "/v1/sessions/start" || path == "/v1/sessions/stop" || path == "/v1/cards")
+        let isControlPath = (
+            path == "/v1/sessions/start"
+                || path == "/v1/sessions/stop"
+                || path == "/v1/sessions/relabel-speakers"
+                || path == "/v1/cards"
+        )
         let isMCPPath = (path == "/mcp" || path == "/v1/transcript/live")
 
         if isControlPath {
@@ -771,6 +776,7 @@ public actor LocalHTTPMCPServer {
             switch path {
             case "/v1/sessions/start": actionName = "start_meeting"
             case "/v1/sessions/stop": actionName = "stop_meeting"
+            case "/v1/sessions/relabel-speakers": actionName = "relabel_speakers"
             default: actionName = "push_card"
             }
             let httpClientName = extractClientName(from: request.headers)
@@ -960,6 +966,28 @@ public actor LocalHTTPMCPServer {
                     status: "ok",
                     resultCount: 1,
                     clientName: httpClientName ?? sanitized.source,
+                    sessionId: response.sessionId
+                ))
+                return ("200 OK", "application/json; charset=utf-8", [], responseData)
+
+            case "/v1/sessions/relabel-speakers":
+                let decoded: RelabelSpeakersRequest
+                do {
+                    decoded = try decoder.decode(RelabelSpeakersRequest.self, from: body)
+                } catch let err as LocalSessionControlError {
+                    throw err
+                } catch {
+                    throw LocalSessionControlError.invalidInput("无效的发言人重标 JSON 请求体：\(error.localizedDescription)")
+                }
+                let response = try await controlHandler.relabelSpeakers(decoded, clientName: httpClientName)
+                let responseData = try encoder.encode(response)
+                await auditStore.record(MCPAccessAuditEntry(
+                    timestamp: Date(),
+                    transport: "http",
+                    toolName: response.dryRun ? "relabel_speakers_dry_run" : actionName,
+                    status: "ok",
+                    resultCount: response.changedSegmentCount,
+                    clientName: httpClientName,
                     sessionId: response.sessionId
                 ))
                 return ("200 OK", "application/json; charset=utf-8", [], responseData)

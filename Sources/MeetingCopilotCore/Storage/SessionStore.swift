@@ -19,6 +19,65 @@ public enum SessionStoreError: Error, LocalizedError, Sendable {
     }
 }
 
+/// Process-lifetime OS advisory lock (`flock`) held by `MeetingCopilotApp` on `<baseDirectory>/.app.lock`.
+/// Automatically released by the kernel on clean exit or crash, letting standalone CLI tools detect
+/// when an app instance owns the data directory even if local HTTP MCP / Agent control is disabled.
+public final class AppDataDirectoryLock: @unchecked Sendable {
+    public static let lockFilename = ".app.lock"
+
+    private let lock = OSAllocatedUnfairLock<Int32>(initialState: -1)
+    public let lockFileURL: URL
+
+    public init(baseDirectory: URL) {
+        self.lockFileURL = baseDirectory.appendingPathComponent(Self.lockFilename)
+    }
+
+    @discardableResult
+    public func acquire() -> Bool {
+        lock.withLock { fd in
+            if fd >= 0 { return true }
+            let dir = lockFileURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let opened = Darwin.open(
+                lockFileURL.path,
+                O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK,
+                mode_t(0o600)
+            )
+            guard opened >= 0 else { return false }
+            _ = Darwin.fchmod(opened, mode_t(0o600))
+            fd = opened
+            return true
+        }
+    }
+
+    public func release() {
+        lock.withLock { fd in
+            guard fd >= 0 else { return }
+            Darwin.close(fd)
+            fd = -1
+        }
+    }
+
+    deinit {
+        release()
+    }
+
+    /// Returns `true` iff another live process (or open lock handle) currently holds the exclusive
+    /// advisory lock for `baseDirectory`.
+    public static func isHeldByAnotherProcess(baseDirectory: URL) -> Bool {
+        let url = baseDirectory.appendingPathComponent(lockFilename)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return false
+        }
+        let fd = Darwin.open(url.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK)
+        if fd >= 0 {
+            Darwin.close(fd)
+            return false
+        }
+        return errno == EWOULDBLOCK || errno == EAGAIN
+    }
+}
+
 public struct TranscriptSearchResult: Sendable, Equatable {
     public let hits: [TranscriptSearchHit]
     public let filteredEgressDisabledSessions: Int
@@ -375,17 +434,31 @@ public actor SessionStore {
         }
     }
 
-    /// Renames every segment in `sessionId` matching `fromLabel` (via `effectiveSpeakerDisplayName`
-    /// or `speakerLabel`) to `toName`, updates `meta.speakerAliases`, rewrites `transcript.jsonl`,
-    /// refreshes the active in-memory cache, and immediately flushes `transcript.md`.
+    /// Losslessly renames speaker display labels without destroying `rawSpeakerLabel` or cascading
+    /// across unrelated voiceprints.
+    ///
+    /// - `scope == .singleSegment`: updates only `anchorChunkId`; never modifies `meta.speakerAliases`.
+    /// - `scope == .fromSegmentForward`: updates segments at or after `anchorChunkId` sharing the same
+    ///   `effectiveRawSpeakerLabel`, preserving earlier segments, and updates `meta.speakerAliases[rawKey]`
+    ///   so future live incoming segments follow.
+    /// - `scope == .allMatchingRawSpeaker`: updates all segments in the session matching `effectiveRawSpeakerLabel`
+    ///   and updates `meta.speakerAliases[rawKey]` (or removes it when restoring `toName == rawKey`).
     public func renameSpeaker(
         sessionId: String,
         fromLabel: String,
-        toName: String
+        toName: String,
+        scope: SpeakerRenameScope = .allMatchingRawSpeaker,
+        anchorChunkId: String? = nil,
+        rawSpeakerLabel: String? = nil
     ) async throws -> (metadata: SessionMetadata, updatedSegments: [TranscriptSegment]) {
         let trimmedFrom = fromLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedTo = toName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedFrom.isEmpty, !trimmedTo.isEmpty else {
+        let explicitRaw = rawSpeakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAnchor = anchorChunkId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTo.isEmpty else {
+            throw SessionStoreError.ioFailure("说话人目标名称不能为空")
+        }
+        guard !(explicitRaw?.isEmpty ?? true) || !(trimmedAnchor?.isEmpty ?? true) || !trimmedFrom.isEmpty else {
             throw SessionStoreError.ioFailure("说话人原始标签与目标名称均不能为空")
         }
         guard Self.isValidSessionId(sessionId) else {
@@ -404,22 +477,274 @@ public actor SessionStore {
             fileManager: fm
         )
 
-        for (existingKey, existingValue) in loaded.metadata.speakerAliases where existingValue == trimmedFrom {
-            loaded.metadata.speakerAliases[existingKey] = trimmedTo
+        var sortedSegments = loaded.segments.sorted(by: Self.segmentComesBefore)
+        let anchorIndex: Int?
+        if let anchor = trimmedAnchor, !anchor.isEmpty {
+            anchorIndex = sortedSegments.firstIndex(where: { $0.chunkId == anchor })
+        } else {
+            anchorIndex = nil
         }
-        loaded.metadata.speakerAliases[trimmedFrom] = trimmedTo
 
-        var updatedSegments: [TranscriptSegment] = []
-        updatedSegments.reserveCapacity(loaded.segments.count)
-        for var seg in loaded.segments {
-            let rawLabel = seg.speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if seg.effectiveSpeakerDisplayName == trimmedFrom || rawLabel == trimmedFrom {
-                seg.speakerLabel = trimmedTo
+        let targetRawKey: String
+        if let raw = explicitRaw, !raw.isEmpty {
+            targetRawKey = raw
+        } else if let idx = anchorIndex {
+            targetRawKey = sortedSegments[idx].effectiveRawSpeakerLabel
+        } else {
+            targetRawKey = trimmedFrom
+        }
+        guard !targetRawKey.isEmpty else {
+            throw SessionStoreError.ioFailure("无法确定要重命名的原始声纹标签")
+        }
+
+        switch scope {
+        case .singleSegment:
+            guard let idx = anchorIndex else {
+                throw SessionStoreError.ioFailure("未找到目标发言段落，无法仅改当前段")
             }
-            updatedSegments.append(seg)
+            sortedSegments[idx].applySpeakerDisplayOverride(trimmedTo)
+
+        case .fromSegmentForward:
+            guard let idx = anchorIndex else {
+                throw SessionStoreError.ioFailure("未找到目标发言段落，无法从此段起往后改")
+            }
+            let anchorSeg = sortedSegments[idx]
+            for i in idx..<sortedSegments.count {
+                if sortedSegments[i].effectiveRawSpeakerLabel == targetRawKey {
+                    sortedSegments[i].applySpeakerDisplayOverride(trimmedTo)
+                }
+            }
+            // Persist a boundary-anchored rule instead of mutating session-wide `speakerAliases`,
+            // so late-finishing or retried pre-anchor segments retain their earlier alias.
+            loaded.metadata.speakerForwardAliasRules.removeAll { rule in
+                rule.rawSpeakerLabel == targetRawKey && rule.anchorIsAtOrAfter(segment: anchorSeg)
+            }
+            loaded.metadata.speakerForwardAliasRules.append(
+                SpeakerForwardAliasRule(
+                    rawSpeakerLabel: targetRawKey,
+                    anchorStartOffsetSec: anchorSeg.startOffsetSec,
+                    anchorSequence: anchorSeg.sequence,
+                    anchorChunkId: anchorSeg.chunkId,
+                    targetName: trimmedTo
+                )
+            )
+
+        case .allMatchingRawSpeaker:
+            for i in sortedSegments.indices {
+                if sortedSegments[i].effectiveRawSpeakerLabel == targetRawKey {
+                    sortedSegments[i].applySpeakerDisplayOverride(trimmedTo)
+                }
+            }
+            loaded.metadata.speakerForwardAliasRules.removeAll { $0.rawSpeakerLabel == targetRawKey }
+            if trimmedTo == targetRawKey {
+                loaded.metadata.speakerAliases.removeValue(forKey: targetRawKey)
+            } else {
+                loaded.metadata.speakerAliases[targetRawKey] = trimmedTo
+            }
         }
 
-        let sortedSegments = updatedSegments.sorted(by: Self.segmentComesBefore)
+        try persistRewrittenTranscript(
+            sessionId: sessionId,
+            dir: dir,
+            metadata: loaded.metadata,
+            sortedSegments: sortedSegments,
+            bookmarks: loaded.bookmarks
+        )
+
+        return (metadata: loaded.metadata, updatedSegments: sortedSegments)
+    }
+
+    /// Applies a batch of lossless speaker relabeling operations (e.g. post-meeting semantic diarization
+    /// driven by an agenda document) atomically on `transcript.jsonl`, `meta.json`, and `transcript.md`.
+    public func relabelSpeakers(
+        sessionId: String,
+        operations: [SpeakerRelabelOperation],
+        dryRun: Bool = false
+    ) async throws -> SpeakerRelabelResult {
+        guard !operations.isEmpty else {
+            throw SessionStoreError.ioFailure("批量重标操作列表不能为空")
+        }
+        guard Self.isValidSessionId(sessionId) else {
+            throw SessionStoreError.sessionNotFound(sessionId)
+        }
+        let dir = sessionDirectory(for: sessionId)
+        guard fm.fileExists(atPath: dir.path) else {
+            throw SessionStoreError.sessionNotFound(sessionId)
+        }
+
+        if !dryRun {
+            cancelMarkdownFlushTask(for: sessionId)
+        }
+
+        var loaded = try Self.loadSessionFromDisk(
+            sessionsDirectory: sessionsDirectory,
+            sessionId: sessionId,
+            fileManager: fm
+        )
+        let originalSegments = loaded.segments.sorted(by: Self.segmentComesBefore)
+        var workingSegments = originalSegments
+
+        for (opIdx, op) in operations.enumerated() {
+            let resetToRaw = op.resetToRaw ?? false
+            let trimmedTo = op.toName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !resetToRaw && trimmedTo.isEmpty {
+                throw SessionStoreError.ioFailure("第 \(opIdx + 1) 条重标规则缺少目标名称 `toName`（或需指定 `resetToRaw: true`）")
+            }
+
+            let trimmedRaw = op.rawSpeaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanRaw = (trimmedRaw?.isEmpty == false) ? trimmedRaw : nil
+            let chunkIdSet: Set<String>? = {
+                guard let ids = op.chunkIds, !ids.isEmpty else { return nil }
+                let cleaned = ids.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                return cleaned.isEmpty ? nil : Set(cleaned)
+            }()
+            let cleanFromChunk = op.fromChunkId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanToChunk = op.toChunkId?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let hasSelector = cleanRaw != nil
+                || chunkIdSet != nil
+                || (cleanFromChunk?.isEmpty == false)
+                || (cleanToChunk?.isEmpty == false)
+                || op.fromSequence != nil
+                || op.toSequence != nil
+                || op.fromOffsetSec != nil
+                || op.toOffsetSec != nil
+            guard hasSelector else {
+                throw SessionStoreError.ioFailure("第 \(opIdx + 1) 条重标规则缺少匹配条件（rawSpeaker / chunkIds / fromChunkId / fromSequence / fromOffsetSec）")
+            }
+
+            let fromIdx: Int?
+            if let fromId = cleanFromChunk, !fromId.isEmpty {
+                guard let found = workingSegments.firstIndex(where: { $0.chunkId == fromId }) else {
+                    throw SessionStoreError.ioFailure("第 \(opIdx + 1) 条重标规则未找到起始段落 fromChunkId=\(fromId)")
+                }
+                fromIdx = found
+            } else {
+                fromIdx = nil
+            }
+
+            let toIdx: Int?
+            if let toId = cleanToChunk, !toId.isEmpty {
+                guard let found = workingSegments.firstIndex(where: { $0.chunkId == toId }) else {
+                    throw SessionStoreError.ioFailure("第 \(opIdx + 1) 条重标规则未找到结束段落 toChunkId=\(toId)")
+                }
+                toIdx = found
+            } else {
+                toIdx = nil
+            }
+
+            if let f = fromIdx, let t = toIdx, f > t {
+                throw SessionStoreError.ioFailure("第 \(opIdx + 1) 条重标规则的 fromChunkId 晚于 toChunkId")
+            }
+            if let fs = op.fromSequence, let ts = op.toSequence, fs > ts {
+                throw SessionStoreError.ioFailure("第 \(opIdx + 1) 条重标规则的 fromSequence(\(fs)) 大于 toSequence(\(ts))")
+            }
+            if let fo = op.fromOffsetSec, let to = op.toOffsetSec, fo > to {
+                throw SessionStoreError.ioFailure("第 \(opIdx + 1) 条重标规则的 fromOffsetSec(\(fo)) 大于 toOffsetSec(\(to))")
+            }
+
+            for i in workingSegments.indices {
+                let seg = workingSegments[i]
+                if let raw = cleanRaw, seg.effectiveRawSpeakerLabel != raw {
+                    continue
+                }
+                if let ids = chunkIdSet, !ids.contains(seg.chunkId) {
+                    continue
+                }
+                if let f = fromIdx, i < f {
+                    continue
+                }
+                if let t = toIdx, i > t {
+                    continue
+                }
+                if let fs = op.fromSequence, seg.sequence < fs {
+                    continue
+                }
+                if let ts = op.toSequence, seg.sequence > ts {
+                    continue
+                }
+                if let fo = op.fromOffsetSec, seg.startOffsetSec + 0.001 < fo {
+                    continue
+                }
+                if let to = op.toOffsetSec, seg.startOffsetSec - 0.001 > to {
+                    continue
+                }
+
+                if resetToRaw {
+                    workingSegments[i].restoreOriginalSpeakerLabel()
+                } else {
+                    workingSegments[i].applySpeakerDisplayOverride(trimmedTo)
+                }
+            }
+
+            let shouldUpdateAlias = op.updateAlias ?? op.isSessionWideRawSpeakerRule
+            if shouldUpdateAlias, let raw = cleanRaw {
+                loaded.metadata.speakerForwardAliasRules.removeAll { $0.rawSpeakerLabel == raw }
+                if resetToRaw || trimmedTo == raw {
+                    loaded.metadata.speakerAliases.removeValue(forKey: raw)
+                } else {
+                    loaded.metadata.speakerAliases[raw] = trimmedTo
+                }
+            }
+        }
+
+        let changedCount = zip(originalSegments, workingSegments).reduce(into: 0) { count, pair in
+            if pair.0.speakerLabel != pair.1.speakerLabel || pair.0.rawSpeakerLabel != pair.1.rawSpeakerLabel {
+                count += 1
+            }
+        }
+
+        if !dryRun {
+            try persistRewrittenTranscript(
+                sessionId: sessionId,
+                dir: dir,
+                metadata: loaded.metadata,
+                sortedSegments: workingSegments,
+                bookmarks: loaded.bookmarks
+            )
+        }
+
+        // Compute resulting speaker distribution over visible segments (or all segments if none visible yet).
+        let visibleOrAll = workingSegments.filter(\.isVisibleInTranscript)
+        let statsSource = visibleOrAll.isEmpty ? workingSegments : visibleOrAll
+        var countsByDisplay: [String: Int] = [:]
+        var rawsByDisplay: [String: Set<String>] = [:]
+        var displayOrder: [String] = []
+        for seg in statsSource {
+            let display = seg.effectiveSpeakerDisplayName
+            if countsByDisplay[display] == nil {
+                displayOrder.append(display)
+            }
+            countsByDisplay[display, default: 0] += 1
+            rawsByDisplay[display, default: []].insert(seg.effectiveRawSpeakerLabel)
+        }
+        let distribution = displayOrder.map { display in
+            SpeakerDistributionItem(
+                displayName: display,
+                rawSpeakerLabels: (rawsByDisplay[display] ?? []).sorted(),
+                segmentCount: countsByDisplay[display] ?? 0
+            )
+        }
+
+        return SpeakerRelabelResult(
+            ok: true,
+            sessionId: sessionId,
+            dryRun: dryRun,
+            appliedOperationCount: operations.count,
+            changedSegmentCount: changedCount,
+            totalSegmentCount: workingSegments.count,
+            speakerAliases: loaded.metadata.speakerAliases,
+            speakerDistribution: distribution
+        )
+    }
+
+    private func persistRewrittenTranscript(
+        sessionId: String,
+        dir: URL,
+        metadata: SessionMetadata,
+        sortedSegments: [TranscriptSegment],
+        bookmarks: [Bookmark]
+    ) throws {
         var dedupedByChunkId: [String: TranscriptSegment] = [:]
         dedupedByChunkId.reserveCapacity(sortedSegments.count)
         for seg in sortedSegments {
@@ -435,32 +760,30 @@ public actor SessionStore {
         }
 
         try atomicWrite(data: jsonlData, to: dir.appendingPathComponent("transcript.jsonl"))
-        try writeMetadata(loaded.metadata, in: dir)
+        try writeMetadata(metadata, in: dir)
         try renderAndWriteTranscriptMarkdown(
-            metadata: loaded.metadata,
+            metadata: metadata,
             segments: sortedSegments,
-            bookmarks: loaded.bookmarks,
+            bookmarks: bookmarks,
             in: dir
         )
 
         var bookmarksById: [String: Bookmark] = [:]
-        bookmarksById.reserveCapacity(loaded.bookmarks.count)
-        for bm in loaded.bookmarks {
+        bookmarksById.reserveCapacity(bookmarks.count)
+        for bm in bookmarks {
             bookmarksById[bm.id] = bm
         }
 
         sessionCache[sessionId] = CachedSessionData(
-            metadata: loaded.metadata,
+            metadata: metadata,
             segmentsByChunkId: dedupedByChunkId,
             segments: sortedSegments,
             bookmarksById: bookmarksById,
-            bookmarks: loaded.bookmarks,
+            bookmarks: bookmarks,
             markdownDirty: false,
             lastAccessAt: Date()
         )
         evictCacheIfNeeded(keeping: sessionId)
-
-        return (metadata: loaded.metadata, updatedSegments: sortedSegments)
     }
 
     public func endSession(sessionId: String, endedAt: Date = Date()) throws -> SessionMetadata {
@@ -531,26 +854,20 @@ public actor SessionStore {
 
     private static func applySpeakerAliasIfPresent(
         to segment: TranscriptSegment,
-        aliases: [String: String]
+        metadata: SessionMetadata
     ) -> TranscriptSegment {
-        guard !aliases.isEmpty else { return segment }
+        guard !segment.hasCustomSpeakerOverride,
+              (!metadata.speakerAliases.isEmpty || !metadata.speakerForwardAliasRules.isEmpty) else {
+            return segment
+        }
+        let rawKey = segment.effectiveRawSpeakerLabel
+        guard let alias = metadata.resolvedSpeakerAlias(for: segment),
+              !alias.isEmpty,
+              alias != rawKey else {
+            return segment
+        }
         var updated = segment
-
-        let rawLabel = segment.speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidates: [String]
-        if let rawLabel, !rawLabel.isEmpty {
-            candidates = [rawLabel, segment.effectiveSpeakerDisplayName]
-        } else {
-            candidates = [segment.effectiveSpeakerDisplayName, segment.speaker.displayName]
-        }
-
-        for key in candidates {
-            if let alias = aliases[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !alias.isEmpty {
-                updated.speakerLabel = alias
-                return updated
-            }
-        }
+        updated.applySpeakerDisplayOverride(alias)
         return updated
     }
 
@@ -565,8 +882,21 @@ public actor SessionStore {
         }
 
         try warmCacheIfNeeded(sessionId: sessionId)
-        let aliases = sessionCache[sessionId]?.metadata.speakerAliases ?? [:]
-        let resolvedSegment = Self.applySpeakerAliasIfPresent(to: segment, aliases: aliases)
+        var preparedSegment = segment
+        // Preserve any existing segment-level manual speaker override when background ASR or echo-guard updates arrive.
+        if let existing = sessionCache[sessionId]?.segmentsByChunkId[segment.chunkId],
+           existing.hasCustomSpeakerOverride,
+           !preparedSegment.hasCustomSpeakerOverride,
+           preparedSegment.effectiveRawSpeakerLabel == existing.effectiveRawSpeakerLabel {
+            preparedSegment.rawSpeakerLabel = existing.effectiveRawSpeakerLabel
+            preparedSegment.speakerLabel = existing.speakerLabel
+        }
+        let resolvedSegment: TranscriptSegment
+        if let meta = sessionCache[sessionId]?.metadata {
+            resolvedSegment = Self.applySpeakerAliasIfPresent(to: preparedSegment, metadata: meta)
+        } else {
+            resolvedSegment = preparedSegment
+        }
 
         let jsonlURL = dir.appendingPathComponent("transcript.jsonl")
         let lineData = try MeetingCoding.makeEncoder(prettyPrinted: false).encode(resolvedSegment)
@@ -774,7 +1104,14 @@ public actor SessionStore {
         guard Self.isValidSessionId(sessionId) else {
             throw SessionStoreError.sessionNotFound(sessionId)
         }
-        try warmCacheIfNeeded(sessionId: sessionId)
+        // Always reload fresh on-disk state so polishing never overwrites external CLI relabeling
+        // or other persisted speaker updates with a stale in-memory cache snapshot.
+        let loaded = try Self.loadSessionFromDisk(
+            sessionsDirectory: sessionsDirectory,
+            sessionId: sessionId,
+            fileManager: fm
+        )
+        cacheLoadedSession(loaded, markdownDirty: sessionCache[sessionId]?.markdownDirty ?? false)
         guard var cached = sessionCache[sessionId] else {
             throw SessionStoreError.sessionNotFound(sessionId)
         }
@@ -837,7 +1174,12 @@ public actor SessionStore {
         guard Self.isValidSessionId(sessionId) else {
             throw SessionStoreError.sessionNotFound(sessionId)
         }
-        try warmCacheIfNeeded(sessionId: sessionId)
+        let loaded = try Self.loadSessionFromDisk(
+            sessionsDirectory: sessionsDirectory,
+            sessionId: sessionId,
+            fileManager: fm
+        )
+        cacheLoadedSession(loaded, markdownDirty: sessionCache[sessionId]?.markdownDirty ?? false)
         guard var cached = sessionCache[sessionId] else {
             throw SessionStoreError.sessionNotFound(sessionId)
         }
